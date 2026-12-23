@@ -41,7 +41,7 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 /// Resource id 2. The styles are WS_POPUP, WS_CAPTION, WS_SYSMENU, DS_MODALFRAME, DS_CENTER
 /// and DS_SHELLFONT, as numbers so that no SDK headers are needed.
 const OPTIONS_DIALOG: &str = r#"
-2 DIALOGEX 0, 0, 220, 162
+2 DIALOGEX 0, 0, 220, 146
 STYLE 0x80C808C8
 CAPTION "Options"
 FONT 9, "Segoe UI", 400, 0, 1
@@ -49,12 +49,11 @@ BEGIN
     GROUPBOX "Files and folders", -1, 7, 7, 206, 60
     AUTOCHECKBOX "Show &hidden files and folders", 101, 16, 24, 188, 12
     AUTOCHECKBOX "Show a &calendar in the filters of date columns", 102, 16, 40, 188, 12
-    GROUPBOX "Window", -1, 7, 71, 206, 62
-    AUTOCHECKBOX "Show the &toolbar (cut, copy, paste and so on)", 103, 16, 84, 188, 12
-    AUTOCHECKBOX "Show the &Quick access panel", 104, 16, 100, 188, 12
-    AUTOCHECKBOX "Show a clicked link's &folder in the tree too", 105, 16, 116, 188, 12
-    DEFPUSHBUTTON "OK", 1, 109, 141, 50, 14
-    PUSHBUTTON "Cancel", 2, 163, 141, 50, 14
+    GROUPBOX "Window", -1, 7, 71, 206, 46
+    AUTOCHECKBOX "Show the &Quick access panel", 103, 16, 84, 188, 12
+    AUTOCHECKBOX "Show a clicked link's &folder in the tree too", 104, 16, 100, 188, 12
+    DEFPUSHBUTTON "OK", 1, 109, 125, 50, 14
+    PUSHBUTTON "Cancel", 2, 163, 125, 50, 14
 END
 "#;
 

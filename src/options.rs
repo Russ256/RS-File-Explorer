@@ -20,14 +20,12 @@ use crate::fs_model::{Columns, View, Widths};
 const DIALOG: PCWSTR = 2 as PCWSTR;
 const CHECK_SHOW_HIDDEN: i32 = 101;
 const CHECK_CALENDAR: i32 = 102;
-const CHECK_TOOLBAR: i32 = 103;
-const CHECK_QUICK_ACCESS: i32 = 104;
-const CHECK_LINK_IN_TREE: i32 = 105;
+const CHECK_QUICK_ACCESS: i32 = 103;
+const CHECK_LINK_IN_TREE: i32 = 104;
 
 const KEY: PCWSTR = w!("Software\\RS File Explorer");
 const SHOW_HIDDEN: PCWSTR = w!("ShowHidden");
 const CALENDAR: PCWSTR = w!("FilterCalendar");
-const TOOLBAR: PCWSTR = w!("ShowToolbar");
 const QUICK_ACCESS: PCWSTR = w!("QuickAccess");
 const LINK_IN_TREE: PCWSTR = w!("QuickAccessInTree");
 const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
@@ -47,8 +45,6 @@ pub struct Options {
     pub show_hidden: bool,
     /// Show a calendar in the filters of date columns.
     pub calendar: bool,
-    /// Show the toolbar of file commands under the address bar. On unless turned off.
-    pub toolbar: bool,
     /// Show the panel of Quick access links above the tree. On unless turned off.
     pub quick_access: bool,
     /// When a Quick access link is clicked, open the tree to its folder and highlight it
@@ -75,7 +71,6 @@ impl Options {
         Options {
             show_hidden: number(SHOW_HIDDEN).is_some_and(|value| value != 0),
             calendar: number(CALENDAR).is_some_and(|value| value != 0),
-            toolbar: number(TOOLBAR).is_none_or(|value| value != 0),
             quick_access: number(QUICK_ACCESS).is_none_or(|value| value != 0),
             link_in_tree: number(LINK_IN_TREE).is_none_or(|value| value != 0),
             navigation_pane: number(NAVIGATION_PANE).is_none_or(|value| value != 0),
@@ -92,12 +87,10 @@ impl Options {
         let calendar = u32::from(self.calendar).to_le_bytes();
         let quick_access = u32::from(self.quick_access).to_le_bytes();
         let link_in_tree = u32::from(self.link_in_tree).to_le_bytes();
-        let toolbar = u32::from(self.toolbar).to_le_bytes();
         let navigation_pane = u32::from(self.navigation_pane).to_le_bytes();
         let compact = u32::from(self.compact).to_le_bytes();
         let saved = write(SHOW_HIDDEN, REG_DWORD, &show_hidden)
             && write(CALENDAR, REG_DWORD, &calendar)
-            && write(TOOLBAR, REG_DWORD, &toolbar)
             && write(QUICK_ACCESS, REG_DWORD, &quick_access)
             && write(LINK_IN_TREE, REG_DWORD, &link_in_tree)
             && write(NAVIGATION_PANE, REG_DWORD, &navigation_pane)
@@ -172,9 +165,8 @@ pub fn changed_message() -> u32 {
 const SHOW_HIDDEN_BIT: isize = 1;
 const CALENDAR_BIT: isize = 2;
 const OK_BIT: isize = 4;
-const TOOLBAR_BIT: isize = 8;
-const QUICK_ACCESS_BIT: isize = 16;
-const LINK_IN_TREE_BIT: isize = 32;
+const QUICK_ACCESS_BIT: isize = 8;
+const LINK_IN_TREE_BIT: isize = 16;
 
 /// Shows the Options dialog over `owner`. Returns what was picked, or None if cancelled.
 pub fn show_dialog(owner: HWND, options: Options) -> Option<Options> {
@@ -188,7 +180,6 @@ pub fn show_dialog(owner: HWND, options: Options) -> Option<Options> {
             Some(dialog_proc),
             options.show_hidden as LPARAM * SHOW_HIDDEN_BIT
                 + options.calendar as LPARAM * CALENDAR_BIT
-                + options.toolbar as LPARAM * TOOLBAR_BIT
                 + options.quick_access as LPARAM * QUICK_ACCESS_BIT
                 + options.link_in_tree as LPARAM * LINK_IN_TREE_BIT,
         )
@@ -196,7 +187,6 @@ pub fn show_dialog(owner: HWND, options: Options) -> Option<Options> {
     (result > 0).then_some(Options {
         show_hidden: result & SHOW_HIDDEN_BIT != 0,
         calendar: result & CALENDAR_BIT != 0,
-        toolbar: result & TOOLBAR_BIT != 0,
         quick_access: result & QUICK_ACCESS_BIT != 0,
         link_in_tree: result & LINK_IN_TREE_BIT != 0,
         ..options
@@ -215,7 +205,6 @@ unsafe extern "system" fn dialog_proc(
                 for (check, bit) in [
                     (CHECK_SHOW_HIDDEN, SHOW_HIDDEN_BIT),
                     (CHECK_CALENDAR, CALENDAR_BIT),
-                    (CHECK_TOOLBAR, TOOLBAR_BIT),
                     (CHECK_QUICK_ACCESS, QUICK_ACCESS_BIT),
                     (CHECK_LINK_IN_TREE, LINK_IN_TREE_BIT),
                 ] {
@@ -235,9 +224,8 @@ unsafe extern "system" fn dialog_proc(
                     let hidden = ticked(CHECK_SHOW_HIDDEN) * SHOW_HIDDEN_BIT;
                     let calendar = ticked(CHECK_CALENDAR) * CALENDAR_BIT;
                     let quick_access = ticked(CHECK_QUICK_ACCESS) * QUICK_ACCESS_BIT;
-                    let toolbar = ticked(CHECK_TOOLBAR) * TOOLBAR_BIT;
                     let link_in_tree = ticked(CHECK_LINK_IN_TREE) * LINK_IN_TREE_BIT;
-                    let window = toolbar | quick_access | link_in_tree;
+                    let window = quick_access | link_in_tree;
                     EndDialog(dialog, OK_BIT | hidden | calendar | window);
                     1
                 }
