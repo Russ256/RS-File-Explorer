@@ -1,0 +1,1929 @@
+//! Reading folders. Kept free of UI code so it can be unit tested on any OS.
+
+// Only the Windows UI uses these outside of tests.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::recycle;
+
+/// One item in a folder. Kept small on purpose: the contents pane holds one per item.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    /// Hidden, so shown faded when hidden items are shown at all.
+    pub hidden: bool,
+    /// Size in bytes (0 for folders).
+    pub size: u64,
+    /// Last write time as a Windows FILETIME (100 ns ticks since 1601), 0 if unknown.
+    pub modified: u64,
+    /// Creation and last access times, in the same form.
+    pub created: u64,
+    pub accessed: u64,
+    /// Windows file attributes; a link's own, not its target's.
+    pub attributes: u32,
+    /// Index into the UI's table of icons and type names, filled in by the UI.
+    pub kind: u32,
+}
+
+impl Entry {
+    /// The lower-case extension, or "" if there is none.
+    pub fn extension(&self) -> String {
+        self.extension_as_named().to_lowercase()
+    }
+
+    /// The extension as it is in the name, or "" if there is none.
+    pub fn extension_as_named(&self) -> &str {
+        if self.is_dir {
+            return "";
+        }
+        Path::new(&self.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+    }
+}
+
+/// A way of showing the contents pane. The numbers are used in the saved choice, and match
+/// Explorer's shortcuts (Ctrl+Shift+1 to 8), so they must not change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    ExtraLargeIcons = 1,
+    LargeIcons = 2,
+    MediumIcons = 3,
+    SmallIcons = 4,
+    List = 5,
+    #[default]
+    Details = 6,
+    Tiles = 7,
+    Content = 8,
+}
+
+impl View {
+    /// Every view, in the order Explorer lists them.
+    pub const ALL: [View; 8] = [
+        View::ExtraLargeIcons,
+        View::LargeIcons,
+        View::MediumIcons,
+        View::SmallIcons,
+        View::List,
+        View::Details,
+        View::Tiles,
+        View::Content,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            View::ExtraLargeIcons => "Extra large icons",
+            View::LargeIcons => "Large icons",
+            View::MediumIcons => "Medium icons",
+            View::SmallIcons => "Small icons",
+            View::List => "List",
+            View::Details => "Details",
+            View::Tiles => "Tiles",
+            View::Content => "Content",
+        }
+    }
+
+    pub fn from_number(number: u64) -> Option<View> {
+        View::ALL.into_iter().find(|&view| view as u64 == number)
+    }
+
+    /// The size of the items' pictures at 100% scaling, or None for the views that have
+    /// only the small icons.
+    pub fn picture_size(self) -> Option<u16> {
+        match self {
+            View::ExtraLargeIcons => Some(256),
+            View::LargeIcons => Some(96),
+            View::MediumIcons | View::Tiles => Some(48),
+            View::Content => Some(32),
+            View::SmallIcons | View::List | View::Details => None,
+        }
+    }
+
+    /// The view that Ctrl and the mouse wheel change to, stopping at either end.
+    pub fn zoomed(self, larger: bool) -> View {
+        let number = self as u64;
+        let next = if larger { number - 1 } else { number + 1 };
+        View::from_number(next).unwrap_or(self)
+    }
+}
+
+/// Gets a picture's pixels (alpha, red, green, blue, from the highest byte) ready to be
+/// blended by Windows, which wants the colours already multiplied by the alpha. The shell
+/// gives some pictures that way and others not. Returns whether to use the alpha at all.
+pub fn premultiply(pixels: &mut [u32]) -> bool {
+    // Some come with an alpha that was never filled in, which would hide them.
+    if pixels.iter().all(|pixel| pixel >> 24 == 0) {
+        return pixels.iter().all(|&pixel| pixel == 0);
+    }
+    let channels = |pixel: u32| [pixel >> 16 & 0xFF, pixel >> 8 & 0xFF, pixel & 0xFF];
+    // Once multiplied, no colour is stronger than the alpha.
+    let done = |&pixel: &u32| channels(pixel).into_iter().all(|c| c <= pixel >> 24);
+    if !pixels.iter().all(done) {
+        for pixel in pixels {
+            let alpha = *pixel >> 24;
+            let [r, g, b] = channels(*pixel).map(|c| (c * alpha + 127) / 255);
+            *pixel = alpha << 24 | r << 16 | g << 8 | b;
+        }
+    }
+    true
+}
+
+/// Shrinks a picture, `width` pixels wide and with its colours premultiplied, to fit in a
+/// square of `size` pixels. Each new pixel is the average of those it stands for. Returns
+/// its pixels, width and height, or None if it already fits.
+pub fn shrink(pixels: &[u32], width: usize, size: usize) -> Option<(Vec<u32>, usize, usize)> {
+    let height = pixels.len().checked_div(width)?;
+    let longest = width.max(height);
+    if longest <= size {
+        return None;
+    }
+    let scaled = |length: usize| ((length * size + longest / 2) / longest).max(1);
+    let (new_width, new_height) = (scaled(width), scaled(height));
+    // The pixels that new pixel `at` of `count` covers, out of `length`.
+    let covered = |at: usize, count: usize, length: usize| {
+        let start = at * length / count;
+        start..((at + 1) * length).div_ceil(count).min(length)
+    };
+    let mut result = Vec::with_capacity(new_width * new_height);
+    for y in 0..new_height {
+        for x in 0..new_width {
+            let mut sums = [0u32; 4];
+            let mut count = 0;
+            for row in covered(y, new_height, height) {
+                for column in covered(x, new_width, width) {
+                    let pixel = pixels[row * width + column].to_be_bytes();
+                    for (sum, channel) in sums.iter_mut().zip(pixel) {
+                        *sum += u32::from(channel);
+                    }
+                    count += 1;
+                }
+            }
+            let average = sums.map(|sum| ((sum + count / 2) / count) as u8);
+            result.push(u32::from_be_bytes(average));
+        }
+    }
+    Some((result, new_width, new_height))
+}
+
+/// Shrinks a square icon, `width` pixels wide and with its colours not premultiplied, to `size`
+/// pixels. None if it is no larger than that.
+pub fn shrink_icon(pixels: &[u32], width: usize, size: usize) -> Option<Vec<u32>> {
+    // Weighted by the alpha, or the colours of see-through pixels would show at the edges.
+    let each = |pixel: &u32, change: fn(u32, u32) -> u32| {
+        let alpha = pixel >> 24;
+        let part = |shift: u32| change(pixel >> shift & 0xFF, alpha) << shift;
+        alpha << 24 | part(16) | part(8) | part(0)
+    };
+    let multiply = |pixel| each(pixel, |c, alpha| (c * alpha + 127) / 255);
+    let divide = |pixel| {
+        each(pixel, |c, alpha| {
+            (c * 255 + alpha / 2)
+                .checked_div(alpha)
+                .unwrap_or(0)
+                .min(255)
+        })
+    };
+    let multiplied: Vec<u32> = pixels.iter().map(multiply).collect();
+    let (shrunk, ..) = shrink(&multiplied, width, size)?;
+    Some(shrunk.iter().map(divide).collect())
+}
+
+/// Where something of a certain `size` goes, and its size, to be between `low` and `high`: moved
+/// if it sticks out, and made smaller only if there isn't room for it.
+pub fn fit_between(start: i32, size: i32, low: i32, high: i32) -> (i32, i32) {
+    let size = size.min(high - low);
+    (start.clamp(low, high - size), size)
+}
+
+/// A column the contents pane can show and be sorted by. The numbers are used in the
+/// saved choice of columns, so they must not change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Name = 0,
+    Modified = 1,
+    Type = 2,
+    Size = 3,
+    Created = 4,
+    Accessed = 5,
+    Extension = 6,
+    Attributes = 7,
+}
+
+impl Column {
+    /// Every column, in the order they are shown and listed in the headings' menu.
+    pub const ALL: [Column; 8] = [
+        Column::Name,
+        Column::Modified,
+        Column::Type,
+        Column::Size,
+        Column::Created,
+        Column::Accessed,
+        Column::Extension,
+        Column::Attributes,
+    ];
+
+    /// The heading, with the name Explorer gives it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Column::Name => "Name",
+            Column::Modified => "Date modified",
+            Column::Type => "Type",
+            Column::Size => "Size",
+            Column::Created => "Date created",
+            Column::Accessed => "Date accessed",
+            Column::Extension => "File extension",
+            Column::Attributes => "Attributes",
+        }
+    }
+
+    /// The width it has until it is resized, at 100% scaling.
+    fn default_width(self) -> u16 {
+        match self {
+            Column::Name => 320,
+            Column::Size | Column::Attributes => 100,
+            Column::Extension => 120,
+            _ => 150,
+        }
+    }
+
+    /// Whether it holds dates, and so has a calendar in its filter.
+    pub fn is_date(self) -> bool {
+        matches!(self, Column::Modified | Column::Created | Column::Accessed)
+    }
+
+    /// Whether the first click on the heading sorts newest or largest first.
+    pub fn starts_descending(self) -> bool {
+        self.is_date() || self == Column::Size
+    }
+}
+
+/// Which columns the contents pane shows, and their order. Name is always shown, as in
+/// Explorer, but needn't come first.
+///
+/// Kept as the number that is saved: four bits per column, the leftmost column in the
+/// lowest ones, each holding the column's own number plus one. Zero marks the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Columns(u64);
+
+impl Default for Columns {
+    fn default() -> Columns {
+        use Column::*;
+        Columns::new([Name, Modified, Type, Size])
+    }
+}
+
+impl Columns {
+    fn new(columns: impl IntoIterator<Item = Column>) -> Columns {
+        let bits = columns
+            .into_iter()
+            .enumerate()
+            .fold(0, |bits, (i, c)| bits | (c as u64 + 1) << (4 * i));
+        Columns(bits)
+    }
+
+    /// From a saved number, ignoring anything in it that makes no sense.
+    pub fn from_bits(bits: u64) -> Columns {
+        let mut columns = Vec::new();
+        for column in Columns(bits).left_to_right() {
+            if !columns.contains(&column) {
+                columns.push(column);
+            }
+        }
+        if !columns.contains(&Column::Name) {
+            columns.insert(0, Column::Name);
+        }
+        Columns::new(columns)
+    }
+
+    pub fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// The columns shown, in the order they are seen.
+    pub fn left_to_right(self) -> impl Iterator<Item = Column> {
+        (0..u64::BITS / 4)
+            .map(move |i| self.0 >> (4 * i) & 0xF)
+            .take_while(|&number| number != 0)
+            .filter_map(|number| Column::ALL.into_iter().find(|&c| c as u64 + 1 == number))
+    }
+
+    pub fn contains(self, column: Column) -> bool {
+        self.left_to_right().any(|c| c == column)
+    }
+
+    /// With `column` added on the right if it wasn't shown, or hidden if it was.
+    pub fn toggled(self, column: Column) -> Columns {
+        if self.contains(column) {
+            let rest = self.left_to_right();
+            Columns::new(rest.filter(|&c| c != column || c == Column::Name))
+        } else {
+            Columns::new(self.left_to_right().chain([column]))
+        }
+    }
+
+    /// The columns shown, by their index in the list control. This is always the order of
+    /// `Column::ALL`, wherever they are seen, so Name keeps index 0, which has the icon.
+    pub fn by_index(self) -> impl Iterator<Item = Column> {
+        Column::ALL.into_iter().filter(move |&c| self.contains(c))
+    }
+
+    /// The column with an index in the list control.
+    pub fn at(self, index: i32) -> Option<Column> {
+        self.by_index().nth(usize::try_from(index).ok()?)
+    }
+
+    /// The control's index of each column, from left to right.
+    pub fn order(self) -> Vec<i32> {
+        self.left_to_right()
+            .filter_map(|column| self.by_index().position(|c| c == column))
+            .map(|index| index as i32)
+            .collect()
+    }
+
+    /// The same columns put in another order, given as `order` returns it.
+    pub fn reordered(self, order: &[i32]) -> Columns {
+        let new = Columns::new(order.iter().filter_map(|&index| self.at(index)));
+        if order.len() == self.by_index().count() && self.by_index().eq(new.by_index()) {
+            new
+        } else {
+            self
+        }
+    }
+}
+
+/// The width of every column at 100% scaling, by the column's number. Those not shown keep
+/// theirs for when they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Widths([u16; Column::ALL.len()]);
+
+impl Default for Widths {
+    fn default() -> Widths {
+        Widths::from_bytes([0; Widths::BYTES])
+    }
+}
+
+impl Widths {
+    pub const BYTES: usize = 2 * Column::ALL.len();
+
+    /// From saved bytes, two per column. Zero, as for a column that wasn't saved, means the
+    /// column's default width.
+    pub fn from_bytes(bytes: [u8; Widths::BYTES]) -> Widths {
+        let mut widths = Widths([0; Column::ALL.len()]);
+        for column in Column::ALL {
+            let i = column as usize;
+            widths.0[i] = match u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]) {
+                0 => column.default_width(),
+                width => width,
+            };
+        }
+        widths
+    }
+
+    pub fn to_bytes(self) -> [u8; Widths::BYTES] {
+        let mut bytes = [0; Widths::BYTES];
+        for (pair, width) in bytes.chunks_exact_mut(2).zip(self.0) {
+            pair.copy_from_slice(&width.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// A column's width in pixels.
+    pub fn pixels(self, column: Column, scale: f32) -> i32 {
+        (f32::from(self.0[column as usize]) * scale).round() as i32
+    }
+
+    /// Notes the width in pixels a column was given. One dragged shut keeps the width it
+    /// had, so that it comes back the next time the app is started.
+    pub fn set_pixels(&mut self, column: Column, pixels: i32, scale: f32) {
+        if pixels > 0 {
+            // `as` stops at the largest u16.
+            self.0[column as usize] = ((pixels as f32 / scale).round() as u16).max(1);
+        }
+    }
+}
+
+/// The letters Explorer shows for an item's Windows file attributes, e.g. "RHA".
+pub fn attribute_letters(attributes: u32) -> String {
+    const LETTERS: [(u32, char); 14] = [
+        (0x1, 'R'),      // read-only
+        (0x2, 'H'),      // hidden
+        (0x4, 'S'),      // system
+        (0x10, 'D'),     // folder
+        (0x20, 'A'),     // ready for archiving
+        (0x80, 'N'),     // none of the others
+        (0x100, 'T'),    // temporary
+        (0x400, 'L'),    // link, or a cloud file's placeholder
+        (0x800, 'C'),    // compressed
+        (0x1000, 'O'),   // offline
+        (0x2000, 'I'),   // left out of the search index
+        (0x4000, 'E'),   // encrypted
+        (0x80000, 'P'),  // always kept on this device
+        (0x100000, 'U'), // online only
+    ];
+    LETTERS
+        .iter()
+        .filter(|(bit, _)| attributes & bit != 0)
+        .map(|&(_, letter)| letter)
+        .collect()
+}
+
+fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Sorts a folder's items by a column. Folders always stay above files, as in Explorer;
+/// items that tie on the column are kept in name order.
+pub fn sort_entries<'k>(
+    entries: &mut [Entry],
+    by: Column,
+    ascending: bool,
+    type_name: impl Fn(&Entry) -> &'k str,
+) {
+    entries.sort_by(|a, b| {
+        let column = match by {
+            Column::Name => cmp_ignore_case(&a.name, &b.name),
+            Column::Modified => a.modified.cmp(&b.modified),
+            Column::Type => cmp_ignore_case(type_name(a), type_name(b)),
+            Column::Size => a.size.cmp(&b.size),
+            Column::Created => a.created.cmp(&b.created),
+            Column::Accessed => a.accessed.cmp(&b.accessed),
+            Column::Extension => cmp_ignore_case(a.extension_as_named(), b.extension_as_named()),
+            Column::Attributes => {
+                attribute_letters(a.attributes).cmp(&attribute_letters(b.attributes))
+            }
+        };
+        let column = if ascending { column } else { column.reverse() };
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then(column)
+            .then_with(|| cmp_ignore_case(&a.name, &b.name))
+    });
+}
+
+/// A choice in a column's filter: the items that share a value, such as a type, or fall in
+/// the same range, such as "Last week". The names and ranges are Explorer's.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Group {
+    /// Where it comes in the list of choices. Those with the same rank go by label.
+    rank: u8,
+    pub label: String,
+}
+
+impl Group {
+    fn new(rank: u8, label: impl Into<String>) -> Group {
+        let label = label.into();
+        Group { rank, label }
+    }
+
+    /// For items that have no value in the column, such as a folder's size.
+    fn unspecified() -> Group {
+        Group::new(u8::MAX, "Unspecified")
+    }
+}
+
+/// The first and last of the days picked in a date column's calendar, counted from
+/// 1 January 1601.
+pub type Days = (i64, i64);
+
+/// What it takes to put items in groups, beyond the items themselves.
+pub struct Grouping<T, D> {
+    /// An item's type name.
+    pub type_name: T,
+    /// The local day a FILETIME falls on, counted from 1 January 1601, a Monday.
+    pub local_day: D,
+    pub today: i64,
+    /// The day the user's weeks start on, where 0 is Monday.
+    pub first_weekday: i64,
+}
+
+impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
+    /// The choice in a column's filter that an item belongs to.
+    pub fn group(&self, entry: &Entry, column: Column) -> Group {
+        match column {
+            Column::Name => name_group(&entry.name),
+            Column::Modified | Column::Created | Column::Accessed => self.date_group(entry, column),
+            Column::Type => Group::new(0, (self.type_name)(entry)),
+            Column::Size if entry.is_dir => Group::unspecified(),
+            Column::Size => size_group(entry.size),
+            Column::Extension => match entry.extension() {
+                extension if extension.is_empty() => Group::unspecified(),
+                extension => Group::new(0, format!(".{extension}")),
+            },
+            Column::Attributes => match attribute_letters(entry.attributes) {
+                letters if letters.is_empty() => Group::unspecified(),
+                letters => Group::new(0, letters),
+            },
+        }
+    }
+
+    /// The day of an item's date in a column, if it has one there.
+    fn day(&self, entry: &Entry, column: Column) -> Option<i64> {
+        let time = match column {
+            Column::Modified => entry.modified,
+            Column::Created => entry.created,
+            Column::Accessed => entry.accessed,
+            _ => 0,
+        };
+        (time != 0).then(|| (self.local_day)(time)).flatten()
+    }
+
+    fn date_group(&self, entry: &Entry, column: Column) -> Group {
+        let Some(day) = self.day(entry, column) else {
+            return Group::unspecified();
+        };
+        let today = self.today;
+        let week = today - (today - self.first_weekday).rem_euclid(7);
+        let months_ago = month_number(today) - month_number(day);
+        let (rank, label) = if day > today {
+            (0, "In the future")
+        } else if day == today {
+            (1, "Today")
+        } else if day == today - 1 {
+            (2, "Yesterday")
+        } else if day >= week {
+            (3, "Earlier this week")
+        } else if day >= week - 7 {
+            (4, "Last week")
+        } else if months_ago == 0 {
+            (5, "Earlier this month")
+        } else if months_ago == 1 {
+            (6, "Last month")
+        } else if month_number(day) / 12 == month_number(today) / 12 {
+            (7, "Earlier this year")
+        } else {
+            (8, "A long time ago")
+        };
+        Group::new(rank, label)
+    }
+
+    /// The choices to list in a column's filter: the groups that `entries` fall in, and
+    /// those already ticked, so that they can be unticked even if their items are gone.
+    pub fn choices<'e>(
+        &self,
+        entries: impl Iterator<Item = &'e Entry>,
+        column: Column,
+        filters: &Filters,
+    ) -> Vec<Group> {
+        let mut groups: HashSet<Group> = entries.map(|e| self.group(e, column)).collect();
+        groups.extend(filters.ticked(column).iter().cloned());
+        let mut groups: Vec<Group> = groups.into_iter().collect();
+        groups.sort_by(|a, b| {
+            a.rank
+                .cmp(&b.rank)
+                .then_with(|| cmp_ignore_case(&a.label, &b.label))
+        });
+        groups
+    }
+}
+
+fn name_group(name: &str) -> Group {
+    let first = name.chars().next().unwrap_or_default().to_ascii_uppercase();
+    let (rank, label) = match first {
+        '0'..='9' => (0, "0 - 9"),
+        'A'..='H' => (1, "A - H"),
+        'I'..='P' => (2, "I - P"),
+        'Q'..='Z' => (3, "Q - Z"),
+        _ => (4, "Other"),
+    };
+    Group::new(rank, label)
+}
+
+fn size_group(bytes: u64) -> Group {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    let (rank, label) = match bytes {
+        0 => (0, "Empty (0 KB)"),
+        _ if bytes <= 16 * KB => (1, "Tiny (0 - 16 KB)"),
+        _ if bytes <= MB => (2, "Small (16 KB - 1 MB)"),
+        _ if bytes <= 128 * MB => (3, "Medium (1 - 128 MB)"),
+        _ if bytes <= GB => (4, "Large (128 MB - 1 GB)"),
+        _ if bytes <= 4 * GB => (5, "Huge (1 - 4 GB)"),
+        _ => (6, "Gigantic (> 4 GB)"),
+    };
+    Group::new(rank, label)
+}
+
+/// The month a day (counted from 1 January 1601) is in, counted from January of year 0.
+fn month_number(day: i64) -> i64 {
+    // Counts in years that start in March, so that a leap day comes last, and in the
+    // 400-year cycles that the calendar repeats in. 1 March 1600 was 306 days earlier.
+    let day = day + 306;
+    let cycle = day.div_euclid(146_097);
+    let day = day.rem_euclid(146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let months_from_march = (5 * day + 2) / 153;
+    (1600 + 400 * cycle + year) * 12 + 2 + months_from_march
+}
+
+/// What is picked in the columns' filters: choices that are ticked, and days in a date
+/// column's calendar. An item is shown if, in every column that has any picked, it belongs
+/// to one of the choices or was dated on one of the days.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Filters([(Vec<Group>, Option<Days>); Column::ALL.len()]);
+
+impl Filters {
+    pub fn ticked(&self, column: Column) -> &[Group] {
+        &self.0[column as usize].0
+    }
+
+    pub fn days(&self, column: Column) -> Option<Days> {
+        self.0[column as usize].1
+    }
+
+    /// Picks days in a date column's calendar, or none. Returns false if they already were.
+    pub fn set_days(&mut self, column: Column, days: Option<Days>) -> bool {
+        std::mem::replace(&mut self.0[column as usize].1, days) != days
+    }
+
+    /// Drops the days picked in every column. Returns whether there were any.
+    pub fn clear_days(&mut self) -> bool {
+        let mut cleared = false;
+        for (_, days) in &mut self.0 {
+            cleared |= days.take().is_some();
+        }
+        cleared
+    }
+
+    /// Whether a column is filtered.
+    pub fn has(&self, column: Column) -> bool {
+        !self.ticked(column).is_empty() || self.days(column).is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !Column::ALL.into_iter().any(|column| self.has(column))
+    }
+
+    /// Ticks or unticks a choice. Returns false if it already was.
+    pub fn set(&mut self, column: Column, group: &Group, ticked: bool) -> bool {
+        let groups = &mut self.0[column as usize].0;
+        if groups.contains(group) == ticked {
+            return false;
+        }
+        if ticked {
+            groups.push(group.clone());
+        } else {
+            groups.retain(|g| g != group);
+        }
+        true
+    }
+
+    /// Drops the filters of columns that aren't shown. Returns whether there were any.
+    pub fn keep_only(&mut self, columns: Columns) -> bool {
+        let mut dropped = false;
+        for column in Column::ALL {
+            if !columns.contains(column) && self.has(column) {
+                self.0[column as usize] = Default::default();
+                dropped = true;
+            }
+        }
+        dropped
+    }
+
+    /// Whether to show an item.
+    pub fn allow<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>>(
+        &self,
+        entry: &Entry,
+        grouping: &Grouping<T, D>,
+    ) -> bool {
+        Column::ALL.into_iter().all(|column| {
+            if !self.has(column) {
+                return true;
+            }
+            let picked = self.days(column).is_some_and(|(first, last)| {
+                let day = grouping.day(entry, column);
+                day.is_some_and(|day| (first..=last).contains(&day))
+            });
+            picked || self.ticked(column).contains(&grouping.group(entry, column))
+        })
+    }
+}
+
+/// Where each item of `old` is in `new`, a later reading of the same folder, by name.
+/// `None` for items that are gone.
+pub fn new_positions(old: &[Entry], new: &[Entry]) -> Vec<Option<usize>> {
+    let places: HashMap<&str, usize> = new
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.name.as_str(), i))
+        .collect();
+    old.iter()
+        .map(|e| places.get(e.name.as_str()).copied())
+        .collect()
+}
+
+#[cfg(windows)]
+fn attributes(meta: &fs::Metadata) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes()
+}
+
+#[cfg(not(windows))]
+fn attributes(_meta: &fs::Metadata) -> u32 {
+    0
+}
+
+/// Whether an item with these Windows file attributes is hidden, and whether to list it.
+/// Items marked both hidden and system (desktop.ini, the Recycle Bin's folder, the page
+/// file) are Windows' own "protected operating system files", which Explorer leaves out
+/// even when it shows hidden items.
+fn visibility(attributes: u32, show_hidden: bool) -> (bool, bool) {
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+    let hidden = attributes & HIDDEN != 0;
+    let protected = hidden && attributes & SYSTEM != 0;
+    (hidden, !hidden || (show_hidden && !protected))
+}
+
+/// When an item was modified, created and last accessed, as FILETIMEs (0 if unknown).
+#[cfg(windows)]
+fn filetimes(meta: &fs::Metadata) -> [u64; 3] {
+    use std::os::windows::fs::MetadataExt;
+    [
+        meta.last_write_time(),
+        meta.creation_time(),
+        meta.last_access_time(),
+    ]
+}
+
+#[cfg(not(windows))]
+fn filetimes(meta: &fs::Metadata) -> [u64; 3] {
+    // Convert Unix time to FILETIME so the rest of the code sees one format.
+    [meta.modified(), meta.created(), meta.accessed()].map(|time| {
+        time.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64 / 100 + 116_444_736_000_000_000)
+            .unwrap_or(0)
+    })
+}
+
+/// Reads a folder. Hidden items are left out unless `show_hidden`.
+/// Folders come first, then everything is sorted by name, ignoring case.
+/// With `folders_only`, files are left out (used by the tree).
+pub fn read_folder(
+    path: &Path,
+    folders_only: bool,
+    show_hidden: bool,
+) -> std::io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    for item in fs::read_dir(path)?.filter_map(Result::ok) {
+        // On Windows this metadata comes straight from the directory listing: no extra disk access.
+        let Ok(mut meta) = item.metadata() else {
+            continue;
+        };
+        // A link's own attributes count, not its target's: Windows hides the old folder
+        // names it keeps as links, such as "Documents and Settings", but not their targets.
+        let attributes = attributes(&meta);
+        let (hidden, visible) = visibility(attributes, show_hidden);
+        if !visible {
+            continue;
+        }
+        if meta.file_type().is_symlink() {
+            // Follow links and junctions so a link to a folder behaves like a folder.
+            match fs::metadata(item.path()) {
+                Ok(target) => meta = target,
+                Err(_) => continue,
+            }
+        }
+        if folders_only && !meta.is_dir() {
+            continue;
+        }
+        let [modified, created, accessed] = filetimes(&meta);
+        entries.push(Entry {
+            name: item.file_name().to_string_lossy().into_owned(),
+            is_dir: meta.is_dir(),
+            hidden,
+            size: if meta.is_dir() { 0 } else { meta.len() },
+            modified,
+            created,
+            accessed,
+            attributes,
+            kind: 0,
+        });
+    }
+    sort_entries(&mut entries, Column::Name, true, |_| "");
+    entries.shrink_to_fit();
+    Ok(entries)
+}
+
+/// Where to paste an item called `name` into `folder` without overwriting anything:
+/// `name` itself if free, else Explorer-style "name - Copy", "name - Copy (2)" and so on.
+/// The " - Copy" goes before a file's extension. `taken` says whether a path is in use.
+pub fn unique_destination(
+    folder: &Path,
+    name: &str,
+    is_dir: bool,
+    taken: impl Fn(&Path) -> bool,
+) -> std::path::PathBuf {
+    let first = folder.join(name);
+    if !taken(&first) {
+        return first;
+    }
+    let (stem, ext) = match (is_dir, name.rfind('.')) {
+        (false, Some(dot)) if dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    (1..)
+        .map(|n| {
+            let suffix = if n == 1 {
+                " - Copy".to_owned()
+            } else {
+                format!(" - Copy ({n})")
+            };
+            folder.join(format!("{stem}{suffix}{ext}"))
+        })
+        .find(|candidate| !taken(candidate))
+        .expect("an unused name exists")
+}
+
+/// Checks a new name typed for a file or folder. Returns the name as Windows will store it
+/// (trailing spaces and dots are dropped), or a message saying what's wrong.
+pub fn validate_name(name: &str) -> Result<String, String> {
+    let name = name.trim_start_matches(' ').trim_end_matches([' ', '.']);
+    if name.is_empty() {
+        return Err("You must type a name.".into());
+    }
+    const BAD: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+    if name.contains(BAD) || name.chars().any(|c| (c as u32) < 32) {
+        return Err(
+            "A file name can't contain any of these characters:\n\\ / : * ? \" < > |".into(),
+        );
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
+        return Err(format!(
+            "\"{name}\" is a name Windows reserves for devices."
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// The part of a file name before its extension, which Explorer selects when renaming.
+/// Folders, and names like ".gitignore", have no extension.
+pub fn name_stem_len(name: &str, is_dir: bool) -> usize {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && !is_dir => name[..dot].encode_utf16().count(),
+        _ => name.encode_utf16().count(),
+    }
+}
+
+/// Whether renaming a file from `old` to `new` changes its extension (ignoring case).
+pub fn extension_changed(old: &str, new: &str) -> bool {
+    let ext = |n: &str| match n.rfind('.') {
+        Some(dot) if dot > 0 => n[dot + 1..].to_lowercase(),
+        _ => String::new(),
+    };
+    ext(old) != ext(new)
+}
+
+/// Formats a size the way Explorer's status bar does: "512 bytes", "4.50 KB", "12.3 MB",
+/// "456 GB", with three significant figures, cut off rather than rounded.
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let units = ["KB", "MB", "GB", "TB", "PB"];
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1000.0 && unit + 1 < units.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let decimals: i32 = if value < 10.0 {
+        2
+    } else if value < 100.0 {
+        1
+    } else {
+        0
+    };
+    let scale = 10f64.powi(decimals);
+    let cut = (value * scale).floor() / scale;
+    format!("{cut:.prec$} {}", units[unit], prec = decimals as usize)
+}
+
+/// The status bar's two texts: how many items the folder holds, and how many are selected
+/// (with their total size when only files are selected), e.g. "24 items" and
+/// "3 items selected  1.20 MB". The second is empty when nothing is selected.
+pub fn status_texts(total: usize, selected: usize, selected_size: Option<u64>) -> (String, String) {
+    let items = |n: usize| {
+        if n == 1 {
+            "1 item".to_owned()
+        } else {
+            format!("{n} items")
+        }
+    };
+    let total = items(total);
+    let selected = match (selected, selected_size) {
+        (0, _) => String::new(),
+        (n, Some(size)) => format!("{} selected  {}", items(n), format_bytes(size)),
+        (n, None) => format!("{} selected", items(n)),
+    };
+    (total, selected)
+}
+
+/// Formats a size the way Explorer does: whole KB, rounded up, with thousands separators.
+pub fn format_size(bytes: u64) -> String {
+    let digits = bytes.div_ceil(1024).to_string();
+    let mut out = String::with_capacity(digits.len() + 6);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.push_str(" KB");
+    out
+}
+
+/// What dropping dragged items on a folder does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropAction {
+    /// Not allowed here (the cursor shows a "no" sign).
+    None,
+    Copy,
+    Move,
+}
+
+/// Explorer's rules for a drop of `sources` on `folder`: a move within one drive and a copy
+/// between drives; holding Ctrl copies and Shift moves. Nothing can go into itself or one
+/// of its own subfolders, and moving items to the folder they are already in does nothing.
+/// (Ctrl+Shift makes shortcuts in Explorer, which this app doesn't, so it is refused.)
+pub fn drop_action(sources: &[PathBuf], folder: &Path, ctrl: bool, shift: bool) -> DropAction {
+    let folder = normalise(folder);
+    if sources.is_empty() || folder.is_empty() || (ctrl && shift) {
+        return DropAction::None;
+    }
+    let sources: Vec<String> = sources.iter().map(|s| normalise(s)).collect();
+    let inside = |path: &str, ancestor: &str| {
+        path == ancestor
+            || path
+                .strip_prefix(ancestor)
+                .is_some_and(|rest| rest.starts_with('\\') || ancestor.ends_with('\\'))
+    };
+    if sources.iter().any(|s| inside(&folder, s)) {
+        return DropAction::None;
+    }
+    let moving = if ctrl {
+        false
+    } else if shift {
+        true
+    } else {
+        sources.iter().all(|s| volume(s) == volume(&folder))
+    };
+    if !moving {
+        return DropAction::Copy;
+    }
+    let parent = |path: &str| match path.rfind('\\') {
+        // "c:\\x" has the parent "c:\\", kept with its backslash, as `normalise` keeps it.
+        Some(i) if path[..i].ends_with(':') => path[..=i].to_owned(),
+        Some(i) => path[..i].to_owned(),
+        None => String::new(),
+    };
+    if sources.iter().all(|s| parent(s) == folder) {
+        DropAction::None
+    } else {
+        DropAction::Move
+    }
+}
+
+/// Lowercases a Windows path, uses backslashes only, and drops a trailing backslash (but
+/// keeps a drive root's, "c:\\"), so paths can be compared as text.
+fn normalise(path: &Path) -> String {
+    let mut text = path.to_string_lossy().to_lowercase().replace('/', "\\");
+    while text.ends_with('\\') && !text.ends_with(":\\") && text.len() > 1 {
+        text.pop();
+    }
+    text
+}
+
+/// The drive ("c:") or network share ("\\\\server\\share") a normalised path is on.
+fn volume(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix("\\\\") {
+        let end = rest
+            .match_indices('\\')
+            .nth(1)
+            .map_or(rest.len(), |(i, _)| i);
+        &path[..end + 2]
+    } else {
+        path.find(':').map_or("", |i| &path[..=i])
+    }
+}
+
+/// Turns what was typed or pasted into the address bar into a full path, as Explorer
+/// does: quotes and spaces around it are dropped, `/` works as `\`, "C:" means the drive's
+/// root, `.` and `..` are followed, and a path that doesn't start with a drive or `\\` is
+/// taken from `current`. Environment variables (%USERPROFILE%) must already be expanded.
+/// None if nothing was typed or a relative path has no folder to start from.
+pub fn parse_typed_path(text: &str, current: &Path) -> Option<PathBuf> {
+    let text = text.trim().trim_matches('"').trim().replace('/', "\\");
+    if text.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let (root, rest) = if let Some(unc) = text.strip_prefix("\\\\") {
+        // \\server\share: both parts belong to the root.
+        let parts: Vec<&str> = unc.splitn(3, '\\').collect();
+        if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+            return None;
+        }
+        (
+            format!("\\\\{}\\{}\\", parts[0], parts[1]),
+            parts.get(2).copied().unwrap_or("").to_owned(),
+        )
+    } else if has_drive {
+        let rest = text[2..].trim_start_matches('\\');
+        (
+            format!("{}:\\", text[..1].to_ascii_uppercase()),
+            rest.to_owned(),
+        )
+    } else {
+        let base = current.to_string_lossy().into_owned();
+        if base.is_empty() {
+            return None;
+        }
+        let rel = if let Some(rest) = text.strip_prefix('\\') {
+            // "\Windows" is from the root of the current drive.
+            let root_len = parse_typed_path(&base, Path::new(""))?
+                .to_string_lossy()
+                .find('\\')
+                .map_or(0, |i| i + 1);
+            return parse_typed_path(&format!("{}{}", &base[..root_len], rest), current);
+        } else {
+            text
+        };
+        return parse_typed_path(
+            &format!("{}\\{}", base.trim_end_matches('\\'), rel),
+            current,
+        );
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(PathBuf::from(format!("{root}{}", parts.join("\\"))))
+}
+
+/// Whether a path is a drive's root, such as "C:\\".
+pub fn is_drive_root(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', b'\\'] if letter.is_ascii_alphabetic())
+}
+
+/// Where Up goes from a folder. From a drive that is "This PC", whose path is empty; from
+/// there, or from a network share, there is nowhere to go.
+pub fn up_from(folder: &Path) -> Option<PathBuf> {
+    if is_drive_root(&folder.to_string_lossy()) {
+        return Some(PathBuf::new());
+    }
+    folder.parent().map(Path::to_path_buf)
+}
+
+/// A path as one command-line argument, quoted for Windows' rules (as Rust's own argument
+/// parsing reads them): a trailing backslash, as in "C:\\", is doubled so it doesn't
+/// escape the closing quote.
+pub fn command_line_arg(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trailing = text.len() - text.trim_end_matches('\\').len();
+    format!("\"{}{}\"", text, "\\".repeat(trailing))
+}
+
+/// The text Explorer's "Copy as path" puts on the clipboard: each path in double quotes,
+/// one per line.
+pub fn copy_as_path_text(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("\"{}\"", p.display()))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+// ---- Undo and redo ----
+
+/// What has been done, for Undo, and what was undone, for Redo, each with the latest last.
+/// An action is taken off its list to be reversed, and what really came of it is put on the
+/// other one.
+pub struct History<A> {
+    done: Vec<A>,
+    undone: Vec<A>,
+}
+
+impl<A> Default for History<A> {
+    fn default() -> Self {
+        History {
+            done: Vec::new(),
+            undone: Vec::new(),
+        }
+    }
+}
+
+impl<A> History<A> {
+    /// Something new was done. What was undone before it can't be done again, as it may no
+    /// longer make sense.
+    pub fn did(&mut self, action: A) {
+        self.done.push(action);
+        self.undone.clear();
+    }
+
+    /// An action from `take_done` was undone.
+    pub fn undid(&mut self, action: A) {
+        self.undone.push(action);
+    }
+
+    /// An action from `take_undone` was done again.
+    pub fn redid(&mut self, action: A) {
+        self.done.push(action);
+    }
+
+    pub fn take_done(&mut self) -> Option<A> {
+        self.done.pop()
+    }
+
+    pub fn take_undone(&mut self) -> Option<A> {
+        self.undone.pop()
+    }
+
+    pub fn last_done(&self) -> Option<&A> {
+        self.done.last()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.undone.is_empty()
+    }
+}
+
+// ---- Quick access ----
+
+/// What the right-click menu offers to do with the folders it is for.
+#[derive(Debug, PartialEq)]
+pub enum PinChoice {
+    Pin(Vec<PathBuf>),
+    Unpin(Vec<PathBuf>),
+}
+
+/// Offers to pin the folders that aren't yet, or to unpin them all if they are. `items` are
+/// (path, whether it is a folder). None if there are files among them: as in Explorer, only
+/// folders and drives can be pinned.
+pub fn pin_choice(items: Vec<(PathBuf, bool)>, pinned: &[PathBuf]) -> Option<PinChoice> {
+    if items.is_empty() || items.iter().any(|&(_, is_dir)| !is_dir) {
+        return None;
+    }
+    let (already, new): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .map(|(path, _)| path)
+        .partition(|path| pinned.iter().any(|p| recycle::same_path(p, path)));
+    Some(if new.is_empty() {
+        PinChoice::Unpin(already)
+    } else {
+        PinChoice::Pin(new)
+    })
+}
+
+/// Whether a path is of the file Windows keeps the pinned folders in. Its name is a hash,
+/// the same on every computer. The path may be followed by nulls.
+pub fn is_quick_access_file(path: &str) -> bool {
+    let path = path.split('\0').next().unwrap_or_default();
+    let name = path.rsplit('\\').next().unwrap_or_default();
+    name.eq_ignore_ascii_case("f01b4d95cf55d32a.automaticDestinations-ms")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icons_shrink_without_dark_edges() {
+        // A white pixel among see-through black ones stays white, only fainter.
+        assert_eq!(
+            shrink_icon(&[0xFFFF_FFFF, 0, 0, 0], 2, 1),
+            Some(vec![0x40FF_FFFF])
+        );
+        assert_eq!(shrink_icon(&[0; 4], 2, 1), Some(vec![0]));
+        assert_eq!(shrink_icon(&[0; 4], 2, 2), None);
+    }
+
+    #[test]
+    fn windows_fit_the_screen() {
+        // Left alone, moved, and shrunk.
+        assert_eq!(fit_between(100, 500, 0, 1000), (100, 500));
+        assert_eq!(fit_between(700, 500, 0, 1000), (500, 500));
+        assert_eq!(fit_between(-1900, 2200, -1920, 0), (-1920, 1920));
+    }
+
+    #[test]
+    fn pictures_are_premultiplied_once() {
+        let mut straight = [0x80FF_0000, 0xFF10_2030, 0x00FF_FFFF];
+        assert!(premultiply(&mut straight));
+        assert_eq!(straight, [0x8080_0000, 0xFF10_2030, 0]);
+        let before = straight;
+        assert!(premultiply(&mut straight));
+        assert_eq!(straight, before);
+        // Fully transparent, and an alpha that was never filled in.
+        assert!(premultiply(&mut [0, 0]));
+        let mut unfilled = [0x0012_3456, 0];
+        assert!(!premultiply(&mut unfilled));
+        assert_eq!(unfilled, [0x0012_3456, 0]);
+    }
+
+    #[test]
+    fn pictures_shrink_to_fit() {
+        assert_eq!(shrink(&[1; 6], 3, 3), None);
+        assert_eq!(shrink(&[], 0, 3), None);
+        // Each pair of pixels becomes their average, transparent ones included.
+        let wide = [0xFF00_0000, 0xFF00_00FE, 0, 0x8080_0000];
+        let small = vec![0xFF00_007F, 0x4040_0000];
+        assert_eq!(shrink(&wide, 4, 2), Some((small, 2, 1)));
+        // The proportions are kept.
+        let (pixels, width, height) = shrink(&[7; 300 * 150], 300, 96).unwrap();
+        assert_eq!((width, height), (96, 48));
+        assert!(pixels.len() == 96 * 48 && pixels.iter().all(|&pixel| pixel == 7));
+    }
+
+    #[test]
+    fn views_are_saved_by_number_and_zoom_in_order() {
+        for (i, view) in View::ALL.into_iter().enumerate() {
+            assert_eq!(view as usize, i + 1);
+            assert_eq!(View::from_number(view as u64), Some(view));
+        }
+        assert_eq!(View::from_number(0), None);
+        assert_eq!(View::from_number(9), None);
+        assert_eq!(View::Details.zoomed(true), View::List);
+        assert_eq!(View::Details.zoomed(false), View::Tiles);
+        assert_eq!(View::ExtraLargeIcons.zoomed(true), View::ExtraLargeIcons);
+        assert_eq!(View::Content.zoomed(false), View::Content);
+    }
+
+    #[test]
+    fn up_from_a_drive_is_this_pc() {
+        assert!(is_drive_root("C:\\") && is_drive_root("z:\\"));
+        for path in ["", "C:", "C:\\Work", "\\\\server\\share\\", "1:\\"] {
+            assert!(!is_drive_root(path), "{path}");
+        }
+        assert_eq!(up_from(Path::new("C:\\")), Some(PathBuf::new()));
+        assert_eq!(up_from(Path::new("")), None);
+        let folder = Path::new("C:\\").join("Work");
+        assert_eq!(up_from(&folder.join("Plans")), Some(folder));
+    }
+
+    #[test]
+    fn pinning_is_offered_until_every_folder_is_pinned() {
+        let folder = |p: &str| (PathBuf::from(p), true);
+        let file = |p: &str| (PathBuf::from(p), false);
+        let pinned = [PathBuf::from("C:\\Work")];
+        let choice = |items: &[(PathBuf, bool)]| pin_choice(items.to_vec(), &pinned);
+
+        // Paths match whatever their case.
+        assert_eq!(
+            choice(&[folder("c:\\work")]),
+            Some(PinChoice::Unpin(vec!["c:\\work".into()]))
+        );
+        // Those already pinned are left alone while there are others to pin.
+        assert_eq!(
+            choice(&[folder("C:\\Work"), folder("C:\\New")]),
+            Some(PinChoice::Pin(vec!["C:\\New".into()]))
+        );
+        // Files can't be pinned.
+        assert_eq!(choice(&[file("C:\\b")]), None);
+        assert_eq!(choice(&[folder("C:\\New"), file("C:\\b")]), None);
+        assert_eq!(choice(&[]), None);
+    }
+
+    #[test]
+    fn the_quick_access_file_is_known_by_name() {
+        let folder = "C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Windows\\Recent";
+        let ours = "F01B4D95CF55D32A.automaticDestinations-ms";
+        assert!(is_quick_access_file(&format!("{folder}\\{ours}")));
+        assert!(is_quick_access_file(&format!("{folder}\\{ours}\0\0")));
+        assert!(!is_quick_access_file(&format!(
+            "{folder}\\9b9cdc69c1c24e2b.automaticDestinations-ms"
+        )));
+        assert!(!is_quick_access_file(""));
+    }
+
+    #[test]
+    fn items_are_found_again_after_a_change() {
+        let read = |names: &[&str]| -> Vec<Entry> {
+            names
+                .iter()
+                .map(|name| Entry {
+                    name: name.to_string(),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let old = read(&["b.txt", "c.txt", "d.txt"]);
+        // "a.txt" was added and "c.txt" deleted.
+        let new = read(&["a.txt", "b.txt", "d.txt"]);
+        assert_eq!(new_positions(&old, &new), [Some(1), None, Some(2)]);
+        assert_eq!(new_positions(&old, &old), [Some(0), Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn paste_names_avoid_existing_items() {
+        let dir = Path::new("D");
+        let taken = |used: &'static [&'static str]| {
+            move |p: &Path| used.iter().any(|u| p == Path::new("D").join(u))
+        };
+        assert_eq!(
+            unique_destination(dir, "a.txt", false, taken(&[])),
+            dir.join("a.txt")
+        );
+        assert_eq!(
+            unique_destination(dir, "a.txt", false, taken(&["a.txt"])),
+            dir.join("a - Copy.txt")
+        );
+        assert_eq!(
+            unique_destination(dir, "a.txt", false, taken(&["a.txt", "a - Copy.txt"])),
+            dir.join("a - Copy (2).txt")
+        );
+        assert_eq!(
+            unique_destination(dir, "v1.2", true, taken(&["v1.2"])),
+            dir.join("v1.2 - Copy")
+        );
+        assert_eq!(
+            unique_destination(dir, ".gitignore", false, taken(&[".gitignore"])),
+            dir.join(".gitignore - Copy")
+        );
+    }
+
+    #[test]
+    fn checks_new_names() {
+        assert_eq!(validate_name("  report.txt  ").unwrap(), "report.txt");
+        assert_eq!(validate_name("notes...").unwrap(), "notes");
+        assert!(validate_name("   ").is_err());
+        assert!(validate_name("a/b").is_err());
+        assert!(validate_name("what?").is_err());
+        assert!(validate_name("con").is_err());
+        assert!(validate_name("Com1.txt").is_err());
+        assert!(validate_name("com0").is_ok());
+        assert!(validate_name("console").is_ok());
+        assert_eq!(name_stem_len("photo.jpeg", false), 5);
+        assert_eq!(name_stem_len("photo.jpeg", true), 10);
+        assert_eq!(name_stem_len(".gitignore", false), 10);
+        assert!(extension_changed("a.txt", "a.md"));
+        assert!(!extension_changed("a.TXT", "b.txt"));
+        assert!(extension_changed("a", "a.txt"));
+    }
+
+    #[test]
+    fn status_bar_texts() {
+        assert_eq!(format_bytes(0), "0 bytes");
+        assert_eq!(format_bytes(1023), "1023 bytes");
+        assert_eq!(format_bytes(1024), "1.00 KB");
+        assert_eq!(format_bytes(4607), "4.49 KB");
+        assert_eq!(format_bytes(12_900_000), "12.3 MB");
+        assert_eq!(format_bytes(1_000 * 1024), "0.97 MB");
+        assert_eq!(format_bytes(500 * 1024 * 1024 * 1024), "500 GB");
+        assert_eq!(
+            status_texts(1, 0, None),
+            ("1 item".to_owned(), String::new())
+        );
+        assert_eq!(
+            status_texts(24, 3, Some(1_258_291)),
+            (
+                "24 items".to_owned(),
+                "3 items selected  1.19 MB".to_owned()
+            )
+        );
+        assert_eq!(status_texts(5, 1, None).1, "1 item selected");
+    }
+
+    #[test]
+    fn sizes_round_up_to_kb() {
+        assert_eq!(format_size(0), "0 KB");
+        assert_eq!(format_size(1), "1 KB");
+        assert_eq!(format_size(1024), "1 KB");
+        assert_eq!(format_size(1025), "2 KB");
+        assert_eq!(format_size(1024 * 1_234_567), "1,234,567 KB");
+    }
+
+    fn entry(name: &str, is_dir: bool, size: u64, modified: u64) -> Entry {
+        Entry {
+            name: name.into(),
+            is_dir,
+            size,
+            modified,
+            ..Default::default()
+        }
+    }
+
+    fn names(entries: &[Entry]) -> Vec<&str> {
+        entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn sorts_by_each_column_with_folders_first() {
+        let mut items = vec![
+            entry("b.txt", false, 300, 2),
+            entry("Zed", true, 0, 1),
+            entry("a.png", false, 100, 3),
+            entry("apps", true, 0, 5),
+            entry("C.txt", false, 200, 1),
+        ];
+        let type_of = |e: &Entry| {
+            if e.is_dir {
+                "File folder"
+            } else if e.name.ends_with("txt") {
+                "Text"
+            } else {
+                "PNG"
+            }
+        };
+
+        sort_entries(&mut items, Column::Name, true, type_of);
+        assert_eq!(names(&items), ["apps", "Zed", "a.png", "b.txt", "C.txt"]);
+        sort_entries(&mut items, Column::Name, false, type_of);
+        assert_eq!(names(&items), ["Zed", "apps", "C.txt", "b.txt", "a.png"]);
+        sort_entries(&mut items, Column::Size, true, type_of);
+        assert_eq!(names(&items), ["apps", "Zed", "a.png", "C.txt", "b.txt"]);
+        sort_entries(&mut items, Column::Modified, false, type_of);
+        assert_eq!(names(&items), ["apps", "Zed", "a.png", "b.txt", "C.txt"]);
+        sort_entries(&mut items, Column::Type, true, type_of);
+        assert_eq!(names(&items), ["apps", "Zed", "a.png", "b.txt", "C.txt"]);
+        sort_entries(&mut items, Column::Type, false, type_of);
+        assert_eq!(names(&items), ["apps", "Zed", "b.txt", "C.txt", "a.png"]);
+    }
+
+    #[test]
+    fn sorts_by_the_optional_columns() {
+        let mut items = vec![
+            entry("b.TXT", false, 0, 0),
+            entry("a.zip", false, 0, 0),
+            entry("c.png", false, 0, 0),
+        ];
+        for (item, (created, accessed, attributes)) in
+            items
+                .iter_mut()
+                .zip([(3, 1, 0x20), (1, 2, 0x21), (2, 3, 0x22)])
+        {
+            item.created = created;
+            item.accessed = accessed;
+            item.attributes = attributes;
+        }
+        let mut sorted = |by| {
+            sort_entries(&mut items, by, true, |_| "");
+            names(&items).join(" ")
+        };
+        assert_eq!(sorted(Column::Created), "a.zip c.png b.TXT");
+        assert_eq!(sorted(Column::Accessed), "b.TXT a.zip c.png");
+        assert_eq!(sorted(Column::Extension), "c.png b.TXT a.zip");
+        // "A", "HA", "RA".
+        assert_eq!(sorted(Column::Attributes), "b.TXT c.png a.zip");
+    }
+
+    #[test]
+    fn columns_are_chosen_and_saved() {
+        use Column::*;
+        let shown = |c: Columns| c.left_to_right().collect::<Vec<_>>();
+        let default = Columns::default();
+        assert_eq!(shown(default), [Name, Modified, Type, Size]);
+
+        // A column that is turned on goes on the right.
+        let some = default
+            .toggled(Modified)
+            .toggled(Attributes)
+            .toggled(Created);
+        assert_eq!(shown(some), [Name, Type, Size, Attributes, Created]);
+        assert_eq!(Columns::from_bits(some.bits()), some);
+
+        // Name can't be turned off, and nonsense is dropped.
+        assert_eq!(default.toggled(Name), default);
+        assert_eq!(shown(Columns::from_bits(0)), [Name]);
+        assert_eq!(shown(Columns::from_bits(0x3F33)), [Name, Type]);
+        assert_eq!(shown(Columns::from_bits(u64::MAX)), [Name]);
+        // Every column fits.
+        assert_eq!(shown(Columns::from_bits(0x8765_4321)), Column::ALL);
+    }
+
+    #[test]
+    fn columns_are_reordered() {
+        use Column::*;
+        let shown = |c: Columns| c.left_to_right().collect::<Vec<_>>();
+        let default = Columns::default();
+        assert_eq!(default.order(), [0, 1, 2, 3]);
+
+        // Size dragged to the front. The control's indexes stay as they were.
+        let moved = default.reordered(&[3, 0, 1, 2]);
+        assert_eq!(shown(moved), [Size, Name, Modified, Type]);
+        assert_eq!(moved.at(0), Some(Name));
+        assert_eq!(moved.at(3), Some(Size));
+        assert_eq!(moved.at(4), None);
+        assert_eq!(moved.at(-1), None);
+        assert_eq!(moved.order(), [3, 0, 1, 2]);
+        assert_eq!(Columns::from_bits(moved.bits()), moved);
+
+        // Hiding a column keeps the order of the others.
+        let fewer = moved.toggled(Modified);
+        assert_eq!(shown(fewer), [Size, Name, Type]);
+        assert_eq!(fewer.order(), [2, 0, 1]);
+
+        // An order that isn't of these columns changes nothing.
+        assert_eq!(default.reordered(&[0, 1]), default);
+        assert_eq!(default.reordered(&[0, 1, 1, 2, 3]), default);
+        assert_eq!(default.reordered(&[0, 1, 1, 2]), default);
+    }
+
+    #[test]
+    fn column_widths_are_kept_at_any_scale() {
+        use Column::*;
+        let mut widths = Widths::default();
+        assert_eq!(widths.pixels(Name, 1.0), 320);
+        assert_eq!(widths.pixels(Size, 1.5), 150);
+
+        widths.set_pixels(Name, 451, 1.5);
+        widths.set_pixels(Size, 0, 1.5);
+        assert_eq!(widths.pixels(Name, 1.0), 301);
+        assert_eq!(widths.pixels(Size, 1.0), 100);
+        assert_eq!(Widths::from_bytes(widths.to_bytes()), widths);
+
+        // Reading back what was shown changes nothing.
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for pixels in 1..2000 {
+                widths.set_pixels(Name, pixels, scale);
+                let mut again = widths;
+                again.set_pixels(Name, widths.pixels(Name, scale), scale);
+                assert_eq!(again, widths);
+            }
+        }
+    }
+
+    #[test]
+    fn attributes_show_as_letters() {
+        assert_eq!(attribute_letters(0), "");
+        assert_eq!(attribute_letters(0x20), "A");
+        assert_eq!(attribute_letters(0x10 | 0x4 | 0x2), "HSD");
+        assert_eq!(attribute_letters(0x20 | 0x1 | 0x400), "RAL");
+    }
+
+    #[test]
+    fn folders_sort_first_and_files_can_be_left_out() {
+        let dir = std::env::temp_dir().join(format!("rsfe-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join("b_folder")).unwrap();
+        fs::write(dir.join("A_file.TXT"), "hi").unwrap();
+        fs::write(dir.join("c_file"), "").unwrap();
+
+        let all = read_folder(&dir, false, false).unwrap();
+        let names: Vec<_> = all.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["b_folder", "A_file.TXT", "c_file"]);
+        assert!(all[0].is_dir);
+        assert_eq!(all[1].size, 2);
+        assert_eq!(all[1].extension(), "txt");
+        assert_eq!(all[2].extension(), "");
+        assert!(all[1].modified > 116_444_736_000_000_000);
+
+        let folders = read_folder(&dir, true, false).unwrap();
+        assert_eq!(folders.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hidden_items_follow_the_option() {
+        const NORMAL: u32 = 0x20;
+        const HIDDEN: u32 = 0x2;
+        const SYSTEM: u32 = 0x4;
+        // (hidden, listed), with the option off and then on.
+        assert_eq!(visibility(NORMAL, false), (false, true));
+        assert_eq!(visibility(NORMAL, true), (false, true));
+        assert_eq!(visibility(HIDDEN, false), (true, false));
+        assert_eq!(visibility(HIDDEN, true), (true, true));
+        // System files are ordinary unless they are hidden too; those are never listed.
+        assert_eq!(visibility(SYSTEM, false), (false, true));
+        assert_eq!(visibility(HIDDEN | SYSTEM, true), (true, false));
+    }
+
+    #[test]
+    fn drop_rules_follow_explorer() {
+        use DropAction::*;
+        let p = |s: &str| PathBuf::from(s);
+        let files = [p("C:\\Users\\me\\a.txt"), p("C:\\Users\\me\\b.txt")];
+        // Same drive moves, another drive copies; Ctrl and Shift override.
+        assert_eq!(drop_action(&files, &p("C:\\Temp"), false, false), Move);
+        assert_eq!(drop_action(&files, &p("D:\\Backup"), false, false), Copy);
+        assert_eq!(drop_action(&files, &p("C:\\Temp"), true, false), Copy);
+        assert_eq!(drop_action(&files, &p("D:\\Backup"), false, true), Move);
+        assert_eq!(drop_action(&files, &p("C:\\Temp"), true, true), None);
+        // Drive letters and case don't matter.
+        assert_eq!(drop_action(&files, &p("c:\\temp"), false, false), Move);
+        // Moving into the folder the items are already in does nothing; copying makes copies.
+        assert_eq!(drop_action(&files, &p("c:\\users\\ME"), false, false), None);
+        assert_eq!(drop_action(&files, &p("C:\\Users\\me"), true, false), Copy);
+        // A folder can't go into itself or its own subfolders, but can go next to itself.
+        let folder = [p("C:\\Work")];
+        assert_eq!(drop_action(&folder, &p("C:\\Work"), true, false), None);
+        assert_eq!(
+            drop_action(&folder, &p("C:\\Work\\Old"), false, false),
+            None
+        );
+        assert_eq!(drop_action(&folder, &p("C:\\Workshop"), false, false), Move);
+        // Items at a drive's root.
+        assert_eq!(
+            drop_action(&[p("C:\\x.txt")], &p("C:\\"), false, false),
+            None
+        );
+        assert_eq!(
+            drop_action(&[p("C:\\Work\\x.txt")], &p("C:\\"), false, false),
+            Move
+        );
+        // Network shares are volumes of their own.
+        let share = [p("\\\\server\\share\\doc.txt")];
+        assert_eq!(
+            drop_action(&share, &p("\\\\server\\share\\in"), false, false),
+            Move
+        );
+        assert_eq!(
+            drop_action(&share, &p("\\\\server\\other"), false, false),
+            Copy
+        );
+        assert_eq!(drop_action(&share, &p("C:\\Temp"), false, false), Copy);
+        // Nothing to drop, or nowhere to drop it.
+        assert_eq!(drop_action(&[], &p("C:\\Temp"), false, false), None);
+        assert_eq!(drop_action(&files, &p(""), false, false), None);
+    }
+
+    #[test]
+    fn typed_paths_become_full_paths() {
+        let here = Path::new("C:\\Users\\me");
+        let parse =
+            |text: &str| parse_typed_path(text, here).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(
+            parse("C:\\Windows\\System32").as_deref(),
+            Some("C:\\Windows\\System32")
+        );
+        // Quotes, spaces, forward slashes and trailing separators.
+        assert_eq!(
+            parse("  \"c:/Program Files/\"  ").as_deref(),
+            Some("C:\\Program Files")
+        );
+        // A drive on its own means its root.
+        assert_eq!(parse("d:").as_deref(), Some("D:\\"));
+        assert_eq!(parse("D:\\").as_deref(), Some("D:\\"));
+        // Relative to the folder being shown, with . and .. followed.
+        assert_eq!(
+            parse("Documents").as_deref(),
+            Some("C:\\Users\\me\\Documents")
+        );
+        assert_eq!(parse("..").as_deref(), Some("C:\\Users"));
+        assert_eq!(parse("..\\..\\..\\..").as_deref(), Some("C:\\"));
+        assert_eq!(parse(".\\a\\.\\b").as_deref(), Some("C:\\Users\\me\\a\\b"));
+        assert_eq!(parse("\\Windows").as_deref(), Some("C:\\Windows"));
+        // Network shares.
+        assert_eq!(
+            parse("\\\\server\\share\\docs").as_deref(),
+            Some("\\\\server\\share\\docs")
+        );
+        assert_eq!(
+            parse("\\\\server\\share").as_deref(),
+            Some("\\\\server\\share\\")
+        );
+        assert_eq!(parse("\\\\server"), None);
+        // Nothing typed, or nowhere for a relative path to start.
+        assert_eq!(parse("   "), None);
+        assert_eq!(parse_typed_path("Documents", Path::new("")), None);
+    }
+
+    #[test]
+    fn paths_are_quoted_for_the_command_line() {
+        assert_eq!(
+            command_line_arg(Path::new("C:\\My Files")),
+            "\"C:\\My Files\""
+        );
+        // "C:\" would end in \" and swallow the quote, so the backslash is doubled.
+        assert_eq!(command_line_arg(Path::new("C:\\")), "\"C:\\\\\"");
+    }
+
+    #[test]
+    fn copy_as_path_quotes_each_path_on_its_own_line() {
+        assert_eq!(copy_as_path_text(&[]), "");
+        assert_eq!(
+            copy_as_path_text(&[PathBuf::from("C:\\My Files\\a.txt")]),
+            "\"C:\\My Files\\a.txt\""
+        );
+        assert_eq!(
+            copy_as_path_text(&[PathBuf::from("C:\\a"), PathBuf::from("C:\\b")]),
+            "\"C:\\a\"\r\n\"C:\\b\""
+        );
+    }
+
+    /// Groups on Wednesday 16 July 2025, with "local time" the same as UTC.
+    fn grouping() -> Grouping<impl Fn(&Entry) -> &'static str, impl Fn(u64) -> Option<i64>> {
+        Grouping {
+            type_name: |e: &Entry| if e.is_dir { "File folder" } else { "Text" },
+            local_day: |ticks| Some((ticks / 864_000_000_000) as i64),
+            today: day(20_285),
+            first_weekday: 0,
+        }
+    }
+
+    /// A day counted from 1 January 1970, as one counted from 1 January 1601.
+    fn day(unix_day: i64) -> i64 {
+        unix_day + 134_774
+    }
+
+    #[test]
+    fn months_are_worked_out_from_days() {
+        let month = |unix_day| {
+            let number = month_number(day(unix_day));
+            (number / 12, number % 12 + 1)
+        };
+        assert_eq!(month(0), (1970, 1));
+        assert_eq!(month(-1), (1969, 12));
+        assert_eq!(month(11_015), (2000, 2)); // 28 February
+        assert_eq!(month(11_016), (2000, 2)); // 29 February
+        assert_eq!(month(11_017), (2000, 3));
+        assert_eq!(month(20_285), (2025, 7));
+        assert_eq!(month_number(0), 1601 * 12);
+    }
+
+    #[test]
+    fn dates_are_grouped_as_in_explorer() {
+        let mut groups = grouping();
+        let label = |groups: &Grouping<_, _>, days_ago: i64| {
+            let time = (groups.today - days_ago) as u64 * 864_000_000_000 + 1;
+            let item = entry("a", false, 0, time);
+            groups.group(&item, Column::Modified).label
+        };
+        for (days_ago, expected) in [
+            (-1, "In the future"),
+            (0, "Today"),
+            (1, "Yesterday"),
+            (2, "Earlier this week"), // Monday the 14th
+            (3, "Last week"),
+            (9, "Last week"), // Monday the 7th
+            (10, "Earlier this month"),
+            (15, "Earlier this month"), // the 1st
+            (16, "Last month"),
+            (45, "Last month"), // 1 June
+            (46, "Earlier this year"),
+            (196, "Earlier this year"), // 1 January
+            (197, "A long time ago"),
+        ] {
+            assert_eq!(label(&groups, days_ago), expected, "{days_ago} days ago");
+        }
+        // With weeks from Sunday, the 13th is in this one.
+        groups.first_weekday = 6;
+        assert_eq!(label(&groups, 3), "Earlier this week");
+        let unknown = entry("a", false, 0, 0);
+        assert_eq!(
+            groups.group(&unknown, Column::Modified).label,
+            "Unspecified"
+        );
+    }
+
+    #[test]
+    fn filter_choices_are_what_the_folder_holds_in_order() {
+        let items = [
+            entry("zoo.txt", false, 5 << 20, 0),
+            entry("b.TXT", false, 1, 0),
+            entry("1.md", false, 0, 0),
+            entry("\u{e9}t\u{e9}", false, 16 * 1024, 0),
+            entry("Apps", true, 0, 0),
+        ];
+        let labels = |column, filters: &Filters| -> Vec<String> {
+            let choices = grouping().choices(items.iter(), column, filters);
+            choices.into_iter().map(|g| g.label).collect()
+        };
+        let none = Filters::default();
+        assert_eq!(
+            labels(Column::Name, &none),
+            ["0 - 9", "A - H", "Q - Z", "Other"]
+        );
+        assert_eq!(
+            labels(Column::Size, &none),
+            [
+                "Empty (0 KB)",
+                "Tiny (0 - 16 KB)",
+                "Medium (1 - 128 MB)",
+                "Unspecified"
+            ]
+        );
+        assert_eq!(
+            labels(Column::Extension, &none),
+            [".md", ".txt", "Unspecified"]
+        );
+        assert_eq!(labels(Column::Type, &none), ["File folder", "Text"]);
+        // One that is ticked stays, even if nothing is in it any more.
+        let mut filters = Filters::default();
+        filters.set(Column::Extension, &Group::new(0, ".log"), true);
+        assert_eq!(
+            labels(Column::Extension, &filters),
+            [".log", ".md", ".txt", "Unspecified"]
+        );
+    }
+
+    #[test]
+    fn days_picked_in_the_calendar_filter_a_date_column() {
+        let groups = grouping();
+        let made = |name: &str, days_ago: i64| {
+            let start = (groups.today - days_ago) as u64 * 864_000_000_000;
+            entry(name, false, 0, start + 1)
+        };
+        let mut items = vec![made("0", 0), made("5", 5), made("6", 6), made("9", 9)];
+        items.push(entry("unknown", false, 0, 0));
+        let shown = |filters: &Filters| -> Vec<&str> {
+            let shown = items.iter().filter(|e| filters.allow(e, &groups));
+            shown.map(|e| e.name.as_str()).collect()
+        };
+        let mut filters = Filters::default();
+        let days = Some((groups.today - 6, groups.today - 5));
+        assert!(filters.set_days(Column::Modified, days));
+        assert!(!filters.set_days(Column::Modified, days));
+        assert!(!filters.is_empty());
+        assert_eq!(shown(&filters), ["5", "6"]);
+        // A ticked choice adds to the days picked.
+        let today = groups.group(&items[0], Column::Modified);
+        filters.set(Column::Modified, &today, true);
+        assert_eq!(shown(&filters), ["0", "5", "6"]);
+        filters.set(Column::Modified, &today, false);
+        assert!(filters.set_days(Column::Modified, None));
+        assert!(filters.is_empty());
+        filters.set_days(Column::Modified, days);
+        assert!(filters.clear_days());
+        assert!(!filters.clear_days());
+        assert!(filters.is_empty());
+        // Hiding the column drops them.
+        filters.set_days(Column::Created, days);
+        assert_eq!(shown(&filters).len(), 0);
+        assert!(filters.keep_only(Columns::default()));
+        assert_eq!(shown(&filters).len(), 5);
+    }
+
+    #[test]
+    fn filters_widen_within_a_column_and_narrow_across_columns() {
+        let items = [
+            entry("a.txt", false, 0, 0),
+            entry("b.md", false, 1, 0),
+            entry("z.txt", false, 1, 0),
+            entry("docs", true, 0, 0),
+        ];
+        let shown = |filters: &Filters| -> Vec<&str> {
+            let groups = grouping();
+            let shown = items.iter().filter(|e| filters.allow(e, &groups));
+            shown.map(|e| e.name.as_str()).collect()
+        };
+        let txt = grouping().group(&items[0], Column::Extension);
+        let md = grouping().group(&items[1], Column::Extension);
+        let a_to_h = grouping().group(&items[0], Column::Name);
+        let mut filters = Filters::default();
+        assert_eq!(shown(&filters).len(), 4);
+        assert!(filters.set(Column::Extension, &txt, true));
+        assert!(!filters.set(Column::Extension, &txt, true));
+        assert_eq!(shown(&filters), ["a.txt", "z.txt"]);
+        filters.set(Column::Extension, &md, true);
+        assert_eq!(shown(&filters), ["a.txt", "b.md", "z.txt"]);
+        filters.set(Column::Name, &a_to_h, true);
+        assert_eq!(shown(&filters), ["a.txt", "b.md"]);
+        // Extension isn't among the default columns, so its filter goes.
+        assert!(filters.keep_only(Columns::default()));
+        assert!(!filters.keep_only(Columns::default()));
+        assert_eq!(shown(&filters), ["a.txt", "b.md", "docs"]);
+        filters.set(Column::Name, &a_to_h, false);
+        assert!(filters.is_empty());
+    }
+
+    #[test]
+    fn undone_actions_can_be_redone_until_something_new_is_done() {
+        let mut history = History::default();
+        history.did("copy");
+        history.did("rename");
+        let action = history.take_done().unwrap();
+        assert_eq!(action, "rename");
+        history.undid(action);
+        let action = history.take_done().unwrap();
+        history.undid(action);
+        assert!(history.last_done().is_none());
+        // In the order they were first done.
+        let action = history.take_undone().unwrap();
+        assert_eq!(action, "copy");
+        history.redid(action);
+        assert_eq!(history.last_done(), Some(&"copy"));
+        assert!(history.can_redo());
+        history.did("delete");
+        assert!(!history.can_redo());
+        assert_eq!(history.take_done(), Some("delete"));
+        assert_eq!(history.take_done(), Some("copy"));
+    }
+}

@@ -1,0 +1,388 @@
+//! The pictures in the views with big icons: a thumbnail where the shell has one, as for
+//! photos, or else the item's icon, at the size asked for.
+//!
+//! They can take a while to make, so a thread of their own does it. The window draws an
+//! item without its picture at first, and is told when more pictures are ready. Only
+//! pictures of items that were drawn are ever made, and the ones drawn longest ago are
+//! dropped when they take up too much memory.
+//!
+//! windows-sys has no COM interfaces, so the shell's is called by vtable index, as in dnd.rs.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows_sys::Win32::UI::Shell::{
+    SHCreateItemFromParsingName, SIIGBF, SIIGBF_RESIZETOFIT, SIIGBF_SCALEUP,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows_sys::core::{GUID, HRESULT};
+
+use crate::dnd::{method, release};
+use crate::fs_model::{Entry, premultiply, shrink};
+
+/// Posted to the window when pictures it asked for are ready to be collected.
+pub const WM_PICTURES_READY: u32 = WM_APP + 12;
+
+const IID_ISHELLITEMIMAGEFACTORY: GUID = GUID::from_u128(0xbcc18b79_ba16_442f_80c4_8a59c30c463b);
+
+/// How much memory the pictures may take, in bytes. More than fills a large screen.
+const MEMORY_LIMIT: usize = 32 << 20;
+/// How many pictures can wait to be made. The oldest requests are forgotten beyond this, as
+/// they are for items that were scrolled past. They are asked for again if they are drawn.
+const QUEUE_LIMIT: usize = 300;
+
+/// The shell sometimes gives pictures with transparent parts a black background at sizes up
+/// to 256 pixels, depending on which sizes were asked for before. (It keeps thumbnails it
+/// has made, and spoils those.) Larger ones come out right, so files that may have such
+/// parts are asked for at this size at least, and shrunk here.
+const SAFE_SIZE: i32 = 257;
+const MAY_BE_TRANSPARENT: &[&str] = &["png", "gif", "webp", "svg", "ico", "tif", "tiff", "psd"];
+
+/// A 32-bit bitmap, deleted when dropped.
+struct Picture {
+    bitmap: HBITMAP,
+    width: i32,
+    height: i32,
+    /// Whether it has transparent parts. Its colours are then premultiplied.
+    has_alpha: bool,
+}
+
+// A GDI bitmap can be used on any thread, by one at a time.
+unsafe impl Send for Picture {}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.bitmap) };
+    }
+}
+
+struct Request {
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
+    /// Whether to ask the shell for `SAFE_SIZE`.
+    may_be_transparent: bool,
+    size: i32,
+}
+
+/// What the window and the thread share.
+#[derive(Default)]
+struct Work {
+    /// The last one is made first, as it was drawn most recently.
+    queue: Vec<Request>,
+    /// The item whose picture is being made. Cleared if it is no longer wanted.
+    making: Option<String>,
+    /// None for an item the shell has no picture of.
+    done: Vec<(String, Option<Picture>)>,
+}
+
+#[derive(Default)]
+struct Shared {
+    work: Mutex<Work>,
+    wake: Condvar,
+}
+
+impl Shared {
+    fn work(&self) -> MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The pictures of the items in the folder being shown, by the items' names.
+pub struct Pictures {
+    window: HWND,
+    /// With when each was last drawn, on a clock that counts drawings.
+    made: RefCell<HashMap<String, (Option<Picture>, u64)>>,
+    clock: Cell<u64>,
+    /// None until the first picture is asked for, when the thread is started.
+    shared: RefCell<Option<Arc<Shared>>>,
+}
+
+impl Pictures {
+    pub fn new(window: HWND) -> Pictures {
+        Pictures {
+            window,
+            made: RefCell::default(),
+            clock: Cell::new(0),
+            shared: RefCell::default(),
+        }
+    }
+
+    /// Draws an item's picture in the middle of a square, half faded if `faded`. If it
+    /// isn't ready, asks for it and returns false.
+    pub fn draw(&self, dc: HDC, square: &RECT, entry: &Entry, folder: &Path, faded: bool) -> bool {
+        let now = self.clock.get() + 1;
+        self.clock.set(now);
+        let mut made = self.made.borrow_mut();
+        let Some((picture, last_drawn)) = made.get_mut(&entry.name) else {
+            self.ask(entry, folder, square.right - square.left);
+            return false;
+        };
+        *last_drawn = now;
+        let Some(picture) = picture else {
+            return false;
+        };
+        let x = (square.left + square.right - picture.width) / 2;
+        let y = (square.top + square.bottom - picture.height) / 2;
+        unsafe {
+            let from = CreateCompatibleDC(dc);
+            let old = SelectObject(from, picture.bitmap);
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: if faded { 128 } else { 255 },
+                AlphaFormat: if picture.has_alpha {
+                    AC_SRC_ALPHA as u8
+                } else {
+                    0
+                },
+            };
+            let (w, h) = (picture.width, picture.height);
+            GdiAlphaBlend(dc, x, y, w, h, from, 0, 0, w, h, blend);
+            SelectObject(from, old);
+            DeleteDC(from);
+        }
+        true
+    }
+
+    fn ask(&self, entry: &Entry, folder: &Path, size: i32) {
+        let name = &entry.name;
+        let mut shared = self.shared.borrow_mut();
+        let shared = shared.get_or_insert_with(|| {
+            let shared = Arc::new(Shared::default());
+            let (for_thread, window) = (shared.clone(), self.window as usize);
+            std::thread::spawn(move || make_pictures(&for_thread, window));
+            shared
+        });
+        let mut work = shared.work();
+        if work.making.as_ref() == Some(name) || work.done.iter().any(|(done, _)| done == name) {
+            return;
+        }
+        let request = match work.queue.iter().position(|r| r.name == *name) {
+            Some(at) => work.queue.remove(at),
+            None => Request {
+                name: name.clone(),
+                is_dir: entry.is_dir,
+                may_be_transparent: entry.is_dir
+                    || MAY_BE_TRANSPARENT.contains(&entry.extension().as_str()),
+                path: folder.join(name),
+                size,
+            },
+        };
+        work.queue.push(request);
+        if work.queue.len() > QUEUE_LIMIT {
+            work.queue.remove(0);
+        }
+        drop(work);
+        shared.wake.notify_one();
+    }
+
+    /// Takes over the pictures that are ready, and returns the names of their items, which
+    /// need drawing again.
+    pub fn collect(&self) -> Vec<String> {
+        let done = match &*self.shared.borrow() {
+            Some(shared) => std::mem::take(&mut shared.work().done),
+            None => Vec::new(),
+        };
+        let now = self.clock.get();
+        let mut made = self.made.borrow_mut();
+        let mut names = Vec::new();
+        for (name, picture) in done {
+            names.push(name.clone());
+            made.insert(name, (picture, now));
+        }
+        let bytes = |picture: &Option<Picture>| {
+            picture
+                .as_ref()
+                .map_or(0, |p| (p.width * p.height * 4) as usize)
+        };
+        let mut total: usize = made.values().map(|(picture, _)| bytes(picture)).sum();
+        if total > MEMORY_LIMIT {
+            let mut oldest: Vec<_> = made
+                .iter()
+                .map(|(name, (picture, drawn))| (*drawn, name.clone(), bytes(picture)))
+                .collect();
+            oldest.sort_unstable();
+            for (_, name, size) in oldest {
+                if total <= MEMORY_LIMIT {
+                    break;
+                }
+                made.remove(&name);
+                total -= size;
+            }
+        }
+        names
+    }
+
+    /// Forgets an item's picture, as the item changed.
+    pub fn forget(&self, name: &str) {
+        self.made.borrow_mut().remove(name);
+        if let Some(shared) = &*self.shared.borrow() {
+            let mut work = shared.work();
+            work.queue.retain(|request| request.name != name);
+            work.done.retain(|(done, _)| done != name);
+            if work.making.as_deref() == Some(name) {
+                work.making = None;
+            }
+        }
+    }
+
+    /// Forgets every picture, for another folder or size.
+    pub fn clear(&self) {
+        *self.made.borrow_mut() = HashMap::new();
+        if let Some(shared) = &*self.shared.borrow() {
+            *shared.work() = Work::default();
+        }
+    }
+}
+
+/// The thread's work: makes the pictures that are asked for, for as long as the app runs.
+fn make_pictures(shared: &Shared, window: usize) {
+    unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32) };
+    let mut work = shared.work();
+    loop {
+        let Some(request) = work.queue.pop() else {
+            work = shared
+                .wake
+                .wait(work)
+                .unwrap_or_else(PoisonError::into_inner);
+            continue;
+        };
+        work.making = Some(request.name.clone());
+        drop(work);
+        let picture = make_picture(&request);
+        work = shared.work();
+        if work.making.as_ref() == Some(&request.name) {
+            work.making = None;
+            work.done.push((request.name, picture));
+            // One message covers every picture made before it is handled.
+            if work.done.len() == 1 {
+                unsafe { PostMessageW(window as HWND, WM_PICTURES_READY, 0, 0) };
+            }
+        }
+    }
+}
+
+/// An item's thumbnail or icon, no wider or higher than asked for.
+fn make_picture(request: &Request) -> Option<Picture> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = request
+        .path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        let mut factory: *mut c_void = null_mut();
+        let found = SHCreateItemFromParsingName(
+            path.as_ptr(),
+            null_mut(),
+            &IID_ISHELLITEMIMAGEFACTORY,
+            &mut factory,
+        );
+        if found < 0 || factory.is_null() {
+            return None;
+        }
+        // IShellItemImageFactory::GetImage
+        let get_image: unsafe extern "system" fn(
+            *mut c_void,
+            SIZE,
+            SIIGBF,
+            *mut HBITMAP,
+        ) -> HRESULT = method(factory, 3);
+        let mut bitmap: HBITMAP = null_mut();
+        let asked = if request.may_be_transparent {
+            request.size.max(SAFE_SIZE)
+        } else {
+            request.size
+        };
+        let square = SIZE {
+            cx: asked,
+            cy: asked,
+        };
+        // A folder with a picture of what is in it comes in fixed sizes. (Small photos
+        // aren't scaled up, as in Explorer.)
+        let how = if request.is_dir {
+            SIIGBF_SCALEUP
+        } else {
+            SIIGBF_RESIZETOFIT
+        };
+        let made = get_image(factory, square, how, &mut bitmap);
+        release(factory);
+        if made < 0 || bitmap.is_null() {
+            return None;
+        }
+        let picture = finish(bitmap, request.size);
+        DeleteObject(bitmap);
+        picture
+    }
+}
+
+/// Makes a picture no larger than `size`, ready for drawing, from what the shell gave.
+unsafe fn finish(bitmap: HBITMAP, size: i32) -> Option<Picture> {
+    unsafe {
+        // Asked for as rows from the top down, whichever way up it is kept.
+        let mut info: BITMAP = std::mem::zeroed();
+        let length = size_of::<BITMAP>() as i32;
+        if GetObjectW(bitmap, length, &mut info as *mut _ as *mut c_void) == 0 {
+            return None;
+        }
+        let (mut width, mut height) = (info.bmWidth, info.bmHeight.abs());
+        let layout = |width: i32, height: i32| {
+            let mut layout: BITMAPINFO = std::mem::zeroed();
+            layout.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            layout.bmiHeader.biWidth = width;
+            layout.bmiHeader.biHeight = -height;
+            layout.bmiHeader.biPlanes = 1;
+            layout.bmiHeader.biBitCount = 32;
+            layout.bmiHeader.biCompression = BI_RGB;
+            layout
+        };
+        let mut pixels = vec![0u32; (width * height) as usize];
+        let dc = GetDC(null_mut());
+        let read = GetDIBits(
+            dc,
+            bitmap,
+            0,
+            height as u32,
+            pixels.as_mut_ptr().cast(),
+            &mut layout(width, height),
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(null_mut(), dc);
+        if read == 0 {
+            return None;
+        }
+        let has_alpha = info.bmBitsPixel == 32 && premultiply(&mut pixels);
+        if let Some((small, w, h)) = shrink(&pixels, width as usize, size as usize) {
+            pixels = small;
+            (width, height) = (w as i32, h as i32);
+        }
+        let mut bits: *mut c_void = null_mut();
+        let bitmap = CreateDIBSection(
+            null_mut(),
+            &layout(width, height),
+            DIB_RGB_COLORS,
+            &mut bits,
+            null_mut(),
+            0,
+        );
+        if bitmap.is_null() || bits.is_null() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
+        Some(Picture {
+            bitmap,
+            width,
+            height,
+            has_alpha,
+        })
+    }
+}

@@ -1,0 +1,83 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+RS File Explorer is a small Windows file explorer written directly on Win32 common controls through `windows-sys`. Low memory use and a small binary are the point of the project: there is no GUI framework, and `windows-sys` is the only runtime dependency. Behaviour is meant to match Windows Explorer. `README.md` lists every feature and shortcut, so update it when user-visible behaviour changes.
+
+## Commands
+
+```
+cargo build --release        # target\release\rs-file-explorer.exe
+cargo run --release          # optionally: -- "D:\Photos" to open at a folder
+cargo test
+cargo test typed_paths       # one test, by name substring
+cargo fmt --check
+cargo clippy
+```
+
+On Windows, use the MSVC toolchain (its Windows SDK supplies the resource compiler that `build.rs` needs).
+
+### Working from Linux
+
+On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **skip `win.rs`, `dnd.rs`, `filter.rs`, `options.rs`, `pictures.rs` and `quick.rs`**, which are `#[cfg(windows)]`. The unit tests do run, but passing them says nothing about the UI code. Always check that against a Windows target too:
+
+```
+rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu
+cargo clippy --target x86_64-pc-windows-msvc            # needs no Windows linker
+cargo build --release --target x86_64-pc-windows-gnu    # needs gcc-mingw-w64-x86-64; makes a runnable .exe
+```
+
+There are no UI tests and no CI workflow in the repository.
+
+## Branches
+
+Name a branch after the change it holds, in a few lowercase words joined by hyphens, after `feature/`, `fix/` or `docs/`: for example `feature/toolbar-sort` or `fix/pin-memory`. It should be obvious from the name what the branch is for.
+
+A session that was given a generated branch name, such as `claude/project-thread-edfbb5`, may create and push a descriptively named branch instead. Russell, the repository's owner, has approved this. It doesn't cover pushing to `main` or to another session's branch.
+
+## Architecture
+
+- `fs_model.rs` and `recycle.rs` have no UI code and hold nearly all the unit tests. `fs_model.rs` has folder reading, sorting, naming, typed-path parsing and the drop rules; `recycle.rs` parses `$Recycle.Bin` to restore deleted items. Put decision logic here, as plain functions, so it can be tested on any OS.
+- `win.rs` is the whole window: the `App` struct, `run()` (window setup and the message loop), `App::handle` (window messages) and `App::on_notify` (notifications from the tree, list, Quick access panel and toolbars).
+- `dnd.rs` does OLE drag and drop. `windows-sys` has no COM interfaces, so it calls them by vtable index and builds its own `IDropTarget` vtable. It passes events to `win.rs` through a callback.
+- `filter.rs` is the list of tick boxes, with an optional calendar for dates (`Options::calendar`), that drops down from a column heading. It keeps no state, and posts what is ticked to `win.rs`.
+- `quick.rs` reads and changes Windows' own Quick access list, through undocumented shell folders and commands, by vtable index as in `dnd.rs`. The app stores no links itself.
+- `pictures.rs` makes the thumbnails and big icons on a thread of its own. `Pictures::draw` asks for one that isn't ready, and `WM_PICTURES_READY` says when to draw it.
+- `icons.rs` draws icons for the menus of the View and See more buttons, with View's ticks and dots in front of them (Windows hides its own behind an icon), from lines and boxes, without any Windows code. `MenuIcons` in `win.rs` puts them on the menus, and makes See more's other icons from the icon font.
+- `options.rs` is the Options dialog and its registry storage. The dialog's layout is a resource in `build.rs`, along with the icon and manifest; control ids must match in both files.
+
+### State and re-entrancy
+
+One `App` lives in a thread-local and is only ever borrowed as `&self`, so its fields are `Cell`/`RefCell`. `SendMessageW` and most control calls can re-enter `App::handle` or `on_notify` before returning. Do not hold a `RefCell` borrow across one that can lead back to the same field: clone the value out first, as in `self.current.borrow().clone()`.
+
+Shell file operations, menus, message boxes and drags run message loops of their own. Work that could move list items under them (`TIMER_FOLDER_CHANGED`, `TIMER_OPTIONS_CHANGED`) is therefore handled in the main loop in `run()`, not in `handle`, and is put off while `items_in_use()`. `TIMER_QUICK_LINKS` (new Quick access links) is handled there too, but is not put off. Keyboard shortcuts that work across controls are also handled in that loop.
+
+### Tree and list
+
+- The list is virtual (owner data): `App::entries` is the data, and `App::cell` writes text for visible cells on demand. Selection is kept by the control *by index*, so anything that reorders entries must remap it.
+- `App::entries` holds only what the column filters let through; the rest of the folder is in `App::filtered_out`. Give a new reading of the folder to `prepare_entries`, which splits it, and don't take `entries` for everything in the folder. The grouping rules are in `fs_model` (`Grouping`, `Filters`).
+- Which columns the list has is an option (`Options::columns`). A column's index in the control follows `Column::ALL`, not where it is seen (dragging headings only changes the control's order array), so turn an index into a `fs_model::Column` with `Columns::at`.
+- The list has eight views (`fs_model::View`, set up by `App::show_view`). The list control keeps the layout, but draws no icons in the views with pictures: its image list there (`blank_icons`) is only a size, and `paint_picture` draws them. In the tiles view the "icon" is the whole tile, and the content view is the details view with one wide column; `paint_item` draws all of an item in both. The columns in the control match `Options::columns` only in the details view. `App::view` is per window, so it isn't in `Options`.
+- The tree's one root is "This PC", which holds the drives. Its path is empty, so an empty `App::current` means that it is being shown. The list then holds the drives, as entries named by their roots (`C:\`), which can't be renamed, cut, copied or deleted (`can_delete`).
+- Tree items store no paths. `tree_item_path` rebuilds them from the item and its parents, and branches are read only when expanded. A drive's `lParam` is its letter; a folder's is whether it is hidden.
+- The Quick access panel (`App::quick`) is a second tree control, one level deep, above the main one. Its items' `lParam`s are indexes into `App::quick_links`, so `tree_item_path` doesn't work on them. The links are read on a thread of their own (`quick::start_reading`).
+- Options is on the toolbar's See more menu (`App::more_menu`). The ⚙ button (`options_bar`) is shown only while the toolbar is hidden, as there would be no other way to get it back.
+- With `Options::navigation_pane` off, the tree and the Quick access panel are only hidden. They keep their items and selection, and navigating still goes through the tree, but don't give them the focus.
+- The rows' heights are Explorer's, measured, and depend on `Options::compact`. `App::size_rows` sets them. The list sizes its rows by its image list, so that makes `row_icons` again, with the icons at the same indexes.
+- The list, the tree and the Quick access panel share an image list of the app's own (`row_icons`), so system icon indexes must go through `row_icon` before they use them. Windows makes its own lists for the main monitor's scaling only; `add_system_icon` copies from them, shrinking a larger icon for other scalings.
+- The window is DPI aware for each monitor. `App::scale` changes when `WM_DPICHANGED` calls `App::rescale`, so size things with `px` when they are used, and make `rescale` redo anything kept in pixels (fonts are in `App::fonts`). Use `GetSystemMetricsForDpi`, not `GetSystemMetrics`, for sizes within the window.
+
+### Navigation and updating
+
+Selecting a tree item is what normally shows a folder and records history. Use `go_to(path)` to navigate: it selects the tree item, or shows the folder directly when the tree doesn't have it (hidden folders, network shares). To move the tree selection without showing the folder, set the `quiet_select` flag around the change. Always select through `select_tree_item` or `select_item`: `on_notify` refuses a selection that neither the user nor the app asked for, which a tree with nothing selected makes when it gets the focus. With `Options::link_in_tree` off, a folder opened from its Quick access link leaves the tree with nothing selected, so don't take the tree's selection for the folder being shown: that is `App::current`.
+
+There are two ways to update the panes:
+
+- `show_folder` / `refresh` / `reload_branch` re-read from scratch and reset the selection or collapse branches.
+- `replace_entries` / `sync_branch` apply differences and keep the selection, scroll position and open branches. Use these for changes the user didn't make in this window (shell change notifications, options changed in another window).
+
+### File operations
+
+Deletes, copies, moves and renames go through `shell_op` (`SHFileOperationW`), so Windows shows its own dialogs. Afterwards the code checks the disk to see what really happened, and gives only that to `history` as an `UndoAction`: `did` for something new, which clears what could be redone, and `undid` and `redid` from `undo` and `redo`. Paste and drop share `transfer`, which never overwrites: `fs_model::unique_destination` picks a free name.
+
+"Open in new window" starts another process with the folder as its argument. Windows share only what is in the registry: the options, whose changes they tell each other about with a broadcast registered message, and the last view picked (`options::save_view`) and splitter position (`options::save_splitter`), which only new windows read.

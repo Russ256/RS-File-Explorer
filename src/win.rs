@@ -1,0 +1,7024 @@
+//! The explorer window, built on plain Win32 controls.
+//!
+//! Layout: an address bar across the top and a toolbar of file commands under it, then the
+//! drives/folders tree on the left and the folder contents on the right, with a draggable
+//! splitter between them.
+//!
+//! Memory is kept low by:
+//! - using the system's own TreeView and ListView controls and the shared system image list
+//!   for icons, instead of a GUI framework;
+//! - loading tree branches only when they are expanded, and keeping no copy of folder
+//!   paths: a tree item's path is rebuilt from its item and its parents when needed;
+//! - running the ListView in virtual mode: it holds no text, and asks for each visible
+//!   cell's text as it paints, which is written straight into the control's buffer.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Globalization::{
+    DATE_SHORTDATE, GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx, LOCALE_IFIRSTDAYOFWEEK,
+    LOCALE_RETURN_NUMBER, TIME_NOSECONDS,
+};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, GetDriveTypeW, GetLogicalDrives,
+};
+use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForWindow, GetSystemMetricsForDpi, SystemParametersInfoForDpi,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetActiveWindow, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F2, VK_F4,
+    VK_F5, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+};
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::{GUID, PCWSTR, w};
+
+use crate::dnd::{self, DropEvent};
+use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
+use crate::fs_model::{
+    self, Column, Columns, DropAction, Entry, Filters, Group, Grouping, History, PinChoice, View,
+};
+use crate::icons::{self, Icon, Mark};
+use crate::options::{self, Options};
+use crate::pictures::{Pictures, WM_PICTURES_READY};
+use crate::quick::{self, QuickLink};
+use crate::recycle;
+use windows_sys::Win32::System::DataExchange::{
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Ole::{
+    CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    OleInitialize, RevokeDragDrop,
+};
+
+const ID_TREE: usize = 1;
+const ID_LIST: usize = 2;
+const ID_QUICK: usize = 3;
+/// Checks the folder again after a drag out of the window (see `dragged_out`).
+const TIMER_AFTER_DRAG: usize = 1;
+/// Updates the panes shortly after something changed the folder being shown (see
+/// `folder_event`). Handled in the message loop, not the window procedure.
+const TIMER_FOLDER_CHANGED: usize = 2;
+/// Loads options saved by another window. Handled in the message loop, for the same reason.
+const TIMER_OPTIONS_CHANGED: usize = 3;
+/// Saves the column widths, once they have stopped changing.
+const TIMER_COLUMNS_RESIZED: usize = 4;
+/// Shows the Quick access links that were read. Handled in the message loop, like the folder
+/// and options timers.
+const TIMER_QUICK_LINKS: usize = 5;
+/// Reads the Quick access links again, once they have stopped changing.
+const TIMER_QUICK_CHANGED: usize = 6;
+/// How long to wait after a change before updating, in ms, so a burst (many files being
+/// copied in, say) is one update. Folders that are slow to read are left longer.
+const FOLDER_CHANGED_DELAY: u32 = 250;
+/// Any part of an item: its icon, its name or its state image.
+const LVHT_ONITEM: u32 = LVHT_ONITEMICON | LVHT_ONITEMLABEL | LVHT_ONITEMSTATEICON;
+
+/// Heights of a row in the left-hand pane and in the list, at 100% scaling, as Explorer has
+/// them: usually, and in its compact view.
+const TREE_ROW: f32 = 32.0;
+const TREE_ROW_COMPACT: f32 = 24.0;
+const LIST_ROW: f32 = 28.0;
+const LIST_ROW_COMPACT: f32 = 21.0;
+/// Width of the draggable gap between the two panes, at 100% scaling.
+const SPLITTER_WIDTH: f32 = 7.0;
+/// Size of the pins in the Quick access panel, and of the space at the end of a row that is
+/// kept for one, at 100% scaling.
+const PIN_SIZE: f32 = 10.0;
+const PIN_SPACE: f32 = 17.0;
+/// The blue-grey of Explorer's pins.
+const PIN_COLOR: COLORREF = 0x00A6_A095;
+
+// Navigation buttons left of the address bar.
+const CMD_BACK: i32 = 101;
+const CMD_FORWARD: i32 = 102;
+const CMD_UP: i32 = 103;
+const CMD_REFRESH: i32 = 104;
+/// The button right of the address bar, shown only while the toolbar is hidden: Options is
+/// otherwise on the toolbar's See more menu.
+const CMD_OPTIONS: i32 = 105;
+// The toolbar under the address bar.
+const CMD_CUT: i32 = 111;
+const CMD_COPY: i32 = 112;
+const CMD_PASTE: i32 = 113;
+const CMD_RENAME: i32 = 114;
+const CMD_DELETE: i32 = 115;
+const CMD_SORT: i32 = 116;
+const CMD_VIEW: i32 = 117;
+/// The gaps before Sort and See more.
+const CMD_SEPARATOR: i32 = 118;
+const CMD_MORE_SEPARATOR: i32 = 119;
+const CMD_MORE: i32 = 120;
+/// Height of the bar holding the buttons and address box, and width of one button, at 100%.
+const BAR_HEIGHT: f32 = 30.0;
+const BUTTON_WIDTH: f32 = 34.0;
+/// Width of a button on the toolbar, which Explorer spaces further apart.
+const COMMAND_WIDTH: f32 = 40.0;
+/// The buttons that drop down a menu, at 100%: the space at their ends and between their
+/// parts, and the sizes of their icon and arrow.
+const DROP_PAD: f32 = 10.0;
+const DROP_GAP: f32 = 7.0;
+const DROP_ICON: f32 = 16.0;
+const DROP_ARROW: f32 = 8.0;
+const ADDRESS_HEIGHT: f32 = 26.0;
+/// Width and height of a new window, at 100%, if the screen has room for it.
+const OPENING_SIZE: (f32, f32) = (1100.0, 700.0);
+
+/// Size of an item in the tiles view, and height of one in the content view, at 100%.
+const TILE_WIDTH: f32 = 250.0;
+const TILE_HEIGHT: f32 = 62.0;
+const CONTENT_HEIGHT: f32 = 50.0;
+/// Space around the parts of an item in those two views.
+const ITEM_PAD: f32 = 8.0;
+/// Width of the dates and sizes at the end of a row in the content view, and the width of
+/// the list from which they are shown.
+const CONTENT_END: f32 = 220.0;
+const CONTENT_END_FROM: f32 = 460.0;
+/// The widest that a name makes the columns of the list and small icons views.
+const NAME_LIMIT: f32 = 360.0;
+
+/// Posted to update the status bar once a burst of selection changes is over.
+const WM_UPDATE_STATUS: u32 = WM_APP + 1;
+/// Sent by the shell when something changes in the folder being shown, and in the folder
+/// that holds it (see `watch_folder`).
+const WM_FOLDER_CHANGED: u32 = WM_APP + 2;
+const WM_PARENT_CHANGED: u32 = WM_APP + 3;
+/// Posted to ourselves when a column heading is dropped, as the list moves it after telling us.
+const WM_COLUMNS_DRAGGED: u32 = WM_APP + 4;
+/// Posted to ourselves, with the column's index, when the arrow on a heading is clicked.
+/// (The next three message numbers are in filter.rs.)
+const WM_FILTER_OPEN: u32 = WM_APP + 5;
+/// Sent by the shell when Quick access may have changed.
+const WM_QUICK_CHANGED: u32 = WM_APP + 9;
+/// Posted to ourselves, with the link's index, when a Quick access link is clicked.
+const WM_QUICK_OPEN: u32 = WM_APP + 10;
+/// Posted when the Quick access links have been read.
+const WM_QUICK_READ: u32 = WM_APP + 11;
+/// Posted to ourselves when the content view's rows aren't as wide as the list. (Number 12
+/// is in pictures.rs.)
+const WM_FIT_CONTENT: u32 = WM_APP + 13;
+
+const MENU_OPEN: i32 = 1;
+const MENU_PROPERTIES: i32 = 2;
+const MENU_DELETE: i32 = 3;
+const MENU_UNDO: i32 = 4;
+const MENU_CUT: i32 = 5;
+const MENU_COPY: i32 = 6;
+const MENU_PASTE: i32 = 7;
+const MENU_RENAME: i32 = 8;
+const MENU_COPY_PATH: i32 = 9;
+const MENU_NEW_WINDOW: i32 = 10;
+const MENU_PIN: i32 = 11;
+
+/// What a right-click menu or Alt+Enter applies to.
+#[derive(Clone, Copy)]
+enum Target {
+    /// "This PC", or a drive or folder, in the tree.
+    Tree(HTREEITEM),
+    /// An item in the contents pane, by index.
+    Item(i32),
+    /// A link in the Quick access panel, by index.
+    Quick(usize),
+    /// The empty space in the contents pane: the folder (or "This PC") being shown.
+    CurrentFolder,
+}
+
+/// Something Ctrl+Z can undo, and Ctrl+Y do again.
+enum UndoAction {
+    /// Items sent to the Recycle Bin, and the time (FILETIME) just before they went.
+    Delete { paths: Vec<PathBuf>, since: u64 },
+    /// Copies made by a paste: (what was copied, the copy).
+    Copy { copies: Vec<(PathBuf, PathBuf)> },
+    /// Items moved by pasting after a cut: (where each was, where it went).
+    Move { moves: Vec<(PathBuf, PathBuf)> },
+    /// A rename: (old path, new path).
+    Rename { from: PathBuf, to: PathBuf },
+}
+
+impl UndoAction {
+    fn menu_text(&self) -> *const u16 {
+        match self {
+            UndoAction::Delete { .. } => w!("&Undo Delete\tCtrl+Z"),
+            UndoAction::Copy { .. } => w!("&Undo Copy\tCtrl+Z"),
+            UndoAction::Move { .. } => w!("&Undo Move\tCtrl+Z"),
+            UndoAction::Rename { .. } => w!("&Undo Rename\tCtrl+Z"),
+        }
+    }
+}
+
+/// An icon and type name shared by every item of one kind (folders, or files with one extension).
+struct Kind {
+    /// In the list's image list, and in the system one.
+    icon: i32,
+    system_icon: i32,
+    type_name: String,
+    /// Files of this type each have their own icon (programs, shortcuts, icon files), so
+    /// the icon is looked up per file rather than taken from `icon`.
+    own_icons: bool,
+}
+
+/// Extensions whose files carry their own icons, which Explorer shows per file.
+const OWN_ICON_EXTENSIONS: &[&str] = &[
+    "exe",
+    "lnk",
+    "url",
+    "ico",
+    "cur",
+    "ani",
+    "msc",
+    "scr",
+    "cpl",
+    "appref-ms",
+];
+
+/// One folder in the path shown in the address bar.
+struct Crumb {
+    label: String,
+    path: PathBuf,
+}
+
+/// The parts of the address bar that can be clicked.
+#[derive(Clone, Copy, PartialEq)]
+enum CrumbPart {
+    /// A folder in the path: goes there.
+    Folder(usize),
+    /// The arrow after a folder: a menu of its subfolders.
+    Arrow(usize),
+    /// "«" when the path is too long to fit: a menu of the folders left out.
+    Overflow,
+}
+
+struct CrumbBox {
+    rect: RECT,
+    part: CrumbPart,
+}
+
+/// What is drawn for an item in the tiles and content views, and where.
+struct ItemParts {
+    bounds: RECT,
+    picture: RECT,
+    /// Lines of text, the item's name first.
+    texts: Vec<(String, RECT)>,
+}
+
+/// The fonts the window uses, at the size for the monitor it is on.
+#[derive(Clone, Copy)]
+struct Fonts {
+    text: HFONT,
+    /// Height of one line of text in it.
+    text_h: i32,
+    /// The icon font, at the sizes of the toolbars' icons, the arrows on the Sort and View
+    /// buttons and the pins of the Quick access links.
+    icon: HFONT,
+    arrow: HFONT,
+    pin: HFONT,
+}
+
+impl Fonts {
+    fn new(scale: f32) -> Fonts {
+        unsafe {
+            // The same font Windows uses for message boxes (Segoe UI on current versions).
+            let mut metrics: NONCLIENTMETRICSW = std::mem::zeroed();
+            metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
+            SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS,
+                metrics.cbSize,
+                &mut metrics as *mut _ as *mut _,
+                0,
+                dpi(scale),
+            );
+            let text = CreateFontIndirectW(&metrics.lfMessageFont);
+            let dc = GetDC(null_mut());
+            let old = SelectObject(dc, text);
+            let mut tm: TEXTMETRICW = std::mem::zeroed();
+            GetTextMetricsW(dc, &mut tm);
+            SelectObject(dc, old);
+            ReleaseDC(null_mut(), dc);
+            Fonts {
+                text,
+                text_h: tm.tmHeight,
+                icon: create_icon_font(DROP_ICON * scale, FW_NORMAL, CLEARTYPE_QUALITY),
+                arrow: create_icon_font(DROP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
+                // Bold, or the pin's needle comes out thinner than Explorer's.
+                pin: create_icon_font(PIN_SIZE * scale, FW_BOLD, ANTIALIASED_QUALITY),
+            }
+        }
+    }
+
+    /// Deletes the fonts, once nothing uses them.
+    fn delete(self) {
+        for font in [self.text, self.icon, self.arrow, self.pin] {
+            unsafe { DeleteObject(font) };
+        }
+    }
+}
+
+struct App {
+    main: HWND,
+    /// The address bar's edit box, shown only while a path is being typed. Otherwise the
+    /// bar shows the path as clickable parts, drawn by the main window, as in Explorer.
+    address: HWND,
+    fonts: Cell<Fonts>,
+    crumbs: RefCell<Vec<Crumb>>,
+    crumb_boxes: RefCell<Vec<CrumbBox>>,
+    /// How many of the first crumbs didn't fit and are behind "«".
+    crumbs_hidden: Cell<usize>,
+    crumb_hover: Cell<Option<CrumbPart>>,
+    crumb_pressed: Cell<Option<CrumbPart>>,
+    editing_address: Cell<bool>,
+    /// Why the folder being shown couldn't be read, shown after the path.
+    address_error: RefCell<String>,
+    /// Set while the tree's selection is moved without showing that folder (see `go_to`).
+    quiet_select: Cell<bool>,
+    /// Set while the app itself is moving the selection in the tree or the Quick access panel.
+    selecting: Cell<bool>,
+    tree: HWND,
+    list: HWND,
+    /// The panel of Quick access links above the tree: a tree of its own, one level deep,
+    /// whose items' lParams are indexes into `quick_links`. Hidden if there are none.
+    quick: HWND,
+    quick_links: RefCell<Vec<QuickLink>>,
+    /// The shell's change notifications for Quick access, 0 while the panel is off.
+    quick_watch: Cell<u32>,
+    /// Pixels per 96 DPI unit, for sizing. It is that of the monitor the window is on, and
+    /// changes with it (see `rescale`).
+    scale: Cell<f32>,
+    /// Where the user put the splitter. `split` is where it is.
+    split_x: Cell<i32>,
+    dragging: Cell<bool>,
+    folder_icon: i32,
+    folder_open_icon: i32,
+    /// The image list of the list, the tree and the Quick access panel: system icons at the
+    /// size for `scale`, centred in images as tall as a row of the list, so that its rows come
+    /// out taller and the icons line up with the text.
+    row_icons: Cell<HIMAGELIST>,
+    /// System image list index -> index in `row_icons`.
+    row_icon_index: RefCell<HashMap<i32, i32>>,
+    /// How the contents pane shows its items.
+    view: Cell<View>,
+    /// An image list with a size but no images. In the views with pictures, the list makes
+    /// room for its icons by this, and we draw the pictures there. Null in the other views.
+    blank_icons: Cell<HIMAGELIST>,
+    pictures: Pictures,
+    /// How wide the columns of the list and small icons views were last made.
+    name_width: Cell<i32>,
+    /// Where the box for typing a new name goes, in the tiles and content views.
+    rename_box: Cell<RECT>,
+    /// Turns of the mouse wheel, with Ctrl held, that don't yet add up to a step.
+    wheel: Cell<i32>,
+    /// The folder shown on the right.
+    current: RefCell<PathBuf>,
+    /// What the contents pane shows, in order.
+    entries: RefCell<Vec<Entry>>,
+    /// The rest of the folder's items, which the column filters leave out.
+    filtered_out: RefCell<Vec<Entry>>,
+    /// The choices ticked in the column filters, for the folder being shown only.
+    filters: RefCell<Filters>,
+    /// The open list of a column's filter choices (null if none), its column and choices.
+    filter_popup: Cell<HWND>,
+    filter_column: Cell<Column>,
+    filter_choices: RefCell<Vec<Group>>,
+    /// When that list was last closed.
+    filter_closed: Cell<Option<Instant>>,
+    kinds: RefCell<Vec<Kind>>,
+    kind_by_ext: RefCell<HashMap<String, u32>>,
+    /// Icons of files that have their own (see `Kind::own_icons`) in the folder being
+    /// shown, by name, looked up as their rows are first drawn.
+    file_icons: RefCell<HashMap<String, i32>>,
+    /// The column the contents pane is sorted by, and whether it is ascending.
+    sort: Cell<(Column, bool)>,
+    /// The Back/Forward/Up/Refresh buttons.
+    toolbar: HWND,
+    /// The Options button, at the right-hand end of the bar. Hidden while the toolbar is shown.
+    options_bar: HWND,
+    options: Cell<Options>,
+    /// Sent by every window of the app when it saves the options.
+    options_message: u32,
+    /// The Cut/Copy/Paste/Rename/Delete, Sort, View and See more buttons, under the address bar (see
+    /// `Options::toolbar`).
+    command_bar: HWND,
+    /// The status bar along the bottom: item count and selection.
+    status: HWND,
+    status_pending: Cell<bool>,
+    status_h: Cell<i32>,
+    /// Folders to go back and forward to, most recent last.
+    back: RefCell<Vec<PathBuf>>,
+    forward: RefCell<Vec<PathBuf>>,
+    /// Set while Back or Forward is moving the selection, so that move isn't itself recorded.
+    moving_through_history: Cell<bool>,
+    /// File operations that can be undone, or done again.
+    history: RefCell<History<UndoAction>>,
+    /// Items cut to the clipboard and not yet pasted: shown with faded icons, as in Explorer.
+    cut: RefCell<Vec<PathBuf>>,
+    /// Drag and drop: the picture of the items being dragged over us, the files they are,
+    /// the folder highlighted as the drop target (list index or tree item), the tree item the
+    /// mouse has rested on (to open it), and when the pane last scrolled during a drag.
+    drop_image: dnd::DropImage,
+    drop_files: RefCell<Vec<PathBuf>>,
+    /// The data being dragged over us (valid from DragEnter to DragLeave or Drop), and the
+    /// "Move to ..." text last put under its picture.
+    drop_data: Cell<*mut std::ffi::c_void>,
+    drop_text: RefCell<(DropAction, PathBuf)>,
+    drop_insert: RefCell<String>,
+    drop_highlight: Cell<(HWND, isize)>,
+    drop_hover: Cell<(HTREEITEM, Option<Instant>)>,
+    drop_scrolled: Cell<Option<Instant>>,
+    /// Items dragged out of this window, checked again shortly after the drag in case the
+    /// app they were dropped on moves them in the background.
+    dragged_out: RefCell<Vec<PathBuf>>,
+    /// The shell's change notifications for the folder being shown and the one holding it
+    /// (0 if there are none).
+    watches: Cell<[u32; 2]>,
+    /// Set while `TIMER_FOLDER_CHANGED` is running.
+    update_waiting: Cell<bool>,
+    /// Set when the folder being shown must be re-read, not just checked to still exist.
+    contents_changed: Cell<bool>,
+    /// How long the last automatic re-read of the folder took.
+    read_time: Cell<Duration>,
+}
+
+thread_local! {
+    static APP: OnceCell<App> = const { OnceCell::new() };
+}
+
+// ---- Small helpers ----
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_path(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Reads a null-terminated wide string a control handed us.
+unsafe fn from_wide_ptr(ptr: *const u16) -> String {
+    let mut len = 0;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+fn from_wide(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+/// Copies `text` into a buffer a control gave us, always leaving it null-terminated.
+unsafe fn write_text(dst: *mut u16, cap: i32, text: &str) {
+    if dst.is_null() || cap <= 0 {
+        return;
+    }
+    let buf = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+    let mut n = 0;
+    for unit in text.encode_utf16().take(buf.len() - 1) {
+        buf[n] = unit;
+        n += 1;
+    }
+    buf[n] = 0;
+}
+
+fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+    unsafe { SendMessageW(hwnd, msg, wparam, lparam) }
+}
+
+/// Asks the shell for an item's icon (in the system image list) and display/type name.
+fn shell_info(path: &[u16], attributes: u32, flags: SHGFI_FLAGS) -> SHFILEINFOW {
+    let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    unsafe {
+        SHGetFileInfoW(
+            path.as_ptr(),
+            attributes,
+            &mut info,
+            size_of::<SHFILEINFOW>() as u32,
+            flags | SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
+        )
+    };
+    info
+}
+
+/// One of Windows' own icons, in the system image list.
+fn stock_icon(id: SHSTOCKICONID) -> Option<i32> {
+    let mut info: SHSTOCKICONINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
+    let flags = SHGSI_SYSICONINDEX | SHGSI_SMALLICON;
+    let found = unsafe { SHGetStockIconInfo(id, flags, &mut info) } >= 0;
+    found.then_some(info.iSysImageIndex)
+}
+
+/// A FILETIME as a date and time in the user's local time zone.
+fn local_time(ticks: u64) -> Option<SYSTEMTIME> {
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    unsafe {
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        (FileTimeToSystemTime(&ft, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) != 0)
+            .then_some(local)
+    }
+}
+
+/// The local day a FILETIME falls on, counted from 1 January 1601.
+fn local_day(ticks: u64) -> Option<i64> {
+    filter::day_of(&local_time(ticks)?)
+}
+
+/// The day the user's weeks start on, where 0 is Monday.
+fn first_weekday() -> i64 {
+    let mut day = 0u32;
+    unsafe {
+        GetLocaleInfoEx(
+            null(),
+            LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER,
+            &mut day as *mut u32 as *mut u16,
+            (size_of::<u32>() / size_of::<u16>()) as i32,
+        )
+    };
+    i64::from(day)
+}
+
+/// Formats a FILETIME in the user's local time zone and short date/time format.
+unsafe fn write_filetime(dst: *mut u16, cap: i32, ticks: u64) {
+    if ticks == 0 || dst.is_null() || cap < 2 {
+        return unsafe { write_text(dst, cap, "") };
+    }
+    let Some(local) = local_time(ticks) else {
+        return unsafe { write_text(dst, cap, "") };
+    };
+    unsafe {
+        // GetDateFormatEx's count includes the terminating null.
+        let written = GetDateFormatEx(null(), DATE_SHORTDATE, &local, null(), dst, cap, null());
+        if written <= 0 || written + 1 >= cap {
+            return;
+        }
+        let space = dst.add(written as usize - 1);
+        *space = u16::from(b' ');
+        GetTimeFormatEx(
+            null(),
+            TIME_NOSECONDS,
+            &local,
+            null(),
+            space.add(1),
+            cap - written,
+        );
+    }
+}
+
+// ---- Tree items ----
+
+/// Text and lParam of a tree item. Drives keep their letter in lParam; folders keep whether
+/// they are hidden (1 or 0).
+fn tree_item(tree: HWND, item: HTREEITEM) -> (String, isize) {
+    let mut buf = [0u16; 520];
+    let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+    tv.mask = TVIF_TEXT | TVIF_PARAM;
+    tv.hItem = item;
+    tv.pszText = buf.as_mut_ptr();
+    tv.cchTextMax = buf.len() as i32;
+    send(tree, TVM_GETITEMW, 0, &mut tv as *mut _ as isize);
+    (from_wide(&buf), tv.lParam)
+}
+
+fn tree_next(tree: HWND, flag: u32, item: HTREEITEM) -> HTREEITEM {
+    send(tree, TVM_GETNEXTITEM, flag as usize, item)
+}
+
+/// Rebuilds the folder path of a tree item from the item and its parents. "This PC", the
+/// root, has an empty path.
+fn tree_item_path(tree: HWND, mut item: HTREEITEM) -> PathBuf {
+    let mut names = Vec::new();
+    loop {
+        let parent = tree_next(tree, TVGN_PARENT, item);
+        if parent == 0 {
+            return PathBuf::new();
+        }
+        let (text, param) = tree_item(tree, item);
+        if tree_next(tree, TVGN_PARENT, parent) == 0 {
+            let mut path = PathBuf::from(format!("{}:\\", param as u8 as char));
+            path.extend(names.iter().rev());
+            return path;
+        }
+        names.push(text);
+        item = parent;
+    }
+}
+
+fn tree_insert(
+    tree: HWND,
+    parent: HTREEITEM,
+    after: HTREEITEM,
+    text: &str,
+    icon: i32,
+    open_icon: i32,
+    param: isize,
+) -> HTREEITEM {
+    let mut text = wide(text);
+    let mut ins: TVINSERTSTRUCTW = unsafe { std::mem::zeroed() };
+    ins.hParent = parent;
+    ins.hInsertAfter = after;
+    ins.Anonymous.item = TVITEMW {
+        mask: TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
+        hItem: 0,
+        state: 0,
+        stateMask: 0,
+        pszText: text.as_mut_ptr(),
+        cchTextMax: 0,
+        iImage: icon,
+        iSelectedImage: open_icon,
+        // Assume there are subfolders until the branch is opened, as Explorer does.
+        cChildren: 1,
+        lParam: param,
+    };
+    send(tree, TVM_INSERTITEMW, 0, &ins as *const _ as isize)
+}
+
+/// Draws a tree item faded (cut or hidden) or normally.
+fn tree_set_faded(tree: HWND, item: HTREEITEM, faded: bool) {
+    let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+    tv.mask = TVIF_STATE;
+    tv.hItem = item;
+    tv.stateMask = TVIS_CUT;
+    tv.state = if faded { TVIS_CUT } else { 0 };
+    send(tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
+}
+
+fn tree_set_has_children(tree: HWND, item: HTREEITEM, has: bool) {
+    let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+    tv.mask = TVIF_CHILDREN;
+    tv.hItem = item;
+    tv.cChildren = has as i32;
+    send(tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
+}
+
+impl App {
+    fn px(&self, v: f32) -> i32 {
+        (v * self.scale.get()).round() as i32
+    }
+
+    /// The height of a row in the tree and the Quick access panel, in pixels.
+    fn tree_row(&self) -> i32 {
+        self.px(if self.options.get().compact {
+            TREE_ROW_COMPACT
+        } else {
+            TREE_ROW
+        })
+    }
+
+    /// The height of a row in the list, in pixels, in the views with small icons.
+    fn list_row(&self) -> i32 {
+        self.px(if self.options.get().compact {
+            LIST_ROW_COMPACT
+        } else {
+            LIST_ROW
+        })
+    }
+
+    /// The size of the small icons, in pixels.
+    fn icon_size(&self) -> i32 {
+        self.px(16.0)
+    }
+
+    /// Makes the rows of both panes as tall as the options say, with icons to match. The list
+    /// has to be set up again after this (see `show_view`).
+    fn size_rows(&self) {
+        // The list sizes its rows to fit its icons, so the images are a pixel less than a row
+        // tall, with an icon centred in each (added as each file type is first seen).
+        let size = self.icon_size();
+        let height = size.max(self.list_row() - 1);
+        let icons = unsafe { ImageList_Create(size, height, ILC_COLOR32 | ILC_MASK, 8, 8) };
+        // Items refer to the icons by index, so they are added in the order they had.
+        let mut used: Vec<(i32, i32)> = self
+            .row_icon_index
+            .borrow()
+            .iter()
+            .map(|(&system, &row)| (row, system))
+            .filter(|&(row, _)| row >= 0)
+            .collect();
+        used.sort_unstable();
+        for (_, system) in used {
+            unsafe { add_system_icon(system, size, icons) };
+        }
+        for tree in [self.tree, self.quick] {
+            send(tree, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, icons);
+            send(tree, TVM_SETITEMHEIGHT, self.tree_row() as usize, 0);
+            // What the tree works out for itself at first, but doesn't always when the icons
+            // get smaller.
+            send(tree, TVM_SETINDENT, size as usize + 3, 0);
+        }
+        send(self.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, icons);
+        let old = self.row_icons.replace(icons);
+        if old != 0 {
+            unsafe { ImageList_Destroy(old) };
+        }
+    }
+
+    /// Changes the size of everything in the window, because it moved to a monitor with
+    /// another scaling or the scaling was changed. `place` is where Windows wants the window.
+    fn rescale(&self, scale: f32, place: RECT) {
+        self.close_filter();
+        // A name being typed has a box in the old size.
+        send(self.list, LVM_CANCELEDITLABEL, 0, 0);
+        send(self.tree, TVM_ENDEDITLABELNOW, 1, 0);
+        let old_scale = self.scale.replace(scale);
+        let split = self.split_x.get() as f32 * scale / old_scale;
+        self.split_x.set(split.round() as i32);
+        // They are made at the size they are shown at.
+        self.pictures.clear();
+
+        let fonts = Fonts::new(scale);
+        let old_fonts = self.fonts.replace(fonts);
+        for control in [self.address, self.status, self.tree, self.quick, self.list] {
+            send(control, WM_SETFONT, fonts.text as usize, 1);
+        }
+        for (toolbar, width) in [
+            (self.toolbar, BUTTON_WIDTH),
+            (self.options_bar, BUTTON_WIDTH),
+            (self.command_bar, COMMAND_WIDTH),
+        ] {
+            send(toolbar, WM_SETFONT, fonts.icon as usize, 1);
+            size_buttons(toolbar, width, scale);
+        }
+        size_drop_buttons(self.command_bar, fonts.text, scale);
+        old_fonts.delete();
+
+        self.keep_place(|| {
+            self.size_rows();
+            self.show_view();
+        });
+        unsafe {
+            SetWindowPos(
+                self.main,
+                null_mut(),
+                place.left,
+                place.top,
+                place.right - place.left,
+                place.bottom - place.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        // Moving the window only does this if its size changed.
+        self.layout();
+        let selected = self.selected_tree_item();
+        if selected != 0 {
+            send(self.tree, TVM_ENSUREVISIBLE, 0, selected);
+        }
+    }
+
+    // ---- Layout and splitter ----
+
+    fn layout(&self) {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.main, &mut rc) };
+        let w = rc.right;
+        let pad = self.px(6.0);
+        let gap = self.px(SPLITTER_WIDTH);
+        let bar_h = self.px(BAR_HEIGHT);
+        let buttons_w = 4 * self.px(BUTTON_WIDTH);
+        let top = self.panes_top();
+        // Let the status bar size and place itself along the bottom, then fit above it.
+        let mut status_rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            SendMessageW(self.status, WM_SIZE, 0, 0);
+            GetWindowRect(self.status, &mut status_rc);
+        }
+        self.status_h.set(status_rc.bottom - status_rc.top);
+        let bottom = self.panes_bottom();
+        let split = self.split();
+        unsafe {
+            MoveWindow(self.toolbar, pad, pad, buttons_w, bar_h, 1);
+            let options_w = self.px(BUTTON_WIDTH);
+            MoveWindow(
+                self.options_bar,
+                w - pad - options_w,
+                pad,
+                options_w,
+                bar_h,
+                1,
+            );
+            MoveWindow(
+                self.command_bar,
+                pad,
+                self.address_bottom(),
+                // See more is the last button.
+                self.command_rect(CMD_MORE).right,
+                bar_h,
+                1,
+            );
+            let shown = self.options.get().toolbar;
+            ShowWindow(self.command_bar, if shown { SW_SHOWNA } else { SW_HIDE });
+            // Without the toolbar there has to be another way to the options, to show it again.
+            ShowWindow(self.options_bar, if shown { SW_HIDE } else { SW_SHOWNA });
+            // A single-line edit box always draws its text at the top, so the edit has no
+            // border of its own and is exactly one line tall, centred in a box we draw.
+            let address_box = self.address_box();
+            let text_x = address_box.left + self.px(8.0);
+            MoveWindow(
+                self.address,
+                text_x,
+                address_box.top
+                    + (address_box.bottom - address_box.top - self.fonts.get().text_h) / 2,
+                (address_box.right - self.px(8.0) - text_x).max(0),
+                self.fonts.get().text_h,
+                1,
+            );
+            // While the navigation pane is hidden it keeps its size, and so its scroll position.
+            let navigation = self.options.get().navigation_pane;
+            for pane in [self.quick, self.tree] {
+                ShowWindow(pane, if navigation { SW_SHOWNA } else { SW_HIDE });
+            }
+            let quick_h = self.quick_height();
+            MoveWindow(self.quick, 0, top, split, quick_h, 1);
+            // The pins move with the right-hand edge.
+            InvalidateRect(self.quick, null(), 0);
+            let tree_top = top + quick_h + if quick_h > 0 { gap } else { 0 };
+            MoveWindow(self.tree, 0, tree_top, split, (bottom - tree_top).max(0), 1);
+            let list_x = if navigation { split + gap } else { 0 };
+            let list_w = (w - list_x).max(0);
+            if self.view.get() == View::Content {
+                // Narrowed first, or the list would add a scroll bar for the part of its
+                // rows that no longer fits. They are made to fit once it has its new size.
+                let row_w = send(self.list, LVM_GETCOLUMNWIDTH, 0, 0) as i32;
+                let fits =
+                    (list_w - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi(self.scale.get()))).max(0);
+                send(self.list, LVM_SETCOLUMNWIDTH, 0, row_w.min(fits) as isize);
+            }
+            MoveWindow(self.list, list_x, top, list_w, (bottom - top).max(0), 1);
+            // Two parts, as in Explorer: the item count, then the selection.
+            let parts = [self.px(170.0), -1];
+            SendMessageW(
+                self.status,
+                SB_SETPARTS,
+                parts.len(),
+                parts.as_ptr() as isize,
+            );
+            InvalidateRect(self.main, null(), 1);
+        }
+    }
+
+    /// The height of the Quick access panel: as many rows as it has links, up to half of the
+    /// space. It scrolls if there are more.
+    fn quick_height(&self) -> i32 {
+        let rows = self.quick_links.borrow().len() as i32;
+        let row = send(self.quick, TVM_GETITEMHEIGHT, 0, 0) as i32;
+        let space = (self.panes_bottom() - self.panes_top()).max(0);
+        // Whole rows only, or the last one would be cut off.
+        rows.min(space / 2 / row.max(1)) * row
+    }
+
+    /// Where the two panes end, above the status bar.
+    fn panes_bottom(&self) -> i32 {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.main, &mut rc) };
+        rc.bottom - self.status_h.get()
+    }
+
+    /// The address box, in the main window's client coordinates.
+    fn address_box(&self) -> RECT {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.main, &mut rc) };
+        let pad = self.px(6.0);
+        let left = pad + 4 * self.px(BUTTON_WIDTH) + pad;
+        let height = self.px(ADDRESS_HEIGHT);
+        let top = pad + (self.px(BAR_HEIGHT) - height) / 2;
+        // The Options button is only there while the toolbar isn't (see `layout`).
+        let options_w = if self.options.get().toolbar {
+            0
+        } else {
+            self.px(BUTTON_WIDTH) + pad
+        };
+        RECT {
+            left,
+            top,
+            right: (rc.right - pad - options_w).max(left),
+            bottom: top + height,
+        }
+    }
+
+    /// Where the row with the navigation buttons and address bar ends.
+    fn address_bottom(&self) -> i32 {
+        self.px(6.0) + self.px(BAR_HEIGHT) + self.px(6.0)
+    }
+
+    /// Where the two panes start, below the address bar and the toolbar if it is shown.
+    fn panes_top(&self) -> i32 {
+        let toolbar_h = if self.options.get().toolbar {
+            self.px(BAR_HEIGHT) + self.px(6.0)
+        } else {
+            0
+        };
+        self.address_bottom() + toolbar_h
+    }
+
+    /// Where the splitter is: where the user put it, or as near as fits in the window. That
+    /// doesn't change `split_x`, so it goes back when a small or minimized window grows.
+    fn split(&self) -> i32 {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.main, &mut rc) };
+        let least = self.px(120.0);
+        let most = (rc.right - self.px(150.0)).max(least);
+        self.split_x.get().clamp(least, most)
+    }
+
+    /// Whether a point is on the splitter (which only runs beside the panes).
+    fn over_splitter(&self, x: i32, y: i32) -> bool {
+        if !self.options.get().navigation_pane || y < self.panes_top() {
+            return false;
+        }
+        let split = self.split();
+        x >= split && x < split + self.px(SPLITTER_WIDTH)
+    }
+
+    /// Draws the splitter: a light grey bar with a darker line down the middle, so it stands
+    /// out against the white panes.
+    fn paint(&self, hwnd: HWND) {
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let top = self.panes_top();
+            let split = self.split();
+            let bar = RECT {
+                left: split,
+                top,
+                right: split + self.px(SPLITTER_WIDTH),
+                bottom: self.panes_bottom(),
+            };
+            FillRect(dc, &bar, GetSysColorBrush(COLOR_3DFACE));
+            let mid = (bar.left + bar.right) / 2;
+            let line_w = self.px(1.0).max(1);
+            let line = RECT {
+                left: mid - line_w / 2,
+                top,
+                right: mid - line_w / 2 + line_w,
+                bottom: self.panes_bottom(),
+            };
+            FillRect(dc, &line, GetSysColorBrush(COLOR_3DSHADOW));
+            // A line between the Quick access panel and the tree.
+            let quick_h = self.quick_height();
+            if quick_h > 0 {
+                let y = top + quick_h + self.px(SPLITTER_WIDTH) / 2;
+                let line = RECT {
+                    left: self.px(8.0),
+                    top: y,
+                    right: split - self.px(8.0),
+                    bottom: y + line_w,
+                };
+                FillRect(dc, &line, GetSysColorBrush(COLOR_3DLIGHT));
+            }
+            // A thin line between the toolbar and the panes, as in Explorer.
+            if self.options.get().toolbar {
+                let edge = RECT {
+                    left: 0,
+                    top: top - line_w,
+                    right: rc.right,
+                    bottom: top,
+                };
+                FillRect(dc, &edge, GetSysColorBrush(COLOR_3DLIGHT));
+            }
+            // The address box: a thin grey border around white.
+            let address_box = self.address_box();
+            FillRect(dc, &address_box, GetSysColorBrush(COLOR_3DSHADOW));
+            let inner = RECT {
+                left: address_box.left + 1,
+                top: address_box.top + 1,
+                right: address_box.right - 1,
+                bottom: address_box.bottom - 1,
+            };
+            FillRect(dc, &inner, GetSysColorBrush(COLOR_WINDOW));
+            if !self.editing_address.get() {
+                self.paint_crumbs(dc);
+            }
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    // ---- Address bar ----
+
+    fn invalidate_address(&self) {
+        let rect = self.address_box();
+        unsafe { InvalidateRect(self.main, &rect, 1) };
+    }
+
+    /// Lays out the path's parts left to right, each followed by its arrow. If they don't
+    /// fit, the first ones are left out behind "«", as in Explorer.
+    fn layout_crumbs(&self, dc: HDC) -> Vec<CrumbBox> {
+        let bar = self.address_box();
+        let (top, bottom) = (bar.top + 2, bar.bottom - 2);
+        let (left, right) = (bar.left + self.px(4.0), bar.right - self.px(4.0));
+        let pad = self.px(6.0);
+        let arrow_w = self.px(18.0);
+        let crumbs = self.crumbs.borrow();
+        let widths: Vec<i32> = crumbs
+            .iter()
+            .map(|crumb| {
+                let text = wide(&crumb.label);
+                let mut size = SIZE { cx: 0, cy: 0 };
+                unsafe {
+                    GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32 - 1, &mut size)
+                };
+                size.cx + 2 * pad + arrow_w
+            })
+            .collect();
+        let mut hidden = 0;
+        while hidden + 1 < crumbs.len()
+            && widths[hidden..].iter().sum::<i32>() + if hidden > 0 { arrow_w } else { 0 }
+                > right - left
+        {
+            hidden += 1;
+        }
+        self.crumbs_hidden.set(hidden);
+        let mut boxes = Vec::new();
+        let mut x = left;
+        let mut push = |x: &mut i32, w: i32, part| {
+            let rect = RECT {
+                left: *x,
+                top,
+                right: (*x + w).min(right),
+                bottom,
+            };
+            *x += w;
+            if rect.right > rect.left {
+                boxes.push(CrumbBox { rect, part });
+            }
+        };
+        if hidden > 0 {
+            push(&mut x, arrow_w, CrumbPart::Overflow);
+        }
+        for (i, width) in widths.iter().enumerate().skip(hidden) {
+            push(&mut x, width - arrow_w, CrumbPart::Folder(i));
+            // "This PC" has no subfolders to list.
+            if !crumbs[i].path.as_os_str().is_empty() {
+                push(&mut x, arrow_w, CrumbPart::Arrow(i));
+            }
+        }
+        boxes
+    }
+
+    fn paint_crumbs(&self, dc: HDC) {
+        unsafe {
+            let old_font = SelectObject(dc, self.fonts.get().text);
+            SetBkMode(dc, TRANSPARENT as i32);
+            let boxes = self.layout_crumbs(dc);
+            let hover_brush = CreateSolidBrush(0x00FF_F3E5); // light blue, as in Explorer
+            let pressed_brush = CreateSolidBrush(0x00FF_E8CC);
+            let crumbs = self.crumbs.borrow();
+            for b in &boxes {
+                let part = Some(b.part);
+                if self.crumb_pressed.get() == part {
+                    FillRect(dc, &b.rect, pressed_brush);
+                } else if self.crumb_hover.get() == part {
+                    FillRect(dc, &b.rect, hover_brush);
+                }
+                let (text, color) = match b.part {
+                    CrumbPart::Folder(i) => (crumbs[i].label.as_str(), COLOR_WINDOWTEXT),
+                    CrumbPart::Arrow(_) => ("\u{203A}", COLOR_GRAYTEXT),
+                    CrumbPart::Overflow => ("\u{00AB}", COLOR_GRAYTEXT),
+                };
+                SetTextColor(dc, GetSysColor(color));
+                let mut rect = b.rect;
+                let mut text = wide(text);
+                DrawTextW(
+                    dc,
+                    text.as_mut_ptr(),
+                    -1,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+            // Why the folder couldn't be read, after the path.
+            let error = self.address_error.borrow();
+            if !error.is_empty() {
+                let bar = self.address_box();
+                let mut rect = RECT {
+                    left: boxes.last().map_or(bar.left, |b| b.rect.right) + self.px(6.0),
+                    top: bar.top,
+                    right: bar.right - self.px(4.0),
+                    bottom: bar.bottom,
+                };
+                SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+                let mut text = wide(&error);
+                DrawTextW(
+                    dc,
+                    text.as_mut_ptr(),
+                    -1,
+                    &mut rect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+            DeleteObject(hover_brush);
+            DeleteObject(pressed_brush);
+            SelectObject(dc, old_font);
+            *self.crumb_boxes.borrow_mut() = boxes;
+        }
+    }
+
+    fn in_address_box(&self, x: i32, y: i32) -> bool {
+        let bar = self.address_box();
+        x >= bar.left && x < bar.right && y >= bar.top && y < bar.bottom
+    }
+
+    fn crumb_at(&self, x: i32, y: i32) -> Option<CrumbPart> {
+        let boxes = self.crumb_boxes.borrow();
+        boxes
+            .iter()
+            .find(|b| x >= b.rect.left && x < b.rect.right && y >= b.rect.top && y < b.rect.bottom)
+            .map(|b| b.part)
+    }
+
+    fn crumb_hover_at(&self, x: i32, y: i32) {
+        let part = if self.editing_address.get() {
+            None
+        } else {
+            self.crumb_at(x, y)
+        };
+        if part != self.crumb_hover.get() {
+            self.crumb_hover.set(part);
+            self.invalidate_address();
+        }
+        if part.is_some() {
+            // Hear when the mouse leaves the window, to take the highlight off.
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.main,
+                dwHoverTime: 0,
+            };
+            unsafe { TrackMouseEvent(&mut track) };
+        }
+    }
+
+    /// A click in the address bar: a folder goes there, an arrow lists its subfolders, and
+    /// anywhere else starts typing a path, as in Explorer.
+    fn address_click(&self, x: i32, y: i32) {
+        if self.editing_address.get() {
+            return;
+        }
+        match self.crumb_at(x, y) {
+            Some(CrumbPart::Folder(i)) => {
+                let path = self.crumbs.borrow()[i].path.clone();
+                if !path.as_os_str().is_empty() {
+                    self.go_to(&path);
+                }
+            }
+            Some(part @ CrumbPart::Arrow(i)) => {
+                let (folder, next) = {
+                    let crumbs = self.crumbs.borrow();
+                    let next = crumbs.get(i + 1).map(|c| c.path.clone());
+                    (crumbs[i].path.clone(), next)
+                };
+                let mut choices: Vec<(String, PathBuf)> = self
+                    .read_folder(&folder, true)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|e| (e.name.clone(), folder.join(&e.name)))
+                    .collect();
+                choices.sort_by_key(|(name, _)| name.to_lowercase());
+                self.crumb_menu(part, choices, next);
+            }
+            Some(part @ CrumbPart::Overflow) => {
+                let choices = {
+                    let crumbs = self.crumbs.borrow();
+                    crumbs[..self.crumbs_hidden.get()]
+                        .iter()
+                        .rev()
+                        .filter(|c| !c.path.as_os_str().is_empty())
+                        .map(|c| (c.label.clone(), c.path.clone()))
+                        .collect()
+                };
+                self.crumb_menu(part, choices, None);
+            }
+            None => self.begin_address_edit(),
+        }
+    }
+
+    /// Shows a menu of folders under a part of the address bar, and goes to the one picked.
+    /// `current` (the next folder in the path) is shown in bold.
+    fn crumb_menu(
+        &self,
+        part: CrumbPart,
+        choices: Vec<(String, PathBuf)>,
+        current: Option<PathBuf>,
+    ) {
+        if choices.is_empty() {
+            return;
+        }
+        let Some(rect) = self
+            .crumb_boxes
+            .borrow()
+            .iter()
+            .find(|b| b.part == part)
+            .map(|b| b.rect)
+        else {
+            return;
+        };
+        self.crumb_pressed.set(Some(part));
+        self.invalidate_address();
+        let picked = unsafe {
+            UpdateWindow(self.main);
+            let menu = CreatePopupMenu();
+            for (i, (name, path)) in choices.iter().enumerate() {
+                let text = wide(&name.replace('&', "&&"));
+                AppendMenuW(menu, MF_STRING, i + 1, text.as_ptr());
+                if current
+                    .as_deref()
+                    .is_some_and(|c| recycle::same_path(c, path))
+                {
+                    SetMenuDefaultItem(menu, (i + 1) as u32, 0);
+                }
+            }
+            let mut pt = POINT {
+                x: rect.left,
+                y: self.address_box().bottom,
+            };
+            ClientToScreen(self.main, &mut pt);
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                0,
+                self.main,
+                null(),
+            );
+            DestroyMenu(menu);
+            command
+        };
+        self.crumb_pressed.set(None);
+        self.crumb_hover.set(None);
+        self.invalidate_address();
+        if picked > 0
+            && let Some((_, path)) = choices.get(picked as usize - 1)
+        {
+            self.go_to(path);
+        }
+    }
+
+    /// Switches the address bar to an edit box holding the full path, selected, so a path
+    /// can be typed or pasted (a click on empty space, Ctrl+L, Alt+D or F4).
+    fn begin_address_edit(&self) {
+        let text = self.current.borrow().display().to_string();
+        self.editing_address.set(true);
+        self.crumb_hover.set(None);
+        self.invalidate_address();
+        unsafe {
+            SetWindowTextW(self.address, wide(&text).as_ptr());
+            ShowWindow(self.address, SW_SHOW);
+            SetFocus(self.address);
+        }
+        send(self.address, EM_SETSEL, 0, -1);
+    }
+
+    /// Back to the clickable path, when the edit box loses the keyboard.
+    fn end_address_edit(&self) {
+        if !self.editing_address.replace(false) {
+            return;
+        }
+        unsafe { ShowWindow(self.address, SW_HIDE) };
+        self.invalidate_address();
+    }
+
+    /// Escape while typing: puts the path back and leaves the address bar.
+    fn cancel_address_edit(&self) {
+        unsafe { SetFocus(self.list) };
+        self.end_address_edit();
+    }
+
+    /// Enter while typing: goes to the folder typed. A file is opened with its usual app and
+    /// the folder being shown stays, as in Explorer; a path that doesn't exist gets
+    /// Explorer's message and can be corrected.
+    fn address_enter(&self) {
+        let typed = unsafe {
+            let len = GetWindowTextLengthW(self.address);
+            let mut buf = vec![0u16; len as usize + 1];
+            GetWindowTextW(self.address, buf.as_mut_ptr(), buf.len() as i32);
+            String::from_utf16_lossy(&buf[..len as usize])
+        };
+        let current = self.current.borrow().clone();
+        let Some(path) = fs_model::parse_typed_path(&expand_environment(&typed), &current) else {
+            self.cancel_address_edit();
+            return;
+        };
+        if path.is_dir() {
+            self.cancel_address_edit();
+            self.go_to(&path);
+        } else if path.is_file() {
+            self.cancel_address_edit();
+            self.open_file(&path);
+        } else {
+            let text = wide(&format!(
+                "Windows can't find '{}'. Check the spelling and try again.",
+                typed.trim()
+            ));
+            unsafe {
+                MessageBoxW(
+                    self.main,
+                    text.as_ptr(),
+                    w!("RS File Explorer"),
+                    MB_OK | MB_ICONERROR,
+                )
+            };
+            // The message box took the keyboard, which put the path back: reopen the edit
+            // box with what was typed, to be corrected.
+            self.editing_address.set(true);
+            self.invalidate_address();
+            unsafe {
+                ShowWindow(self.address, SW_SHOW);
+                SetFocus(self.address);
+            }
+            send(self.address, EM_SETSEL, 0, -1);
+        }
+    }
+
+    // ---- Tree ----
+
+    /// The top of the tree, which holds the drives.
+    fn this_pc(&self) -> HTREEITEM {
+        tree_next(self.tree, TVGN_ROOT, 0)
+    }
+
+    /// Whether the contents pane is showing "This PC", and so lists the drives.
+    fn showing_this_pc(&self) -> bool {
+        self.current.borrow().as_os_str().is_empty()
+    }
+
+    /// Starts the tree: "This PC", open, with the drives in it.
+    fn add_this_pc(&self) {
+        let icon = self.row_icon(stock_icon(SIID_DESKTOPPC).unwrap_or(self.folder_icon));
+        let item = tree_insert(self.tree, TVI_ROOT, TVI_LAST, "This PC", icon, icon, 0);
+        self.sync_drives();
+        send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
+    }
+
+    /// Brings the drives in the tree up to date, leaving the branches under them open.
+    fn sync_drives(&self) {
+        let this_pc = self.this_pc();
+        let mask = unsafe { GetLogicalDrives() };
+        // The drives in the tree are in order of their letters.
+        let mut next = tree_next(self.tree, TVGN_CHILD, this_pc);
+        let mut after = TVI_FIRST;
+        for i in 0..26u8 {
+            let letter = b'A' + i;
+            let mut item = 0;
+            if next != 0 && tree_item(self.tree, next).1 == letter as isize {
+                item = next;
+                next = tree_next(self.tree, TVGN_NEXT, item);
+            }
+            if mask & (1 << i) == 0 {
+                if item != 0 {
+                    send(self.tree, TVM_DELETEITEM, 0, item);
+                }
+                continue;
+            }
+            // Uses the drive's real icon and label, e.g. "Local Disk (C:)".
+            let root = format!("{}:\\", letter as char);
+            let info = shell_info(&wide(&root), 0, SHGFI_DISPLAYNAME | SHGFI_TYPENAME);
+            let mut name = from_wide(&info.szDisplayName);
+            if name.is_empty() {
+                name = format!("{}:", letter as char);
+            }
+            let icon = self.row_icon(info.iIcon);
+            if item == 0 {
+                item = tree_insert(
+                    self.tree,
+                    this_pc,
+                    after,
+                    &name,
+                    icon,
+                    icon,
+                    letter as isize,
+                );
+            } else {
+                let mut text = wide(&name);
+                let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+                tv.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+                tv.hItem = item;
+                tv.pszText = text.as_mut_ptr();
+                tv.iImage = icon;
+                tv.iSelectedImage = icon;
+                send(self.tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
+            }
+            after = item;
+            self.set_drive_kind(root, &info);
+        }
+        tree_set_has_children(self.tree, this_pc, after != TVI_FIRST);
+    }
+
+    /// Notes a drive's icon and type name for the contents pane. Each drive has its own.
+    fn set_drive_kind(&self, root: String, info: &SHFILEINFOW) {
+        let kind = Kind {
+            icon: self.row_icon(info.iIcon),
+            system_icon: info.iIcon,
+            type_name: from_wide(&info.szTypeName),
+            own_icons: false,
+        };
+        let mut kinds = self.kinds.borrow_mut();
+        let mut kind_by_ext = self.kind_by_ext.borrow_mut();
+        if let Some(&k) = kind_by_ext.get(&root) {
+            kinds[k as usize] = kind;
+        } else {
+            kind_by_ext.insert(root, kinds.len() as u32);
+            kinds.push(kind);
+        }
+    }
+
+    /// The drives in the tree, as the contents of "This PC". Each is named by its root
+    /// ("C:\\"), so that joining the name to the empty path of "This PC" gives its path.
+    fn drive_entries(&self) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        let mut item = tree_next(self.tree, TVGN_CHILD, self.this_pc());
+        while item != 0 {
+            let letter = tree_item(self.tree, item).1 as u8 as char;
+            entries.push(Entry {
+                name: format!("{letter}:\\"),
+                is_dir: true,
+                ..Entry::default()
+            });
+            item = tree_next(self.tree, TVGN_NEXT, item);
+        }
+        entries
+    }
+
+    /// The tree item of the drive a path starts with, or 0 if it isn't on one.
+    fn find_drive(&self, prefix: std::path::PrefixComponent) -> HTREEITEM {
+        let letter = prefix.as_os_str().to_string_lossy().chars().next();
+        let letter = letter.map(|c| c.to_ascii_uppercase() as isize);
+        let mut item = tree_next(self.tree, TVGN_CHILD, self.this_pc());
+        while item != 0 && Some(tree_item(self.tree, item).1) != letter {
+            item = tree_next(self.tree, TVGN_NEXT, item);
+        }
+        item
+    }
+
+    /// Fills a tree branch with its subfolders the first time it is opened.
+    fn fill_branch(&self, item: HTREEITEM) {
+        if tree_next(self.tree, TVGN_CHILD, item) != 0 {
+            return;
+        }
+        let path = tree_item_path(self.tree, item);
+        let folders = self.read_folder(&path, true).unwrap_or_default();
+        if folders.is_empty() {
+            tree_set_has_children(self.tree, item, false);
+            return;
+        }
+        send(self.tree, WM_SETREDRAW, 0, 0);
+        for folder in &folders {
+            self.insert_folder(item, &path, &folder.name, folder.hidden);
+        }
+        send(self.tree, WM_SETREDRAW, 1, 0);
+    }
+
+    /// Adds a subfolder of `parent` (whose path is `path`) to the tree.
+    fn insert_folder(&self, parent: HTREEITEM, path: &Path, name: &str, hidden: bool) {
+        let icons = (
+            self.row_icon(self.folder_icon),
+            self.row_icon(self.folder_open_icon),
+        );
+        let child = tree_insert(
+            self.tree,
+            parent,
+            TVI_LAST,
+            name,
+            icons.0,
+            icons.1,
+            hidden as isize,
+        );
+        // A cut folder shows faded when its branch is opened later, too.
+        if hidden || self.is_cut(&path.join(name)) {
+            tree_set_faded(self.tree, child, true);
+        }
+    }
+
+    fn selected_tree_item(&self) -> HTREEITEM {
+        tree_next(self.tree, TVGN_CARET, 0)
+    }
+
+    /// Selects an item of the tree or of the Quick access panel, or none if it is 0.
+    fn select_item(&self, tree: HWND, item: HTREEITEM) {
+        let nested = self.selecting.replace(true);
+        send(tree, TVM_SELECTITEM, TVGN_CARET as usize, item);
+        self.selecting.set(nested);
+    }
+
+    fn select_tree_item(&self, item: HTREEITEM) {
+        self.select_item(self.tree, item);
+        if item != 0 {
+            send(self.tree, TVM_ENSUREVISIBLE, 0, item);
+        }
+    }
+
+    fn find_child(&self, parent: HTREEITEM, name: &str) -> HTREEITEM {
+        let mut child = tree_next(self.tree, TVGN_CHILD, parent);
+        while child != 0 {
+            if tree_item(self.tree, child).0.eq_ignore_ascii_case(name) {
+                return child;
+            }
+            child = tree_next(self.tree, TVGN_NEXT, child);
+        }
+        0
+    }
+
+    /// Finds a folder's item in the tree, opening branches on the way. Returns the item and
+    /// whether it is the folder itself; if the tree doesn't have the folder (a hidden one,
+    /// say, or one that no longer exists), the deepest folder on its path that it does have.
+    fn open_tree_to(&self, path: &Path) -> (HTREEITEM, bool) {
+        use std::path::Component;
+        // An empty path is "This PC"; any other starts with a drive (or a network share).
+        let mut item = self.this_pc();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => item = self.find_drive(prefix),
+                Component::Normal(name) if item != 0 => {
+                    send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
+                    let child = self.find_child(item, &name.to_string_lossy());
+                    if child == 0 {
+                        return (item, false);
+                    }
+                    item = child;
+                }
+                _ => {}
+            }
+            if item == 0 {
+                return (0, false);
+            }
+        }
+        (item, item != 0)
+    }
+
+    /// Goes to a folder, or "This PC" for an empty path (from the address bar, Back, Forward or Up): selects it in the tree,
+    /// which shows it and records it for Back. A folder the tree doesn't have, such as a
+    /// hidden one or a network share, is shown directly, with its nearest ancestor in the
+    /// tree selected.
+    fn go_to(&self, path: &Path) {
+        let (item, exact) = self.open_tree_to(path);
+        let selected = self.selected_tree_item();
+        if exact && item != selected {
+            self.select_tree_item(item);
+            return;
+        }
+        if recycle::same_path(&self.current.borrow(), path) {
+            return;
+        }
+        self.record_history(path);
+        if item != 0 && item != selected {
+            self.quiet_select.set(true);
+            self.select_tree_item(item);
+            self.quiet_select.set(false);
+        }
+        self.show_folder(path.to_path_buf());
+        self.update_buttons();
+    }
+
+    /// Before going to `next`, puts the folder being left on the Back list.
+    fn record_history(&self, next: &Path) {
+        if self.moving_through_history.get() {
+            return;
+        }
+        let previous = self.current.borrow().clone();
+        if !recycle::same_path(&previous, next) {
+            self.back.borrow_mut().push(previous);
+            self.forward.borrow_mut().clear();
+        }
+    }
+
+    /// Back or Forward: `from` is the list to take a folder from, `to` the one the current
+    /// folder goes onto.
+    fn move_through_history(&self, back: bool) {
+        let (from, to) = if back {
+            (&self.back, &self.forward)
+        } else {
+            (&self.forward, &self.back)
+        };
+        let Some(path) = from.borrow_mut().pop() else {
+            return;
+        };
+        to.borrow_mut().push(self.current.borrow().clone());
+        self.moving_through_history.set(true);
+        self.go_to(&path);
+        self.moving_through_history.set(false);
+        self.update_buttons();
+    }
+
+    fn go_back(&self) {
+        self.move_through_history(true);
+    }
+
+    fn go_forward(&self) {
+        self.move_through_history(false);
+    }
+
+    /// Greys out the buttons that have nowhere to go.
+    fn update_buttons(&self) {
+        let current = self.current.borrow().clone();
+        let states = [
+            (CMD_BACK, !self.back.borrow().is_empty()),
+            (CMD_FORWARD, !self.forward.borrow().is_empty()),
+            (CMD_UP, fs_model::up_from(&current).is_some()),
+            (CMD_REFRESH, true),
+        ];
+        for (command, enabled) in states {
+            send(
+                self.toolbar,
+                TB_ENABLEBUTTON,
+                command as usize,
+                enabled as isize,
+            );
+        }
+    }
+
+    /// Enables the toolbar's buttons that have something to act on.
+    fn update_commands(&self) {
+        let in_folder = !self.showing_this_pc();
+        // Drives can't be cut, copied, renamed or deleted.
+        let selected = in_folder && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0;
+        let can_paste = in_folder && unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0;
+        for (command, enabled) in [
+            (CMD_CUT, selected),
+            (CMD_COPY, selected),
+            (CMD_PASTE, can_paste),
+            (CMD_RENAME, selected),
+            (CMD_DELETE, selected),
+            (CMD_SORT, !self.current.borrow().as_os_str().is_empty()),
+        ] {
+            send(
+                self.command_bar,
+                TB_ENABLEBUTTON,
+                command as usize,
+                enabled as isize,
+            );
+        }
+    }
+
+    /// A click on the toolbar. As in Explorer, it acts on the contents pane, even if the
+    /// keyboard is in the tree: on the selected items, or for Paste the folder being shown.
+    fn run_command(&self, command: i32) {
+        // Also finishes a name or path being typed, which may change the selection.
+        unsafe { SetFocus(self.list) };
+        if command == CMD_PASTE {
+            if let Some(folder) = self.paste_destination(Target::CurrentFolder) {
+                self.paste(&folder);
+            }
+            return;
+        }
+        let Some(target) = self.selected_target() else {
+            return;
+        };
+        match command {
+            CMD_CUT => self.copy(target, true),
+            CMD_COPY => self.copy(target, false),
+            CMD_RENAME => self.start_rename(target),
+            CMD_DELETE => self.delete(target),
+            _ => {}
+        }
+    }
+
+    /// What the toolbar acts on: the selected items, by one of them. None if nothing is selected.
+    fn selected_target(&self) -> Option<Target> {
+        match self.list_target() {
+            // The item the keyboard is on isn't selected, but others may be.
+            Target::CurrentFolder => {
+                let first = send(
+                    self.list,
+                    LVM_GETNEXTITEM,
+                    usize::MAX,
+                    LVNI_SELECTED as isize,
+                );
+                (first >= 0).then_some(Target::Item(first as i32))
+            }
+            target => Some(target),
+        }
+    }
+
+    /// Where a button is on the toolbar.
+    fn command_rect(&self, command: i32) -> RECT {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        send(
+            self.command_bar,
+            TB_GETRECT,
+            command as usize,
+            &mut rc as *mut _ as isize,
+        );
+        rc
+    }
+
+    /// Draws what is on the Sort or View button, over the background the toolbar gives it: an
+    /// icon, the word and an arrow, as in Explorer. A toolbar draws all its text in one font, and
+    /// these need three.
+    fn paint_drop_button(&self, draw: &NMCUSTOMDRAW, glyph: PCWSTR, text: PCWSTR) {
+        let color = if draw.uItemState & CDIS_DISABLED != 0 {
+            COLOR_GRAYTEXT
+        } else {
+            COLOR_BTNTEXT
+        };
+        let mut rect = draw.rc;
+        rect.left += self.px(DROP_PAD);
+        let icon = (self.fonts.get().icon, glyph, self.px(DROP_ICON));
+        let word = (
+            self.fonts.get().text,
+            text,
+            text_width(self.fonts.get().text, text),
+        );
+        let arrow = (self.fonts.get().arrow, w!("\u{E70D}"), self.px(DROP_ARROW));
+        unsafe {
+            let saved = SaveDC(draw.hdc);
+            SetBkMode(draw.hdc, TRANSPARENT as i32);
+            SetTextColor(draw.hdc, GetSysColor(color));
+            for (font, text, width) in [icon, word, arrow] {
+                SelectObject(draw.hdc, font);
+                DrawTextW(
+                    draw.hdc,
+                    text,
+                    -1,
+                    &mut rect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP,
+                );
+                rect.left += width + self.px(DROP_GAP);
+            }
+            RestoreDC(draw.hdc, saved);
+        }
+    }
+
+    /// The Sort button's menu: every column, shown or not, and the two directions, with a
+    /// dot by the ones in use. As in Explorer, only the first columns are on the menu itself,
+    /// and the others are under More.
+    fn sort_menu(&self) {
+        // Finishes a name being typed, as sorting moves the items.
+        unsafe { SetFocus(self.list) };
+        let (by, ascending) = self.sort.get();
+        const COLUMNS: usize = Column::ALL.len();
+        /// Name, Date modified and Type.
+        const FIRST: usize = 3;
+        const ASCENDING: usize = COLUMNS + 1;
+        const DESCENDING: usize = COLUMNS + 2;
+        let picked = unsafe {
+            let menu = CreatePopupMenu();
+            let more = CreatePopupMenu();
+            for (i, column) in Column::ALL.into_iter().enumerate() {
+                let menu = if i < FIRST { menu } else { more };
+                AppendMenuW(menu, MF_STRING, i + 1, wide(column.title()).as_ptr());
+            }
+            // Destroyed with the menu it is on.
+            AppendMenuW(menu, MF_POPUP, more as usize, w!("&More"));
+            // A column under More has a dot there, and More has one too.
+            let used = by as u32;
+            let first = FIRST as u32;
+            CheckMenuRadioItem(menu, 0, first, used.min(first), MF_BYPOSITION);
+            if used >= first {
+                let last = COLUMNS as u32 - 1 - first;
+                CheckMenuRadioItem(more, 0, last, used - first, MF_BYPOSITION);
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, ASCENDING, w!("&Ascending"));
+            AppendMenuW(menu, MF_STRING, DESCENDING, w!("&Descending"));
+            let direction = if ascending { ASCENDING } else { DESCENDING };
+            CheckMenuRadioItem(
+                menu,
+                ASCENDING as u32,
+                DESCENDING as u32,
+                direction as u32,
+                MF_BYCOMMAND,
+            );
+            self.drop_menu(CMD_SORT, menu)
+        };
+        match picked {
+            0 => {}
+            ASCENDING => self.sort_by(by, true),
+            DESCENDING => self.sort_by(by, false),
+            // The column it is already sorted by keeps its direction.
+            _ => {
+                let column = Column::ALL[picked - 1];
+                if column != by {
+                    self.sort_by(column, !column.starts_descending());
+                }
+            }
+        }
+    }
+
+    /// Shows a menu under one of the toolbar's buttons, and destroys it. Returns the command
+    /// picked, or 0 if none was.
+    fn drop_menu(&self, under: i32, menu: HMENU) -> usize {
+        let mut button = self.command_rect(under);
+        unsafe {
+            MapWindowPoints(
+                self.command_bar,
+                null_mut(),
+                &mut button as *mut _ as *mut POINT,
+                2,
+            );
+            // Or the button's tooltip could come up over the menu.
+            let tooltips = send(self.command_bar, TB_GETTOOLTIPS, 0, 0) as HWND;
+            send(tooltips, TTM_ACTIVATE, 0, 0);
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                button.left,
+                button.bottom,
+                0,
+                self.main,
+                null(),
+            );
+            send(tooltips, TTM_ACTIVATE, 1, 0);
+            DestroyMenu(menu);
+            // A click on the button while its menu is open closes the menu, and would then
+            // get to the button and open it again.
+            let mut msg: MSG = std::mem::zeroed();
+            if command <= 0
+                && PeekMessageW(
+                    &mut msg,
+                    self.command_bar,
+                    WM_LBUTTONDOWN,
+                    WM_LBUTTONDOWN,
+                    PM_NOREMOVE,
+                ) != 0
+                && PtInRect(&button, msg.pt) != 0
+            {
+                PeekMessageW(
+                    &mut msg,
+                    self.command_bar,
+                    WM_LBUTTONDOWN,
+                    WM_LBUTTONDOWN,
+                    PM_REMOVE,
+                );
+            }
+            command.max(0) as usize
+        }
+    }
+
+    /// The View button's menu: Explorer's views, with a dot by the one in use, and what parts
+    /// of the window to show, with a tick by those that are.
+    fn view_menu(&self) {
+        // The views' own numbers are far below these.
+        const NAVIGATION_PANE: usize = 100;
+        const COMPACT: usize = 101;
+        // Finishes a name being typed, as changing the view moves the items.
+        unsafe { SetFocus(self.list) };
+        let options = self.options.get();
+        let mut menu_icons = MenuIcons {
+            size: self.px(icons::SIZE),
+            bitmaps: Vec::new(),
+        };
+        let picked = unsafe {
+            let menu = CreatePopupMenu();
+            for (view, position) in View::ALL.into_iter().zip(0..) {
+                AppendMenuW(menu, MF_STRING, view as usize, wide(view.title()).as_ptr());
+                let mark = if view == self.view.get() {
+                    Mark::Dot
+                } else {
+                    Mark::None
+                };
+                menu_icons.add(menu, position, &icons::for_view(view), mark);
+            }
+            CheckMenuRadioItem(
+                menu,
+                View::ALL[0] as u32,
+                View::ALL.len() as u32,
+                self.view.get() as u32,
+                MF_BYCOMMAND,
+            );
+            let show = CreatePopupMenu();
+            let ticked = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
+            let tick = |on| if on { Mark::Tick } else { Mark::None };
+            let pane = MF_STRING | ticked(options.navigation_pane);
+            AppendMenuW(show, pane, NAVIGATION_PANE, w!("&Navigation pane"));
+            menu_icons.add(
+                show,
+                0,
+                &icons::NAVIGATION_PANE,
+                tick(options.navigation_pane),
+            );
+            AppendMenuW(show, MF_SEPARATOR, 0, null());
+            let compact = MF_STRING | ticked(options.compact);
+            AppendMenuW(show, compact, COMPACT, w!("&Compact view"));
+            menu_icons.add(show, 2, &icons::COMPACT, tick(options.compact));
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            // Show has no icon in Explorer either.
+            AppendMenuW(menu, MF_POPUP, show as usize, w!("S&how"));
+            self.drop_menu(CMD_VIEW, menu)
+        };
+        if matches!(picked, NAVIGATION_PANE | COMPACT) {
+            // The other options are saved with it.
+            self.save_column_widths();
+            let mut options = self.options.get();
+            if picked == COMPACT {
+                options.compact = !options.compact;
+            } else {
+                options.navigation_pane = !options.navigation_pane;
+            }
+            self.change_options(options);
+            return;
+        }
+        if let Some(view) = View::from_number(picked as u64) {
+            self.set_view(view);
+        }
+    }
+
+    /// The See more button's menu, as Explorer has it. What it offers depends on what is
+    /// selected in the contents pane; with nothing selected, it is for the folder being shown.
+    fn more_menu(&self) {
+        const UNDO: usize = 1;
+        const REDO: usize = 2;
+        const PIN: usize = 3;
+        const COPY_PATH: usize = 4;
+        const SELECT_ALL: usize = 5;
+        const SELECT_NONE: usize = 6;
+        const INVERT: usize = 7;
+        const PROPERTIES: usize = 8;
+        const OPTIONS: usize = 9;
+        const CLEANUP: usize = 10;
+        const OPTIMIZE: usize = 11;
+        // Finishes a name being typed, which may change the selection and what can be undone.
+        unsafe { SetFocus(self.list) };
+        let selected = self.selected_target();
+        let target = selected.unwrap_or(Target::CurrentFolder);
+        let pin_choice = self.pin_choice(target);
+        let (can_undo, can_redo) = {
+            let history = self.history.borrow();
+            (history.last_done().is_some(), history.can_redo())
+        };
+        let any_items = !self.entries.borrow().is_empty();
+
+        // Each part of the menu: its items' commands, texts and icons, and whether they can be
+        // picked. A part with nothing in it is left out.
+        let glyph = MenuPicture::Glyph;
+        let drawn = MenuPicture::Drawn;
+        let pin = pin_choice.as_ref().map(|choice| match choice {
+            PinChoice::Pin(_) => (PIN, w!("Pin to &Quick access"), glyph(w!("\u{E718}")), true),
+            PinChoice::Unpin(_) => (
+                PIN,
+                w!("Unpin from &Quick access"),
+                glyph(w!("\u{E77A}")),
+                true,
+            ),
+        });
+        let copy_path = selected.map(|_| {
+            let text = w!("Copy p&ath\tCtrl+Shift+C");
+            (COPY_PATH, text, glyph(w!("\u{E8C8}")), true)
+        });
+        let drive = self.drive_of(target);
+        let tools = drive.as_deref().map_or((false, false), drive_tools);
+        let cleanup = (CLEANUP, w!("&Cleanup"), glyph(w!("\u{EA99}")), true);
+        let optimize = (OPTIMIZE, w!("Op&timize"), glyph(w!("\u{E9F5}")), true);
+        let parts = [
+            vec![
+                (UNDO, w!("&Undo\tCtrl+Z"), glyph(w!("\u{E7A7}")), can_undo),
+                (REDO, w!("&Redo\tCtrl+Y"), glyph(w!("\u{E7A6}")), can_redo),
+            ],
+            pin.into_iter().collect(),
+            copy_path.into_iter().collect(),
+            (tools.0.then_some(cleanup).into_iter())
+                .chain(tools.1.then_some(optimize))
+                .collect(),
+            vec![
+                (
+                    SELECT_ALL,
+                    w!("&Select all\tCtrl+A"),
+                    drawn(&icons::SELECT_ALL),
+                    any_items,
+                ),
+                (
+                    SELECT_NONE,
+                    w!("Select &none"),
+                    drawn(&icons::SELECT_NONE),
+                    selected.is_some(),
+                ),
+                (
+                    INVERT,
+                    w!("&Invert selection"),
+                    drawn(&icons::INVERT_SELECTION),
+                    any_items,
+                ),
+            ],
+            vec![(
+                PROPERTIES,
+                w!("&Properties\tAlt+Enter"),
+                glyph(w!("\u{E90F}")),
+                true,
+            )],
+            vec![(OPTIONS, w!("&Options"), glyph(w!("\u{E713}")), true)],
+        ];
+        let mut menu_icons = MenuIcons {
+            size: self.px(icons::SIZE),
+            bitmaps: Vec::new(),
+        };
+        let picked = unsafe {
+            let menu = CreatePopupMenu();
+            let mut position = 0;
+            for part in parts.into_iter().filter(|part| !part.is_empty()) {
+                if position > 0 {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    position += 1;
+                }
+                for (command, text, picture, enabled) in part {
+                    let flags = if enabled { MF_ENABLED } else { MF_GRAYED };
+                    AppendMenuW(menu, MF_STRING | flags, command, text);
+                    menu_icons.add_unmarked(menu, position, picture, enabled);
+                    position += 1;
+                }
+            }
+            self.drop_menu(CMD_MORE, menu)
+        };
+        match picked {
+            UNDO => self.undo(),
+            REDO => self.redo(),
+            PIN => {
+                if let Some(choice) = pin_choice {
+                    self.change_pins(choice);
+                }
+            }
+            COPY_PATH => self.copy_as_path(target),
+            CLEANUP => {
+                if let Some(drive) = drive {
+                    // It takes "C:", without the backslash.
+                    let arg = format!("/d {}", drive.trim_end_matches('\\'));
+                    self.run_windows_tool("cleanmgr.exe", &arg);
+                }
+            }
+            // Its window lists every drive, and can't be told which one to select.
+            OPTIMIZE => self.run_windows_tool("dfrgui.exe", ""),
+            SELECT_ALL => self.select_all(),
+            SELECT_NONE => self.select_none(),
+            INVERT => self.invert_selection(),
+            PROPERTIES => self.show_properties(target),
+            OPTIONS => self.show_options(),
+            _ => {}
+        }
+    }
+
+    /// The root (`C:\`) of the one drive that a target is, if it is one.
+    fn drive_of(&self, target: Target) -> Option<String> {
+        if send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 1 {
+            return None;
+        }
+        let path = self.target_path(target)?.to_string_lossy().into_owned();
+        fs_model::is_drive_root(&path).then_some(path)
+    }
+
+    /// Starts one of the programs in Windows' System32 folder. Windows says so if it can't.
+    fn run_windows_tool(&self, name: &str, arg: &str) {
+        let program = wide(&expand_environment(&format!(
+            "%SystemRoot%\\System32\\{name}"
+        )));
+        let arg = wide(arg);
+        unsafe {
+            ShellExecuteW(
+                self.main,
+                w!("open"),
+                program.as_ptr(),
+                arg.as_ptr(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+    }
+
+    fn go_up(&self) {
+        let parent = fs_model::up_from(&self.current.borrow());
+        if let Some(parent) = parent {
+            self.go_to(&parent);
+        }
+    }
+
+    /// F5: re-read the selected folder, both its branch in the tree and the contents pane.
+    fn refresh(&self) {
+        let path = self.current.borrow().clone();
+        let mut item = self.selected_tree_item();
+        if item == 0 {
+            // Opened from its link only (see `open_quick_link`), but the tree may have it.
+            item = self.find_tree_item(&path);
+        }
+        if item != 0 {
+            self.reload_branch(item);
+        }
+        self.show_folder(path);
+    }
+
+    /// Re-reads a tree item's subfolders, keeping it open if it was. For "This PC", looks for
+    /// drives that came or went.
+    fn reload_branch(&self, item: HTREEITEM) {
+        if item == self.this_pc() {
+            self.sync_drives();
+            return;
+        }
+        let state = send(
+            self.tree,
+            TVM_GETITEMSTATE,
+            item as usize,
+            TVIS_EXPANDED as isize,
+        ) as u32;
+        send(
+            self.tree,
+            TVM_EXPAND,
+            (TVE_COLLAPSE | TVE_COLLAPSERESET) as usize,
+            item,
+        );
+        tree_set_has_children(self.tree, item, true);
+        if state & TVIS_EXPANDED != 0 {
+            // An open branch that had lost all its subfolders isn't closed above, and so
+            // doesn't ask to be filled when it is opened.
+            self.fill_branch(item);
+            send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
+        }
+    }
+
+    /// After files changed in `folder`, updates whatever shows it: the contents pane if it
+    /// is the folder being shown, and its branch in the tree. Returns false if the branch
+    /// was left alone because the selected folder is inside it (re-reading it would move
+    /// the selection).
+    fn folder_changed(&self, folder: &Path) -> bool {
+        let current = self.current.borrow().clone();
+        if recycle::same_path(&current, folder) {
+            self.refresh();
+            return true;
+        }
+        if current.starts_with(folder) {
+            return false;
+        }
+        let item = self.find_tree_item(folder);
+        if item != 0 {
+            self.reload_branch(item);
+        }
+        true
+    }
+
+    // ---- Contents pane ----
+
+    fn kind_for(&self, entry: &Entry) -> u32 {
+        let key = if fs_model::is_drive_root(&entry.name) {
+            // Noted by `sync_drives`.
+            entry.name.clone()
+        } else if entry.is_dir {
+            "\\folder".to_owned()
+        } else {
+            entry.extension()
+        };
+        if let Some(&k) = self.kind_by_ext.borrow().get(&key) {
+            return k;
+        }
+        // USEFILEATTRIBUTES: the shell answers from the extension alone, without touching the disk.
+        let (sample, attributes) = if entry.is_dir {
+            (wide("folder"), FILE_ATTRIBUTE_DIRECTORY)
+        } else {
+            (wide(&format!("file.{key}")), FILE_ATTRIBUTE_NORMAL)
+        };
+        let info = shell_info(
+            &sample,
+            attributes,
+            SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME,
+        );
+        let mut type_name = from_wide(&info.szTypeName);
+        if type_name.is_empty() {
+            type_name = if key.is_empty() {
+                "File".into()
+            } else {
+                format!("{} File", key.to_uppercase())
+            };
+        }
+        let icon = self.row_icon(info.iIcon);
+        let mut kinds = self.kinds.borrow_mut();
+        let own_icons = !entry.is_dir && OWN_ICON_EXTENSIONS.contains(&key.as_str());
+        kinds.push(Kind {
+            icon,
+            system_icon: info.iIcon,
+            type_name,
+            own_icons,
+        });
+        let k = (kinds.len() - 1) as u32;
+        self.kind_by_ext.borrow_mut().insert(key, k);
+        k
+    }
+
+    /// Index in `row_icons` of a system icon, copying it over the first time.
+    fn row_icon(&self, system_index: i32) -> i32 {
+        if let Some(&i) = self.row_icon_index.borrow().get(&system_index) {
+            return i;
+        }
+        let i = unsafe { add_system_icon(system_index, self.icon_size(), self.row_icons.get()) };
+        self.row_icon_index.borrow_mut().insert(system_index, i);
+        i
+    }
+
+    fn read_folder(&self, path: &Path, folders_only: bool) -> std::io::Result<Vec<Entry>> {
+        if path.as_os_str().is_empty() {
+            return Ok(self.drive_entries());
+        }
+        fs_model::read_folder(path, folders_only, self.options.get().show_hidden)
+    }
+
+    /// Gets a new reading of the folder being shown ready to show: looks up its items'
+    /// kinds, sets aside those the column filters leave out, and sorts the rest.
+    fn prepare_entries(&self, mut entries: Vec<Entry>) -> Vec<Entry> {
+        for entry in entries.iter_mut() {
+            entry.kind = self.kind_for(entry);
+        }
+        self.filter_entries(entries)
+    }
+
+    fn show_folder(&self, path: PathBuf) {
+        // Watch before reading, so a change made in between isn't missed.
+        self.watch_folder(&path);
+        // The filters are for one folder, as in Explorer, but stay when it is refreshed.
+        if !recycle::same_path(&self.current.borrow(), &path) {
+            self.clear_filters();
+        }
+        let result = self.read_folder(&path, false);
+        let mut error = String::new();
+        let entries = match result {
+            Ok(entries) => entries,
+            Err(err) => {
+                error = format!("({err})");
+                Vec::new()
+            }
+        };
+        let entries = self.prepare_entries(entries);
+        let count = entries.len();
+        // Replacing the list frees the previous folder's entries.
+        *self.entries.borrow_mut() = entries;
+        self.file_icons.borrow_mut().clear();
+        self.pictures.clear();
+        *self.current.borrow_mut() = path;
+
+        let mut none: LVITEMW = unsafe { std::mem::zeroed() };
+        none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        send(
+            self.list,
+            LVM_SETITEMSTATE,
+            usize::MAX,
+            &none as *const _ as isize,
+        );
+        self.fit_names();
+        send(self.list, LVM_SETITEMCOUNT, count, 0);
+        if count > 0 {
+            send(self.list, LVM_ENSUREVISIBLE, 0, 0);
+        }
+        unsafe { InvalidateRect(self.list, null(), 1) };
+        *self.crumbs.borrow_mut() = build_crumbs(&self.current.borrow());
+        *self.address_error.borrow_mut() = error;
+        self.crumb_hover.set(None);
+        self.invalidate_address();
+        self.update_title();
+        self.update_status();
+        self.select_quick_link();
+    }
+
+    // ---- Changes made outside this window ----
+
+    /// Asks the shell to say when something changes in `folder`, instead of in the folder
+    /// watched before. This is what Explorer uses. The shell pauses its watching when it
+    /// renames, moves or deletes a folder above, or a drive is ejected, which a directory
+    /// handle of our own would block. (Other programs can be refused such a rename, as they
+    /// can while Explorer shows the folder.)
+    fn watch_folder(&self, folder: &Path) {
+        self.stop_watching();
+        if folder.as_os_str().is_empty() {
+            return;
+        }
+        // The folder holding it is watched too, to notice this one being renamed or deleted.
+        let watch = |path: &Path, message: u32| unsafe {
+            let pidl = ILCreateFromPathW(wide_path(path).as_ptr());
+            if pidl.is_null() {
+                return 0;
+            }
+            let entry = SHChangeNotifyEntry {
+                pidl,
+                fRecursive: 0,
+            };
+            let id = SHChangeNotifyRegister(
+                self.main,
+                SHCNRF_InterruptLevel | SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+                (SHCNE_DISKEVENTS | SHCNE_DRIVEREMOVED | SHCNE_MEDIAREMOVED) as i32,
+                message,
+                1,
+                &entry,
+            );
+            ILFree(pidl);
+            id
+        };
+        self.watches.set([
+            watch(folder, WM_FOLDER_CHANGED),
+            folder
+                .parent()
+                .map_or(0, |parent| watch(parent, WM_PARENT_CHANGED)),
+        ]);
+    }
+
+    fn stop_watching(&self) {
+        for id in self.watches.replace([0; 2]) {
+            if id != 0 {
+                unsafe { SHChangeNotifyDeregister(id) };
+            }
+        }
+        unsafe { KillTimer(self.main, TIMER_FOLDER_CHANGED) };
+        self.update_waiting.set(false);
+        self.contents_changed.set(false);
+    }
+
+    /// Something changed in the folder being shown (or, if not `contents`, in the folder
+    /// holding it): update in a moment. More changes before then don't put it off, so a
+    /// long copy shows its progress.
+    fn folder_event(&self, contents: bool) {
+        if contents {
+            self.contents_changed.set(true);
+        }
+        if !self.update_waiting.replace(true) {
+            // At most about a tenth of the time goes on reading a folder that keeps changing.
+            let delay = (self.read_time.get().as_millis() as u32).saturating_mul(10);
+            let delay = delay.clamp(FOLDER_CHANGED_DELAY, 30_000);
+            unsafe { SetTimer(self.main, TIMER_FOLDER_CHANGED, delay, None) };
+        }
+    }
+
+    /// Whether a name is being edited or files are being dragged over the window, during
+    /// which list positions must not move.
+    fn items_in_use(&self) -> bool {
+        send(self.list, LVM_GETEDITCONTROL, 0, 0) != 0
+            || send(self.tree, TVM_GETEDITCONTROL, 0, 0) != 0
+            || !self.drop_files.borrow().is_empty()
+    }
+
+    /// Brings the panes up to date after a change made outside this window, keeping the
+    /// selection and scroll position. Called when `TIMER_FOLDER_CHANGED` goes off, which it
+    /// does again if this returns early.
+    fn update_changed_folder(&self) {
+        if self.items_in_use() {
+            return;
+        }
+        unsafe { KillTimer(self.main, TIMER_FOLDER_CHANGED) };
+        self.update_waiting.set(false);
+        let contents = self.contents_changed.replace(false);
+        let folder = self.current.borrow().clone();
+        if let Err(err) = std::fs::metadata(&folder) {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                self.leave_missing_folder(&folder);
+            }
+            return;
+        }
+        if !contents {
+            return;
+        }
+        if !self.address_error.borrow().is_empty() {
+            // It couldn't be read before; maybe it can now.
+            self.show_folder(folder);
+            return;
+        }
+        let started = Instant::now();
+        let Ok(entries) = self.read_folder(&folder, false) else {
+            return;
+        };
+        self.read_time.set(started.elapsed());
+        self.sync_branch(&folder, &entries);
+        self.replace_entries(self.prepare_entries(entries));
+    }
+
+    /// The folder being shown was deleted or renamed: goes to the nearest folder above it
+    /// that is still there. If there is none (its drive was unplugged), says so.
+    fn leave_missing_folder(&self, folder: &Path) {
+        let Some(above) = folder.ancestors().skip(1).find(|p| p.is_dir()) else {
+            self.show_folder(folder.to_path_buf());
+            return;
+        };
+        // Not recorded for Back, which would only lead to the missing folder.
+        let moving = self.moving_through_history.replace(true);
+        self.go_to(above);
+        self.moving_through_history.set(moving);
+        let entries = self.entries.borrow().clone();
+        self.sync_branch(above, &entries);
+    }
+
+    /// Shows a new reading of the folder being shown, keeping the selected items, the
+    /// focused one and the scroll position. Does nothing if nothing changed.
+    fn replace_entries(&self, entries: Vec<Entry>) {
+        if *self.entries.borrow() == entries {
+            return;
+        }
+        let next = |from: isize, flags: u32| {
+            send(self.list, LVM_GETNEXTITEM, from as usize, flags as isize)
+        };
+        let mut selected = Vec::new();
+        let mut index = next(-1, LVNI_SELECTED);
+        while index >= 0 {
+            selected.push(index as usize);
+            index = next(index, LVNI_SELECTED);
+        }
+        let focused = next(-1, LVNI_FOCUSED);
+        // Where a Shift+click selects from.
+        let mark = send(self.list, LVM_GETSELECTIONMARK, 0, 0);
+        let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0);
+
+        let new_place = fs_model::new_positions(&self.entries.borrow(), &entries);
+        let moved = |index: isize| {
+            let index = usize::try_from(index).ok()?;
+            new_place.get(index).copied().flatten()
+        };
+        // A file that changed may have a new icon.
+        {
+            let old = self.entries.borrow();
+            let mut icons = self.file_icons.borrow_mut();
+            for (entry, place) in old.iter().zip(&new_place) {
+                if place.is_none_or(|i| entries[i] != *entry) {
+                    icons.remove(&entry.name);
+                    self.pictures.forget(&entry.name);
+                }
+            }
+        }
+        let count = entries.len();
+        *self.entries.borrow_mut() = entries;
+        self.fit_names();
+        send(
+            self.list,
+            LVM_SETITEMCOUNT,
+            count,
+            (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize,
+        );
+
+        // The list keeps its selection by position, so it is only wrong if items moved.
+        let states = selected
+            .iter()
+            .map(|&i| (i as isize, LVIS_SELECTED))
+            .chain((focused >= 0).then_some((focused, LVIS_FOCUSED)));
+        let states: Vec<_> = states.collect();
+        if states.iter().any(|&(i, _)| moved(i) != Some(i as usize)) {
+            let set = |index: usize, state: u32, mask: u32| {
+                let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+                item.state = state;
+                item.stateMask = mask;
+                let item = &item as *const _ as isize;
+                send(self.list, LVM_SETITEMSTATE, index, item);
+            };
+            set(usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
+            for (index, state) in states {
+                if let Some(index) = moved(index) {
+                    set(index, state, state);
+                }
+            }
+        }
+        if mark >= 0 {
+            let mark = moved(mark).map_or(-1, |i| i as isize);
+            send(self.list, LVM_SETSELECTIONMARK, 0, mark);
+        }
+
+        // Keep the same item at the top, unless the list was scrolled all the way up. The
+        // views that aren't in rows stay scrolled where they were.
+        if top > 0 && matches!(self.view.get(), View::Details | View::Content) {
+            let wanted = moved(top).map_or(top, |i| i as isize);
+            let now = send(self.list, LVM_GETTOPINDEX, 0, 0);
+            let mut row: RECT = unsafe { std::mem::zeroed() };
+            row.left = LVIR_BOUNDS as i32;
+            send(self.list, LVM_GETITEMRECT, 0, &mut row as *mut _ as isize);
+            let distance = (wanted - now) * (row.bottom - row.top) as isize;
+            send(self.list, LVM_SCROLL, 0, distance);
+        }
+        unsafe { InvalidateRect(self.list, null(), 1) };
+        self.update_status();
+    }
+
+    /// Adds and removes subfolders in `folder`'s branch of the tree, if it has been opened,
+    /// to match `entries`. Unlike `reload_branch`, leaves the branches under it open.
+    fn sync_branch(&self, folder: &Path, entries: &[Entry]) {
+        let item = self.find_tree_item(folder);
+        if item != 0 {
+            self.sync_item(item, folder, entries);
+        }
+    }
+
+    /// `sync_branch` for a folder whose tree item is known.
+    fn sync_item(&self, item: HTREEITEM, folder: &Path, entries: &[Entry]) {
+        // Subfolders the branch doesn't have yet, and whether each is hidden.
+        let mut missing: HashMap<&str, bool> = entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| (e.name.as_str(), e.hidden))
+            .collect();
+        tree_set_has_children(self.tree, item, !missing.is_empty());
+        let mut child = tree_next(self.tree, TVGN_CHILD, item);
+        if child == 0 {
+            // Not opened yet: `fill_branch` reads it when it is.
+            return;
+        }
+        while child != 0 {
+            let next = tree_next(self.tree, TVGN_NEXT, child);
+            let (name, was_hidden) = tree_item(self.tree, child);
+            match missing.remove(name.as_str()) {
+                None => {
+                    send(self.tree, TVM_DELETEITEM, 0, child);
+                }
+                Some(hidden) if hidden as isize != was_hidden => {
+                    let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+                    tv.mask = TVIF_PARAM;
+                    tv.hItem = child;
+                    tv.lParam = hidden as isize;
+                    send(self.tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
+                    tree_set_faded(self.tree, child, hidden || self.is_cut(&folder.join(name)));
+                }
+                Some(_) => {}
+            }
+            child = next;
+        }
+        if missing.is_empty() {
+            return;
+        }
+        for (name, hidden) in missing {
+            self.insert_folder(item, folder, name, hidden);
+        }
+        send(self.tree, TVM_SORTCHILDREN, 0, item);
+    }
+
+    // ---- Quick access ----
+
+    /// Starts or stops showing the Quick access panel, as the options say. While it is off,
+    /// nothing is read or kept.
+    fn update_quick_access(&self) {
+        let watching = self.quick_watch.replace(0);
+        if watching != 0 {
+            unsafe { SHChangeNotifyDeregister(watching) };
+        }
+        if self.options.get().quick_access {
+            self.quick_watch
+                .set(quick::watch(self.main, WM_QUICK_CHANGED));
+            self.read_quick_links();
+        } else {
+            unsafe { KillTimer(self.main, TIMER_QUICK_CHANGED) };
+            self.set_quick_links(Vec::new());
+        }
+    }
+
+    /// Starts reading the links again. `show_quick_links` follows.
+    fn read_quick_links(&self) {
+        unsafe { KillTimer(self.main, TIMER_QUICK_CHANGED) };
+        if self.options.get().quick_access {
+            quick::start_reading(self.main, WM_QUICK_READ);
+        }
+    }
+
+    /// Shows the links that were read, if they changed. Called when `TIMER_QUICK_LINKS` goes
+    /// off.
+    fn show_quick_links(&self) {
+        unsafe { KillTimer(self.main, TIMER_QUICK_LINKS) };
+        // The panel may have been turned off meanwhile.
+        if let Some(links) = quick::take_links()
+            && self.options.get().quick_access
+        {
+            self.set_quick_links(links);
+        }
+    }
+
+    fn set_quick_links(&self, links: Vec<QuickLink>) {
+        if *self.quick_links.borrow() == links {
+            return;
+        }
+        send(self.quick, WM_SETREDRAW, 0, 0);
+        send(self.quick, TVM_DELETEITEM, 0, TVI_ROOT);
+        for (index, link) in links.iter().enumerate() {
+            let icon = self.row_icon(link.icon);
+            let item = tree_insert(
+                self.quick,
+                TVI_ROOT,
+                TVI_LAST,
+                &link.name,
+                icon,
+                icon,
+                index as isize,
+            );
+            tree_set_has_children(self.quick, item, false);
+        }
+        send(self.quick, WM_SETREDRAW, 1, 0);
+        *self.quick_links.borrow_mut() = links;
+        self.select_quick_link();
+        if tree_next(self.quick, TVGN_CARET, 0) == 0 {
+            // The link that showed where we are may have been unpinned.
+            self.select_shown_folder();
+        }
+        if self.quick_links.borrow().is_empty() && unsafe { GetFocus() } == self.quick {
+            // The panel is about to be hidden: don't leave the keyboard in it.
+            unsafe { SetFocus(self.tree) };
+        }
+        // The tree gets shorter as the panel grows: keep the selected folder in sight, unless
+        // it had been scrolled out of it.
+        let selected = self.selected_tree_item();
+        let in_sight = selected != 0 && self.tree_item_in_sight(selected);
+        self.layout();
+        if in_sight {
+            send(self.tree, TVM_ENSUREVISIBLE, 0, selected);
+        }
+        unsafe { InvalidateRect(self.quick, null(), 1) };
+    }
+
+    /// Whether a tree item is within the visible part of the tree.
+    fn tree_item_in_sight(&self, item: HTREEITEM) -> bool {
+        let mut row: RECT = unsafe { std::mem::zeroed() };
+        let mut pane: RECT = unsafe { std::mem::zeroed() };
+        // TVM_GETITEMRECT takes the item in the RECT it fills.
+        unsafe { *(&mut row as *mut RECT as *mut HTREEITEM) = item };
+        let open = send(self.tree, TVM_GETITEMRECT, 0, &mut row as *mut _ as isize) != 0;
+        unsafe { GetClientRect(self.tree, &mut pane) };
+        open && row.top < pane.bottom && row.bottom > 0
+    }
+
+    /// Highlights the link to the folder being shown, or none. If links aren't to be shown in
+    /// the tree, only one of the two is highlighted: the tree's folder, if it has one.
+    fn select_quick_link(&self) {
+        let place = if self.options.get().link_in_tree || self.selected_tree_item() == 0 {
+            let current = self.current.borrow();
+            let links = self.quick_links.borrow();
+            links
+                .iter()
+                .position(|link| recycle::same_path(&link.path, &current))
+        } else {
+            None
+        };
+        let mut item = tree_next(self.quick, TVGN_ROOT, 0);
+        while item != 0 && Some(tree_item(self.quick, item).1 as usize) != place {
+            item = tree_next(self.quick, TVGN_NEXT, item);
+        }
+        self.select_item(self.quick, item);
+    }
+
+    /// Selects the folder being shown in the tree, if it was only opened from its link.
+    fn select_shown_folder(&self) {
+        let current = self.current.borrow().clone();
+        if current.as_os_str().is_empty() || self.selected_tree_item() != 0 {
+            return;
+        }
+        self.quiet_select.set(true);
+        let (item, _) = self.open_tree_to(&current);
+        if item != 0 {
+            self.select_tree_item(item);
+        }
+        self.quiet_select.set(false);
+        self.select_quick_link();
+    }
+
+    /// Draws the pin at the right-hand end of a link, as Explorer does, once the panel has
+    /// drawn the rest of the row.
+    fn paint_pin(&self, draw: &NMTVCUSTOMDRAW) {
+        let dc = draw.nmcd.hdc;
+        let item = draw.nmcd.dwItemSpec as HTREEITEM;
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.quick, &mut client) };
+        let row = RECT {
+            left: 0,
+            right: client.right,
+            ..draw.nmcd.rc
+        };
+        let mut space = RECT {
+            left: row.right - self.px(PIN_SPACE),
+            ..row
+        };
+        // Where the name ends. TVM_GETITEMRECT takes the item in the RECT it fills.
+        let mut name: RECT = unsafe { std::mem::zeroed() };
+        unsafe { *(&mut name as *mut RECT as *mut HTREEITEM) = item };
+        send(self.quick, TVM_GETITEMRECT, 1, &mut name as *mut _ as isize);
+        unsafe {
+            if name.right > space.left {
+                // Too long a name runs under the pin: draw the row's background over its end.
+                FillRect(dc, &space, GetSysColorBrush(COLOR_WINDOW));
+                let on = |state| draw.nmcd.uItemState & state != 0;
+                let state = match (on(CDIS_SELECTED), on(CDIS_HOT)) {
+                    (true, true) => TREIS_HOTSELECTED,
+                    (true, false) if GetFocus() == self.quick => TREIS_SELECTED,
+                    (true, false) => TREIS_SELECTEDNOTFOCUS,
+                    (false, true) => TREIS_HOT,
+                    (false, false) => TREIS_NORMAL,
+                };
+                let theme = OpenThemeData(self.quick, w!("TreeView"));
+                if state != TREIS_NORMAL && theme != 0 {
+                    DrawThemeBackground(theme, dc, TVP_TREEITEM, state, &row, &space);
+                }
+                if theme != 0 {
+                    CloseThemeData(theme);
+                }
+            }
+            let old_font = SelectObject(dc, self.fonts.get().pin);
+            let old_color = SetTextColor(dc, PIN_COLOR);
+            let old_mode = SetBkMode(dc, TRANSPARENT as i32);
+            // Explorer's pin is solid. The font has a pin in outline, and what fills its head.
+            for glyph in [w!("\u{E841}"), w!("\u{E718}")] {
+                let format = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+                DrawTextW(dc, glyph, 1, &mut space, format);
+            }
+            SetBkMode(dc, old_mode);
+            SetTextColor(dc, old_color);
+            SelectObject(dc, old_font);
+        }
+    }
+
+    /// Which link an item in the panel is.
+    fn quick_target(&self, item: HTREEITEM) -> Option<Target> {
+        (item != 0).then(|| Target::Quick(tree_item(self.quick, item).1 as usize))
+    }
+
+    /// The item of the tree, or of the Quick access panel, under a point on the screen, or 0.
+    fn tree_item_at(&self, tree: HWND, point: POINT) -> HTREEITEM {
+        let mut hit = TVHITTESTINFO {
+            pt: point,
+            flags: 0,
+            hItem: 0,
+        };
+        unsafe { ScreenToClient(tree, &mut hit.pt) };
+        send(tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize)
+    }
+
+    /// Goes to a link's folder.
+    fn open_quick_link(&self, index: usize) {
+        let Some(link) = self.quick_links.borrow().get(index).cloned() else {
+            return;
+        };
+        if self.options.get().link_in_tree {
+            self.go_to(&link.path);
+        } else {
+            // Leaves the tree as it is, with nothing selected.
+            self.record_history(&link.path);
+            self.quiet_select.set(true);
+            self.select_tree_item(0);
+            self.quiet_select.set(false);
+            if !recycle::same_path(&self.current.borrow(), &link.path) {
+                self.show_folder(link.path);
+            }
+            self.update_buttons();
+        }
+        self.select_quick_link();
+    }
+
+    /// What the menu for a target can do with Quick access. Nothing while the panel is off,
+    /// as what it did couldn't be seen.
+    fn pin_choice(&self, target: Target) -> Option<PinChoice> {
+        if !self.options.get().quick_access {
+            return None;
+        }
+        let items = match target {
+            Target::Tree(item) if item == self.this_pc() => return None,
+            Target::Tree(item) => vec![(tree_item_path(self.tree, item), true)],
+            Target::Item(_) => self.selected_list_items(),
+            Target::Quick(index) => {
+                let links = self.quick_links.borrow();
+                let link = links.get(index)?;
+                vec![(link.path.clone(), true)]
+            }
+            // "This PC" has no path, and can't be pinned.
+            Target::CurrentFolder => vec![(self.target_path(target)?, true)],
+        };
+        let pinned: Vec<PathBuf> = self
+            .quick_links
+            .borrow()
+            .iter()
+            .map(|link| link.path.clone())
+            .collect();
+        fs_model::pin_choice(items, &pinned)
+    }
+
+    /// Pins items to Windows' Quick access, or unpins them.
+    fn change_pins(&self, choice: PinChoice) {
+        let (items, change, failed): (_, fn(HWND, &Path) -> bool, _) = match choice {
+            PinChoice::Pin(items) => (items, quick::pin, w!("Windows couldn't pin this folder.")),
+            PinChoice::Unpin(items) => (
+                items,
+                quick::unpin,
+                w!("Windows couldn't unpin this folder."),
+            ),
+        };
+        let mut all_done = true;
+        for path in items {
+            all_done &= change(self.main, &path);
+        }
+        self.read_quick_links();
+        if !all_done {
+            unsafe { MessageBoxW(self.main, failed, w!("Quick access"), MB_OK | MB_ICONERROR) };
+        }
+    }
+
+    // ---- Options ----
+
+    /// Options, on the See more menu or its own button: shows the dialog, and applies and saves what was picked.
+    fn show_options(&self) {
+        let focus = unsafe { GetFocus() };
+        // The dialog hands back the other options as they were when it was opened.
+        self.save_column_widths();
+        let picked = options::show_dialog(self.main, self.options.get());
+        unsafe { SetFocus(focus) };
+        if let Some(picked) = picked {
+            self.change_options(picked);
+        }
+    }
+
+    /// Applies and saves options picked in this window.
+    fn change_options(&self, options: Options) {
+        self.apply_options(options);
+        if !options.save() {
+            unsafe {
+                MessageBoxW(
+                    self.main,
+                    w!("The options couldn't be saved, so they only apply to this window."),
+                    w!("RS File Explorer"),
+                    MB_OK | MB_ICONERROR,
+                )
+            };
+        }
+    }
+
+    /// Another window saved the options: use them here too. Called when
+    /// `TIMER_OPTIONS_CHANGED` goes off, which it does again if this returns early.
+    fn load_options(&self) {
+        if self.items_in_use() {
+            return;
+        }
+        unsafe { KillTimer(self.main, TIMER_OPTIONS_CHANGED) };
+        self.apply_options(Options::load());
+    }
+
+    /// Changes the options and brings both panes up to date, keeping the open branches, the
+    /// selection and the scroll position. The folder being shown stays, even if it is hidden.
+    fn apply_options(&self, options: Options) {
+        let old = self.options.replace(options);
+        if (old.columns, old.widths) != (options.columns, options.widths) {
+            if self.view.get() == View::Details {
+                self.update_columns(old);
+            } else {
+                // The columns are put right when they are next shown (see `show_view`).
+                self.columns_changed();
+            }
+        }
+        if old.quick_access != options.quick_access {
+            self.update_quick_access();
+        }
+        // Without its link to show where we are, the tree has to.
+        if options.link_in_tree || !options.quick_access {
+            self.select_shown_folder();
+        }
+        self.select_quick_link();
+        if old.compact != options.compact {
+            self.close_filter();
+            self.keep_place(|| {
+                self.size_rows();
+                self.show_view();
+            });
+            // The Quick access panel is as tall as its rows.
+            self.layout();
+            let selected = self.selected_tree_item();
+            if selected != 0 {
+                send(self.tree, TVM_ENSUREVISIBLE, 0, selected);
+            }
+        }
+        if (old.toolbar, old.navigation_pane) != (options.toolbar, options.navigation_pane) {
+            let focus = unsafe { GetFocus() };
+            if !options.navigation_pane && [self.tree, self.quick].contains(&focus) {
+                // Don't leave the keyboard in a pane that is about to be hidden.
+                unsafe { SetFocus(self.list) };
+            }
+            self.layout();
+            let selected = self.selected_tree_item();
+            if options.navigation_pane && !old.navigation_pane && selected != 0 {
+                send(self.tree, TVM_ENSUREVISIBLE, 0, selected);
+            }
+        }
+        // Days picked in a calendar that is gone couldn't be seen or changed.
+        if !options.calendar && self.filters.borrow_mut().clear_days() {
+            self.apply_filters();
+        }
+        if old.show_hidden == options.show_hidden {
+            return;
+        }
+        // Removing the selected folder from the tree would select, and show, another one.
+        self.quiet_select.set(true);
+        let mut drive = tree_next(self.tree, TVGN_CHILD, self.this_pc());
+        while drive != 0 {
+            self.reread_branches(drive);
+            drive = tree_next(self.tree, TVGN_NEXT, drive);
+        }
+        let current = self.current.borrow().clone();
+        let shown = !current.as_os_str().is_empty();
+        if shown && self.selected_tree_item() != 0 {
+            // The folder being shown may be in the tree now, or no longer.
+            let (item, _) = self.open_tree_to(&current);
+            if item != 0 && item != self.selected_tree_item() {
+                self.select_tree_item(item);
+            }
+        }
+        self.quiet_select.set(false);
+        if shown && let Ok(entries) = self.read_folder(&current, false) {
+            self.replace_entries(self.prepare_entries(entries));
+        }
+    }
+
+    /// Adds, removes, reorders and resizes the list's columns to match the options, given
+    /// the options it matches now. The order of the items stays, even if the column they are
+    /// sorted by is gone.
+    fn update_columns(&self, old: Options) {
+        let Options {
+            columns: new,
+            widths,
+            ..
+        } = self.options.get();
+        let removed: Vec<usize> = old
+            .columns
+            .by_index()
+            .enumerate()
+            .filter(|&(_, column)| !new.contains(column))
+            .map(|(index, _)| index)
+            .collect();
+        for index in removed.into_iter().rev() {
+            send(self.list, LVM_DELETECOLUMN, index, 0);
+        }
+        for (index, column) in new.by_index().enumerate() {
+            let width = widths.pixels(column, self.scale.get());
+            if !old.columns.contains(column) {
+                insert_column(self.list, index, column, width);
+            } else if width != old.widths.pixels(column, self.scale.get()) {
+                send(self.list, LVM_SETCOLUMNWIDTH, index, width as isize);
+            }
+        }
+        set_column_order(self.list, new);
+        self.columns_changed();
+    }
+
+    /// Finishes a change to which columns the list has.
+    fn columns_changed(&self) {
+        let new = self.options.get().columns;
+        // A filter on a column that is gone couldn't be seen or changed.
+        if self.filters.borrow_mut().keep_only(new) {
+            self.apply_filters();
+        }
+        self.update_headings();
+        unsafe { InvalidateRect(self.list, null(), 1) };
+    }
+
+    /// Saves the columns' widths if the user has changed them.
+    fn save_column_widths(&self) {
+        if self.view.get() != View::Details {
+            return;
+        }
+        let mut options = self.options.get();
+        for (index, column) in options.columns.by_index().enumerate() {
+            let width = send(self.list, LVM_GETCOLUMNWIDTH, index, 0) as i32;
+            options.widths.set_pixels(column, width, self.scale.get());
+        }
+        // The list already has these widths, so there is nothing to apply. Not worth a
+        // message if they can't be saved.
+        if self.options.replace(options) != options {
+            options.save();
+        }
+    }
+
+    /// A column heading was dragged: takes over the order the list now shows, and saves it.
+    fn columns_dragged(&self) {
+        let options = self.options.get();
+        let mut order = vec![0i32; options.columns.order().len()];
+        let read = send(
+            self.list,
+            LVM_GETCOLUMNORDERARRAY,
+            order.len(),
+            order.as_mut_ptr() as isize,
+        );
+        let columns = options.columns.reordered(&order);
+        if read != 0 && columns != options.columns {
+            self.change_options(Options { columns, ..options });
+        }
+    }
+
+    /// Whether a right-click at a point on the screen, reported for `control`, is on the
+    /// list's column headings. They are a control of their own inside the list.
+    fn on_column_headings(&self, control: HWND, x: i32, y: i32) -> bool {
+        if self.view.get() != View::Details {
+            return false;
+        }
+        let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        control == header
+            || control == self.list
+                && unsafe {
+                    GetWindowRect(header, &mut rc) != 0 && PtInRect(&rc, POINT { x, y }) != 0
+                }
+    }
+
+    /// The menu on the column headings: ticks the columns shown, and shows or hides the one
+    /// picked. Name can't be hidden, as in Explorer.
+    fn columns_menu(&self, x: i32, y: i32) {
+        let columns = self.options.get().columns;
+        let picked = unsafe {
+            let menu = CreatePopupMenu();
+            for (i, column) in Column::ALL.into_iter().enumerate() {
+                let mut flags = MF_STRING;
+                if columns.contains(column) {
+                    flags |= MF_CHECKED;
+                }
+                if column == Column::Name {
+                    flags |= MF_GRAYED;
+                }
+                AppendMenuW(menu, flags, i + 1, wide(column.title()).as_ptr());
+            }
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                x,
+                y,
+                0,
+                self.main,
+                null(),
+            );
+            DestroyMenu(menu);
+            command
+        };
+        if picked > 0
+            && let Some(&column) = Column::ALL.get(picked as usize - 1)
+        {
+            self.change_options(Options {
+                columns: columns.toggled(column),
+                ..self.options.get()
+            });
+        }
+    }
+
+    /// Re-reads the subfolders of a tree item and of every opened branch under it.
+    fn reread_branches(&self, item: HTREEITEM) {
+        let mut child = tree_next(self.tree, TVGN_CHILD, item);
+        if child == 0 {
+            // Never opened, or opened and found empty, which may no longer be so.
+            self.reload_branch(item);
+            return;
+        }
+        let path = tree_item_path(self.tree, item);
+        if let Ok(folders) = self.read_folder(&path, true) {
+            self.sync_item(item, &path, &folders);
+            child = tree_next(self.tree, TVGN_CHILD, item);
+        }
+        while child != 0 {
+            self.reread_branches(child);
+            child = tree_next(self.tree, TVGN_NEXT, child);
+        }
+    }
+
+    /// Names the shown folder in the window title, as Explorer does: "Documents" or
+    /// "Local Disk (C:)" (the shell's display name), then the app's name.
+    fn update_title(&self) {
+        let current = self.current.borrow();
+        let name = if current.as_os_str().is_empty() {
+            "This PC".to_string()
+        } else {
+            display_name(&current)
+        };
+        let title = format!("{name} - RS File Explorer");
+        unsafe { SetWindowTextW(self.main, wide(&title).as_ptr()) };
+    }
+
+    /// Fills in the status bar: "24 items" and, if any are selected, "3 items selected
+    /// 1.20 MB" (the size is shown when only files are selected).
+    fn update_status(&self) {
+        self.status_pending.set(false);
+        self.update_commands();
+        let (total, selected) = {
+            let entries = self.entries.borrow();
+            let count = send(self.list, LVM_GETSELECTEDCOUNT, 0, 0).max(0) as usize;
+            let mut size = Some(0u64);
+            if count > 0 {
+                let mut index = -1isize;
+                loop {
+                    index = send(
+                        self.list,
+                        LVM_GETNEXTITEM,
+                        index as usize,
+                        LVNI_SELECTED as isize,
+                    );
+                    let Some(entry) = (index >= 0).then(|| entries.get(index as usize)).flatten()
+                    else {
+                        break;
+                    };
+                    size = if entry.is_dir {
+                        None
+                    } else {
+                        size.map(|s| s + entry.size)
+                    };
+                    if size.is_none() {
+                        break;
+                    }
+                }
+            }
+            fs_model::status_texts(entries.len(), count, size)
+        };
+        // The status bar has no padding setting, so leading spaces keep the text off the
+        // window's left edge (and off the divider before the second part), as in Explorer.
+        const PAD: &str = "    ";
+        let total = format!("{PAD}{total}");
+        let selected = format!("{PAD}{selected}");
+        unsafe {
+            SendMessageW(self.status, SB_SETTEXTW, 0, wide(&total).as_ptr() as isize);
+            SendMessageW(
+                self.status,
+                SB_SETTEXTW,
+                1,
+                wide(&selected).as_ptr() as isize,
+            );
+        }
+    }
+
+    /// Selection changes can come in bursts (one per item), so the status bar and toolbar
+    /// are updated once, after the burst.
+    fn request_status_update(&self) {
+        if !self.status_pending.replace(true) {
+            unsafe { PostMessageW(self.main, WM_UPDATE_STATUS, 0, 0) };
+        }
+    }
+
+    fn sort_entries(&self, entries: &mut [Entry]) {
+        let (by, ascending) = self.sort.get();
+        let kinds = self.kinds.borrow();
+        fs_model::sort_entries(entries, by, ascending, |e| {
+            kinds[e.kind as usize].type_name.as_str()
+        });
+    }
+
+    /// A click on a column header: sort by that column, or flip the order if it already is.
+    fn sort_by_column(&self, index: i32) {
+        let Some(by) = self.options.get().columns.at(index) else {
+            return;
+        };
+        let (current, ascending) = self.sort.get();
+        // A new column starts ascending, except dates and sizes, which start newest/largest first.
+        let ascending = if current == by {
+            !ascending
+        } else {
+            !by.starts_descending()
+        };
+        self.sort_by(by, ascending);
+    }
+
+    fn sort_by(&self, by: Column, ascending: bool) {
+        if self.sort.replace((by, ascending)) == (by, ascending) {
+            return;
+        }
+        let mut entries = std::mem::take(&mut *self.entries.borrow_mut());
+        self.sort_entries(&mut entries);
+        *self.entries.borrow_mut() = entries;
+        self.update_headings();
+
+        let mut none: LVITEMW = unsafe { std::mem::zeroed() };
+        none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        send(
+            self.list,
+            LVM_SETITEMSTATE,
+            usize::MAX,
+            &none as *const _ as isize,
+        );
+        unsafe { InvalidateRect(self.list, null(), 1) };
+    }
+
+    /// Shows the up/down arrow on the sorted column's heading and a tick on those of filtered
+    /// columns, and clears them from the others. Every heading gets the arrow, seen when the
+    /// mouse is over it, that opens its filter.
+    fn update_headings(&self) {
+        let (by, ascending) = self.sort.get();
+        let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
+        for (index, column) in self.options.get().columns.by_index().enumerate() {
+            let mut item: HDITEMW = unsafe { std::mem::zeroed() };
+            item.mask = HDI_FORMAT;
+            send(header, HDM_GETITEMW, index, &mut item as *mut _ as isize);
+            item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
+            item.fmt |= HDF_SPLITBUTTON;
+            if column == by {
+                item.fmt |= if ascending { HDF_SORTUP } else { HDF_SORTDOWN };
+            }
+            let tick = if self.filters.borrow().has(column) {
+                " \u{2713}"
+            } else {
+                ""
+            };
+            let mut text = wide(&format!("{}{tick}", column.title()));
+            item.mask |= HDI_TEXT;
+            item.pszText = text.as_mut_ptr();
+            send(header, HDM_SETITEMW, index, &item as *const _ as isize);
+        }
+    }
+
+    // ---- Column filters ----
+
+    /// How items are grouped in the column filters, as things are now.
+    fn grouping<'k>(
+        &self,
+        kinds: &'k [Kind],
+    ) -> Grouping<impl Fn(&Entry) -> &'k str, impl Fn(u64) -> Option<i64>> {
+        Grouping {
+            type_name: |e: &Entry| kinds[e.kind as usize].type_name.as_str(),
+            local_day,
+            today: local_day(filetime_now()).unwrap_or_default(),
+            first_weekday: first_weekday(),
+        }
+    }
+
+    /// Splits all of the folder's items into those to show, which are returned sorted, and
+    /// those the filters leave out, which are kept in `filtered_out`.
+    fn filter_entries(&self, mut entries: Vec<Entry>) -> Vec<Entry> {
+        let filters = self.filters.borrow();
+        let mut rest = Vec::new();
+        if !filters.is_empty() {
+            let kinds = self.kinds.borrow();
+            let grouping = self.grouping(&kinds);
+            (entries, rest) = entries
+                .into_iter()
+                .partition(|e| filters.allow(e, &grouping));
+            entries.shrink_to_fit();
+            rest.shrink_to_fit();
+        }
+        *self.filtered_out.borrow_mut() = rest;
+        self.sort_entries(&mut entries);
+        entries
+    }
+
+    /// Brings the list and headings up to date after the filters changed. Selected items
+    /// that are still shown stay selected.
+    fn apply_filters(&self) {
+        let mut all = self.entries.borrow().clone();
+        all.append(&mut self.filtered_out.borrow_mut());
+        let entries = self.filter_entries(all);
+        if !self.entries.borrow().is_empty() {
+            send(self.list, LVM_ENSUREVISIBLE, 0, 0);
+        }
+        self.replace_entries(entries);
+        self.update_headings();
+    }
+
+    /// Unticks everything in every column, leaving it to the caller to update the list.
+    fn clear_filters(&self) {
+        self.close_filter();
+        if !self.filters.take().is_empty() {
+            self.update_headings();
+        }
+    }
+
+    /// The arrow on a column's heading: drops down the choices to filter it by.
+    fn open_filter(&self, index: i32) {
+        self.close_filter();
+        let Some(column) = self.options.get().columns.at(index) else {
+            return;
+        };
+        // A click on the arrow while its list is open closes the list, then gets here.
+        let just_closed = self.filter_closed.take();
+        if self.filter_column.get() == column
+            && just_closed.is_some_and(|at| at.elapsed() < Duration::from_millis(200))
+        {
+            return;
+        }
+        let choices = {
+            let (entries, filtered_out) = (self.entries.borrow(), self.filtered_out.borrow());
+            let kinds = self.kinds.borrow();
+            let all = entries.iter().chain(filtered_out.iter());
+            self.grouping(&kinds)
+                .choices(all, column, &self.filters.borrow())
+        };
+        if choices.is_empty() {
+            return;
+        }
+        let size = self.icon_size();
+        // Destroyed by the list that uses it.
+        let icons = unsafe { ImageList_Create(size, size, ILC_COLOR32 | ILC_MASK, 8, 8) };
+        let rows: Vec<filter::Choice> = {
+            let filters = self.filters.borrow();
+            let ticked = filters.ticked(column);
+            choices
+                .iter()
+                .map(|group| filter::Choice {
+                    text: wide(&group.label),
+                    icon: unsafe {
+                        add_system_icon(self.choice_icon(column, &group.label), size, icons)
+                    },
+                    ticked: ticked.contains(group),
+                })
+                .collect()
+        };
+        self.filter_column.set(column);
+        *self.filter_choices.borrow_mut() = choices;
+
+        let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
+        let mut heading: RECT = unsafe { std::mem::zeroed() };
+        send(
+            header,
+            HDM_GETITEMRECT,
+            index as usize,
+            &mut heading as *mut _ as isize,
+        );
+        unsafe { MapWindowPoints(header, null_mut(), &mut heading as *mut _ as *mut POINT, 2) };
+        let days = (column.is_date() && self.options.get().calendar)
+            .then(|| self.filters.borrow().days(column));
+        let popup = filter::open(
+            self.main,
+            self.fonts.get().text,
+            self.scale.get(),
+            heading,
+            icons,
+            &rows,
+            days,
+        );
+        self.filter_popup.set(popup);
+        unsafe { SetWindowSubclass(header, Some(hold_highlight_proc), 1, 0) };
+    }
+
+    /// The icon beside a choice in a column's filter, in the system image list: a file
+    /// type's own, or else Windows' icon for a group of items.
+    fn choice_icon(&self, column: Column, label: &str) -> i32 {
+        let kinds = self.kinds.borrow();
+        let kind = match column {
+            Column::Type => kinds.iter().find(|kind| kind.type_name == label),
+            Column::Extension => label.strip_prefix('.').and_then(|extension| {
+                let index = *self.kind_by_ext.borrow().get(extension)?;
+                kinds.get(index as usize)
+            }),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return kind.system_icon;
+        }
+        stock_icon(SIID_STACK).unwrap_or(self.folder_icon)
+    }
+
+    /// A choice in the open list was ticked or unticked.
+    fn filter_ticked(&self, index: usize, ticked: bool) {
+        if self.filter_popup.get().is_null() {
+            return;
+        }
+        let Some(group) = self.filter_choices.borrow().get(index).cloned() else {
+            return;
+        };
+        let column = self.filter_column.get();
+        let changed = self.filters.borrow_mut().set(column, &group, ticked);
+        if changed {
+            self.apply_filters();
+        }
+    }
+
+    /// Days were picked in the open list's calendar, or (if `None`) are no longer picked.
+    fn filter_days(&self, days: Option<fs_model::Days>) {
+        if self.filter_popup.get().is_null() {
+            return;
+        }
+        let column = self.filter_column.get();
+        let changed = self.filters.borrow_mut().set_days(column, days);
+        if changed {
+            self.apply_filters();
+        }
+    }
+
+    fn close_filter(&self) {
+        let popup = self.filter_popup.replace(null_mut());
+        if popup.is_null() {
+            return;
+        }
+        self.filter_closed.set(Some(Instant::now()));
+        // The heading can lose its highlight now. It gets it back if the mouse is on it.
+        let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
+        unsafe { RemoveWindowSubclass(header, Some(hold_highlight_proc), 1) };
+        send(header, WM_MOUSELEAVE, 0, 0);
+        unsafe {
+            // Closed from the keyboard: that goes to the list, not wherever Windows picks.
+            if GetActiveWindow() == popup {
+                SetFocus(self.list);
+            }
+            DestroyWindow(popup);
+        }
+    }
+
+    /// The icon of a file in the folder being shown that has its own (a program's icon,
+    /// say), read from the file the first time its row is drawn.
+    fn file_icon(&self, name: &str) -> Option<i32> {
+        // -1 remembers a file whose icon couldn't be read, so it isn't tried on every draw.
+        if let Some(&icon) = self.file_icons.borrow().get(name) {
+            return (icon >= 0).then_some(icon);
+        }
+        let path = wide_path(&self.current.borrow().join(name));
+        let info = shell_info(&path, 0, 0);
+        let icon = if info.iIcon > 0 {
+            self.row_icon(info.iIcon)
+        } else {
+            -1
+        };
+        self.file_icons.borrow_mut().insert(name.to_owned(), icon);
+        (icon >= 0).then_some(icon)
+    }
+
+    // ---- Views ----
+
+    /// Changes how the contents pane shows its items, and remembers it for new windows.
+    fn set_view(&self, view: View) {
+        if view == self.view.get() {
+            return;
+        }
+        self.close_filter();
+        self.save_column_widths();
+        self.keep_place(|| {
+            self.view.set(view);
+            self.pictures.clear();
+            self.show_view();
+        });
+        options::save_view(view);
+    }
+
+    /// Makes a change to how the list lays out its items, and scrolls it back to the item in
+    /// use, or else to the first one that was in sight.
+    fn keep_place(&self, change: impl FnOnce()) {
+        let next = |flags: u32| send(self.list, LVM_GETNEXTITEM, usize::MAX, flags as isize);
+        let mut keep = next(LVNI_SELECTED | LVNI_FOCUSED);
+        if keep < 0 {
+            keep = next(LVNI_SELECTED);
+        }
+        let count = self.entries.borrow().len();
+        if keep < 0 && count > 0 {
+            keep = self.first_in_sight(count) as isize;
+        }
+        change();
+        if keep >= 0 {
+            // Scrolling back up to it from the end leaves it at the top.
+            send(self.list, LVM_ENSUREVISIBLE, count - 1, 0);
+            send(self.list, LVM_ENSUREVISIBLE, keep as usize, 0);
+        }
+    }
+
+    /// The first item that isn't scrolled out of sight, of `count`.
+    fn first_in_sight(&self, count: usize) -> usize {
+        if self.view.get() == View::List {
+            return send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+        }
+        // The list only knows this for views in rows, so look for it. Each item is level
+        // with the one before it or further down.
+        let top = if self.view.get() == View::Details {
+            let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
+            let mut rc: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetClientRect(header, &mut rc) };
+            rc.bottom
+        } else {
+            0
+        };
+        let (mut low, mut high) = (0, count - 1);
+        while low < high {
+            let middle = (low + high) / 2;
+            if self.item_rect(middle as i32, LVIR_ICON).bottom > top {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        low
+    }
+
+    /// Sets the list up for the view in use.
+    fn show_view(&self) {
+        let view = self.view.get();
+        let blank = |w, h| unsafe { ImageList_Create(w, h, ILC_COLOR, 0, 1) };
+        let size = view.picture_size().map(|size| self.px(f32::from(size)));
+        // The size of an icon as the list sees it, which in the tiles view is the whole
+        // tile, and in the content view as tall as a row. The rest of those is ours to draw.
+        let blank_icons = match (view, size) {
+            (View::Tiles, _) => blank(self.px(TILE_WIDTH), self.px(TILE_HEIGHT)),
+            (View::Content, Some(size)) => blank(size, self.px(CONTENT_HEIGHT)),
+            (_, Some(size)) => blank(size, size),
+            (_, None) => 0,
+        };
+        let (large, small) = match view {
+            View::Content => (0, blank_icons),
+            _ => (blank_icons, self.row_icons.get()),
+        };
+        let mode = match view {
+            View::ExtraLargeIcons | View::LargeIcons | View::MediumIcons | View::Tiles => {
+                LV_VIEW_ICON
+            }
+            View::SmallIcons => LV_VIEW_SMALLICON,
+            View::List => LV_VIEW_LIST,
+            View::Details | View::Content => LV_VIEW_DETAILS,
+        };
+        send(self.list, WM_SETREDRAW, 0, 0);
+        unsafe {
+            let style = GetWindowLongPtrW(self.list, GWL_STYLE);
+            let no_headings = LVS_NOCOLUMNHEADER as isize;
+            let style = if view == View::Content {
+                style | no_headings
+            } else {
+                style & !no_headings
+            };
+            SetWindowLongPtrW(self.list, GWL_STYLE, style);
+        }
+        send(self.list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, large);
+        send(self.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, small);
+        let old_icons = self.blank_icons.replace(blank_icons);
+        if old_icons != 0 {
+            unsafe { ImageList_Destroy(old_icons) };
+        }
+        let no_labels = if view == View::Tiles {
+            LVS_EX_HIDELABELS
+        } else {
+            0
+        };
+        send(
+            self.list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            LVS_EX_HIDELABELS as usize,
+            no_labels as isize,
+        );
+        send(self.list, LVM_SETVIEW, mode as usize, 0);
+        let spacing = match (view, size) {
+            (View::Tiles, _) => Some((
+                self.px(TILE_WIDTH) + self.px(4.0),
+                self.px(TILE_HEIGHT) + self.px(4.0),
+            )),
+            // Room for two lines of a name under the picture, as wide as Explorer has it.
+            (_, Some(size)) if mode == LV_VIEW_ICON => Some((
+                (size + self.px(28.0)).max(self.px(100.0)),
+                size + 2 * self.fonts.get().text_h + self.px(20.0),
+            )),
+            _ => None,
+        };
+        if let Some((x, y)) = spacing {
+            send(self.list, LVM_SETICONSPACING, 0, (y << 16 | x) as isize);
+        }
+        if mode == LV_VIEW_DETAILS {
+            self.rebuild_columns();
+        }
+        self.name_width.set(0);
+        self.fit_names();
+        send(self.list, WM_SETREDRAW, 1, 0);
+        // The scroll bars and headings may have come or gone too.
+        let everything = RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN;
+        unsafe { RedrawWindow(self.list, null(), null_mut(), everything) };
+    }
+
+    /// Gives the list the columns picked in the options, or in the content view only the
+    /// first, as wide as the list.
+    fn rebuild_columns(&self) {
+        let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
+        // The first is always Name, and stays.
+        for index in (1..send(header, HDM_GETITEMCOUNT, 0, 0)).rev() {
+            send(self.list, LVM_DELETECOLUMN, index as usize, 0);
+        }
+        if self.view.get() == View::Content {
+            self.fit_content();
+            return;
+        }
+        let Options {
+            columns, widths, ..
+        } = self.options.get();
+        for (index, column) in columns.by_index().enumerate() {
+            let width = widths.pixels(column, self.scale.get());
+            if index == 0 {
+                send(self.list, LVM_SETCOLUMNWIDTH, 0, width as isize);
+            } else {
+                insert_column(self.list, index, column, width);
+            }
+        }
+        set_column_order(self.list, columns);
+        self.update_headings();
+    }
+
+    /// In the content view, makes the rows as wide as the list.
+    fn fit_content(&self) {
+        if self.view.get() == View::Content
+            && let Some(width) = self.content_width()
+        {
+            send(self.list, LVM_SETCOLUMNWIDTH, 0, width as isize);
+            unsafe { InvalidateRect(self.list, null(), 1) };
+        }
+    }
+
+    /// How wide the content view's rows should be, if they aren't.
+    fn content_width(&self) -> Option<i32> {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.list, &mut rc) };
+        let width = send(self.list, LVM_GETCOLUMNWIDTH, 0, 0) as i32;
+        (width != rc.right).then_some(rc.right)
+    }
+
+    /// In the list and small icons views, makes the columns wide enough for the longest
+    /// name, which a virtual list can't work out for itself.
+    fn fit_names(&self) {
+        if !matches!(self.view.get(), View::List | View::SmallIcons) {
+            return;
+        }
+        let entries = self.entries.borrow();
+        // The names with the most characters are near enough the widest.
+        let mut longest: Vec<&Entry> = entries.iter().collect();
+        const MEASURED: usize = 50;
+        if longest.len() > MEASURED {
+            let length = |entry: &&Entry| std::cmp::Reverse(entry.name.len());
+            longest.select_nth_unstable_by_key(MEASURED, length);
+            longest.truncate(MEASURED);
+        }
+        let widest = longest
+            .into_iter()
+            .map(|entry| text_width(self.fonts.get().text, wide(&self.label(entry)).as_ptr()))
+            .max()
+            .unwrap_or_default();
+        let width = widest.min(self.px(NAME_LIMIT)) + self.px(40.0);
+        if self.name_width.replace(width) == width {
+            return;
+        }
+        send(self.list, LVM_SETCOLUMNWIDTH, 0, width as isize);
+        if self.view.get() == View::SmallIcons {
+            // That only set how wide the items are. This sets how far apart, but only when
+            // it comes second. It leaves their height alone.
+            let spacing = self.list_row() << 16 | width;
+            send(self.list, LVM_SETICONSPACING, 0, spacing as isize);
+        }
+    }
+
+    /// An item's name as it is shown. For a drive that is its label, "Local Disk (C:)",
+    /// which the tree keeps.
+    fn label(&self, entry: &Entry) -> String {
+        if fs_model::is_drive_root(&entry.name) {
+            let item = self.find_tree_item(Path::new(&entry.name));
+            tree_item(self.tree, item).0
+        } else {
+            entry.name.clone()
+        }
+    }
+
+    /// Part of an item's place in the list (one of the `LVIR_` values).
+    fn item_rect(&self, index: i32, part: u32) -> RECT {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        rc.left = part as i32;
+        let rect = &mut rc as *mut _ as isize;
+        send(self.list, LVM_GETITEMRECT, index as usize, rect);
+        rc
+    }
+
+    /// Lays out an item in the tiles or content view.
+    fn item_parts(&self, index: i32) -> Option<ItemParts> {
+        let content = self.view.get() == View::Content;
+        let part = if content { LVIR_BOUNDS } else { LVIR_ICON };
+        let mut bounds = self.item_rect(index, part);
+        if !content {
+            // The list puts the tiles right beside each other.
+            bounds.right -= self.px(4.0);
+        }
+        let entries = self.entries.borrow();
+        let entry = entries.get(index as usize)?;
+        let type_name = {
+            let kinds = self.kinds.borrow();
+            kinds[entry.kind as usize].type_name.clone()
+        };
+        let size = (!entry.is_dir).then(|| fs_model::format_size(entry.size));
+
+        let pad = self.px(ITEM_PAD);
+        let picture_size = self.px(f32::from(self.view.get().picture_size()?));
+        let top = (bounds.top + bounds.bottom - picture_size) / 2;
+        let picture = RECT {
+            left: bounds.left + pad,
+            top,
+            right: bounds.left + pad + picture_size,
+            bottom: top + picture_size,
+        };
+        let line_h = self.fonts.get().text_h;
+        let place = |lines: Vec<String>, left: i32, right: i32| {
+            let top = (bounds.top + bounds.bottom - line_h * lines.len() as i32) / 2;
+            let lines = lines.into_iter().enumerate();
+            lines.map(move |(i, text)| {
+                let top = top + line_h * i as i32;
+                let bottom = top + line_h;
+                let line = RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                (text, line)
+            })
+        };
+        let left = picture.right + pad;
+        let mut right = bounds.right - pad;
+        let mut lines = vec![self.label(entry)];
+        let mut texts = Vec::new();
+        if content {
+            if !entry.is_dir {
+                lines.push(format!("Type: {type_name}"));
+            }
+            let mut end = Vec::new();
+            if entry.modified != 0 {
+                let mut date = [0u16; 80];
+                unsafe { write_filetime(date.as_mut_ptr(), date.len() as i32, entry.modified) };
+                end.push(format!("Date modified: {}", from_wide(&date)));
+            }
+            end.extend(size.map(|size| format!("Size: {size}")));
+            if bounds.right - bounds.left >= self.px(CONTENT_END_FROM) {
+                let start = right - self.px(CONTENT_END);
+                texts.extend(place(end, start, right));
+                right = start - pad;
+            }
+        } else {
+            lines.push(type_name);
+            lines.extend(size);
+        }
+        texts.splice(0..0, place(lines, left, right));
+        Some(ItemParts {
+            bounds,
+            picture,
+            texts,
+        })
+    }
+
+    /// Draws an item in the tiles or content view, all of it.
+    fn paint_item(&self, draw: &NMCUSTOMDRAW) {
+        let index = draw.dwItemSpec as i32;
+        let Some(ItemParts {
+            bounds,
+            picture,
+            texts,
+        }) = self.item_parts(index)
+        else {
+            return;
+        };
+        let state = send(
+            self.list,
+            LVM_GETITEMSTATE,
+            index as usize,
+            (LVIS_SELECTED | LVIS_FOCUSED) as isize,
+        ) as u32;
+        let dropping = self.drop_highlight.get() == (self.list, index as isize);
+        let selected = dropping || state & LVIS_SELECTED != 0;
+        let hot = draw.uItemState & CDIS_HOT != 0;
+        let in_use = dropping
+            || unsafe { GetFocus() } == self.list
+            || send(self.list, LVM_GETEDITCONTROL, 0, 0) != 0;
+        let background = match (selected, hot, in_use) {
+            (true, true, _) => Some(LISS_HOTSELECTED),
+            (true, false, true) => Some(LISS_SELECTED),
+            (true, false, false) => Some(LISS_SELECTEDNOTFOCUS),
+            (false, true, _) => Some(LISS_HOT),
+            (false, false, _) => None,
+        };
+        let dc = draw.hdc;
+        unsafe {
+            let saved = SaveDC(dc);
+            let mut text_color = GetSysColor(COLOR_WINDOWTEXT);
+            let mut faint_color = GetSysColor(COLOR_GRAYTEXT);
+            if self.view.get() == View::Content {
+                // A line between the rows, as in Explorer.
+                let line = RECT {
+                    left: bounds.left + self.px(ITEM_PAD),
+                    top: bounds.bottom - 1,
+                    right: bounds.right - self.px(ITEM_PAD),
+                    bottom: bounds.bottom,
+                };
+                FillRect(dc, &line, GetSysColorBrush(COLOR_3DLIGHT));
+            }
+            if let Some(state) = background {
+                // The list's own "Explorer" theme, which the other views' rows have too.
+                let theme = OpenThemeData(self.list, w!("ListView"));
+                let themed = theme != 0 && IsThemePartDefined(theme, LVP_LISTITEM, 0) != 0;
+                if themed {
+                    DrawThemeBackground(theme, dc, LVP_LISTITEM, state, &bounds, null());
+                }
+                if theme != 0 {
+                    CloseThemeData(theme);
+                }
+                if !themed && selected {
+                    FillRect(dc, &bounds, GetSysColorBrush(COLOR_HIGHLIGHT));
+                    text_color = GetSysColor(COLOR_HIGHLIGHTTEXT);
+                    faint_color = text_color;
+                }
+            }
+            self.paint_picture(dc, index, picture);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SelectObject(dc, self.fonts.get().text);
+            for (i, (text, mut rect)) in texts.into_iter().enumerate() {
+                SetTextColor(dc, if i == 0 { text_color } else { faint_color });
+                DrawTextW(
+                    dc,
+                    wide(&text).as_ptr(),
+                    -1,
+                    &mut rect,
+                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+            // Only while the keyboard is being used, as Windows does elsewhere.
+            let hidden = send(self.list, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS != 0;
+            if state & LVIS_FOCUSED != 0 && in_use && !hidden {
+                SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+                DrawFocusRect(dc, &bounds);
+            }
+            RestoreDC(dc, saved);
+        }
+    }
+
+    /// Draws an item's picture in the middle of `place`, in the views that have them. Until
+    /// it is ready, that is the icon of the item's type.
+    fn paint_picture(&self, dc: HDC, index: i32, place: RECT) {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(index as usize) else {
+            return;
+        };
+        let Some(size) = self.view.get().picture_size() else {
+            return;
+        };
+        let size = self.px(f32::from(size));
+        let left = (place.left + place.right - size) / 2;
+        let top = (place.top + place.bottom - size) / 2;
+        let square = RECT {
+            left,
+            top,
+            right: left + size,
+            bottom: top + size,
+        };
+        let folder = self.current.borrow();
+        let faded = entry.hidden || self.is_cut(&folder.join(&entry.name));
+        if self.pictures.draw(dc, &square, entry, &folder, faded) {
+            return;
+        }
+        let icon = self.kinds.borrow()[entry.kind as usize].system_icon;
+        // The largest that fits.
+        let lists = SYSTEM_SIZES.map(system_icons);
+        let fits = |&&(_, w): &&(HIMAGELIST, i32)| w <= size;
+        let &(icons, w) = lists.iter().rev().find(fits).unwrap_or(&lists[0]);
+        let h = w;
+        unsafe {
+            let style = ILD_TRANSPARENT | if faded { ILD_BLEND50 } else { ILD_NORMAL };
+            // What a faded icon is blended with.
+            let window = GetSysColor(COLOR_WINDOW);
+            let (x, y) = (left + (size - w) / 2, top + (size - h) / 2);
+            ImageList_DrawEx(
+                icons,
+                icon,
+                dc,
+                x,
+                y,
+                0,
+                0,
+                CLR_NONE as COLORREF,
+                window,
+                style,
+            );
+        }
+    }
+
+    /// Draws the items whose pictures have just been made.
+    fn show_pictures(&self) {
+        for name in self.pictures.collect() {
+            let index = self.entries.borrow().iter().position(|e| e.name == name);
+            if let Some(index) = index {
+                send(self.list, LVM_REDRAWITEMS, index, index as isize);
+            }
+        }
+    }
+
+    /// Ctrl and the mouse wheel over the list: goes through the views, as in Explorer.
+    fn zoom(&self, turn: i32) {
+        const STEP: i32 = WHEEL_DELTA as i32;
+        // Some wheels and touchpads turn in smaller amounts.
+        let turned = self.wheel.get() + turn;
+        self.wheel.set(turned % STEP);
+        if turned.abs() >= STEP && !self.items_in_use() {
+            self.set_view(self.view.get().zoomed(turned > 0));
+        }
+    }
+
+    /// Puts the box for typing an item's new name over the name, in the tiles and content
+    /// views, where the list doesn't know where that is.
+    fn place_rename_box(&self, edit: HWND, index: i32) {
+        if !matches!(self.view.get(), View::Tiles | View::Content) {
+            return;
+        }
+        let Some(parts) = self.item_parts(index) else {
+            return;
+        };
+        let mut place = parts.texts[0].1;
+        place.left -= self.px(4.0);
+        place.top -= self.px(2.0);
+        place.bottom += self.px(3.0);
+        self.rename_box.set(place);
+        unsafe {
+            // The box is made for the icon views, with centred names, even in the tiles view.
+            let style = GetWindowLongPtrW(edit, GWL_STYLE) & !(ES_CENTER as isize);
+            SetWindowLongPtrW(edit, GWL_STYLE, style);
+            SetWindowSubclass(edit, Some(rename_box_proc), 1, 0);
+            // Once for its width, and again for the number of lines that makes.
+            for _ in 0..2 {
+                SetWindowPos(edit, null_mut(), 0, 0, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    /// Fills in one cell of the virtual ListView.
+    fn cell(&self, item: &mut LVITEMW) {
+        let entries = self.entries.borrow();
+        let Some(entry) = entries.get(item.iItem as usize) else {
+            return;
+        };
+        let kinds = self.kinds.borrow();
+        let kind = &kinds[entry.kind as usize];
+        if item.mask & LVIF_IMAGE != 0 {
+            item.iImage = if self.view.get().picture_size().is_some() {
+                // Drawn by `paint_picture`.
+                0
+            } else if kind.own_icons {
+                self.file_icon(&entry.name).unwrap_or(kind.icon)
+            } else {
+                kind.icon
+            };
+        }
+        // The list asks for the cut state (see LVM_SETCALLBACKMASK): fade the icons of cut
+        // and hidden items.
+        if item.mask & LVIF_STATE != 0
+            && item.stateMask & LVIS_CUT != 0
+            && (entry.hidden || self.is_cut(&self.current.borrow().join(&entry.name)))
+        {
+            item.state |= LVIS_CUT;
+        }
+        if item.mask & LVIF_STATE != 0
+            && item.stateMask & LVIS_DROPHILITED != 0
+            && self.drop_highlight.get() == (self.list, item.iItem as isize)
+        {
+            item.state |= LVIS_DROPHILITED;
+        }
+        if item.mask & LVIF_TEXT != 0 {
+            let (dst, cap) = (item.pszText, item.cchTextMax);
+            unsafe {
+                match self.options.get().columns.at(item.iSubItem) {
+                    Some(Column::Name) => write_text(dst, cap, &self.label(entry)),
+                    Some(Column::Modified) => write_filetime(dst, cap, entry.modified),
+                    Some(Column::Type) => write_text(dst, cap, &kind.type_name),
+                    Some(Column::Size) if !entry.is_dir => {
+                        write_text(dst, cap, &fs_model::format_size(entry.size))
+                    }
+                    Some(Column::Created) => write_filetime(dst, cap, entry.created),
+                    Some(Column::Accessed) => write_filetime(dst, cap, entry.accessed),
+                    Some(Column::Extension) => match entry.extension_as_named() {
+                        "" => write_text(dst, cap, ""),
+                        extension => write_text(dst, cap, &format!(".{extension}")),
+                    },
+                    Some(Column::Attributes) => {
+                        write_text(dst, cap, &fs_model::attribute_letters(entry.attributes))
+                    }
+                    Some(Column::Size) | None => write_text(dst, cap, ""),
+                }
+            }
+        }
+    }
+
+    /// Double-click or Enter on an item: go into a folder, or open a file with its usual app.
+    fn activate(&self, index: i32) {
+        let Some((name, is_dir)) = self
+            .entries
+            .borrow()
+            .get(index as usize)
+            .map(|e| (e.name.clone(), e.is_dir))
+        else {
+            return;
+        };
+        if is_dir {
+            let path = self.current.borrow().join(&name);
+            self.go_to(&path);
+        } else {
+            let path = self.current.borrow().join(&name);
+            self.open_file(&path);
+        }
+    }
+
+    /// Opens a file with its usual app, or runs it if it is a program.
+    fn open_file(&self, path: &Path) {
+        let path = wide_path(path);
+        unsafe {
+            ShellExecuteW(
+                self.main,
+                w!("open"),
+                path.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+    }
+
+    // ---- Right-click menu and Properties ----
+
+    fn target_path(&self, target: Target) -> Option<PathBuf> {
+        let path = match target {
+            Target::Tree(item) => tree_item_path(self.tree, item),
+            Target::Item(index) => {
+                let name = self.entries.borrow().get(index as usize)?.name.clone();
+                self.current.borrow().join(name)
+            }
+            Target::Quick(index) => self.quick_links.borrow().get(index)?.path.clone(),
+            Target::CurrentFolder => self.current.borrow().clone(),
+        };
+        (!path.as_os_str().is_empty()).then_some(path)
+    }
+
+    /// The item the keyboard is on in the focused pane, for the menu key and Alt+Enter.
+    fn focused_target(&self) -> Option<Target> {
+        let focus = unsafe { GetFocus() };
+        if focus == self.tree {
+            let item = self.selected_tree_item();
+            (item != 0).then_some(Target::Tree(item))
+        } else if focus == self.list {
+            Some(self.list_target())
+        } else if focus == self.quick {
+            self.quick_target(tree_next(self.quick, TVGN_CARET, 0))
+        } else {
+            None
+        }
+    }
+
+    /// The list's focused item if it is selected, else the folder itself. A right-click
+    /// selects the item under the mouse, and one on empty space clears the selection.
+    fn list_target(&self) -> Target {
+        let index = send(
+            self.list,
+            LVM_GETNEXTITEM,
+            usize::MAX,
+            (LVNI_FOCUSED | LVNI_SELECTED) as isize,
+        );
+        if index >= 0 {
+            Target::Item(index as i32)
+        } else {
+            Target::CurrentFolder
+        }
+    }
+
+    /// The folder or drive a target is, if it is one (not a file).
+    fn folder_of(&self, target: Target) -> Option<PathBuf> {
+        match target {
+            Target::Item(index) => {
+                let entries = self.entries.borrow();
+                let entry = entries.get(index as usize).filter(|e| e.is_dir)?;
+                Some(self.current.borrow().join(&entry.name))
+            }
+            Target::Quick(index) => {
+                let links = self.quick_links.borrow();
+                Some(links.get(index)?.path.clone())
+            }
+            _ => self.target_path(target),
+        }
+    }
+
+    /// Whether a target is "This PC" itself, which has no path.
+    fn is_this_pc(&self, target: Target) -> bool {
+        match target {
+            Target::Tree(item) => item != 0 && item == self.this_pc(),
+            Target::CurrentFolder => self.showing_this_pc(),
+            _ => false,
+        }
+    }
+
+    /// "Open in new window": starts another copy of the app showing the folder or drive, or
+    /// "This PC", which is what it shows without a folder to open.
+    fn open_in_new_window(&self, target: Target) {
+        let arg = match self.folder_of(target) {
+            Some(folder) => fs_model::command_line_arg(&folder),
+            None if self.is_this_pc(target) => String::new(),
+            None => return,
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let exe = wide_path(&exe);
+        let arg = wide(&arg);
+        unsafe {
+            ShellExecuteW(
+                self.main,
+                w!("open"),
+                exe.as_ptr(),
+                arg.as_ptr(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+    }
+
+    /// Files and folders can be deleted; "This PC", drives and the folder being shown (from empty
+    /// space in the list) can't.
+    fn can_delete(&self, target: Target) -> bool {
+        match target {
+            Target::Tree(item) => {
+                let parent = tree_next(self.tree, TVGN_PARENT, item);
+                parent != 0 && parent != self.this_pc()
+            }
+            Target::Item(_) => !self.showing_this_pc(),
+            Target::Quick(_) | Target::CurrentFolder => false,
+        }
+    }
+
+    /// Paths of every selected item in the list.
+    fn selected_list_paths(&self) -> Vec<PathBuf> {
+        let items = self.selected_list_items();
+        items.into_iter().map(|(path, _)| path).collect()
+    }
+
+    /// The path of every selected item in the list, and whether it is a folder.
+    fn selected_list_items(&self) -> Vec<(PathBuf, bool)> {
+        let entries = self.entries.borrow();
+        let current = self.current.borrow();
+        let mut items = Vec::new();
+        let mut index = -1isize;
+        loop {
+            index = send(
+                self.list,
+                LVM_GETNEXTITEM,
+                index as usize,
+                LVNI_SELECTED as isize,
+            );
+            if index < 0 {
+                break;
+            }
+            if let Some(entry) = entries.get(index as usize) {
+                items.push((current.join(&entry.name), entry.is_dir));
+            }
+        }
+        items
+    }
+
+    /// Moves files or folders to the Recycle Bin, using the shell so the user gets Windows'
+    /// own confirmation, progress and error dialogs, and can undo it from the Recycle Bin.
+    /// If something is too big for the Recycle Bin, Windows warns before deleting it for good.
+    fn delete(&self, target: Target) {
+        let paths = match target {
+            Target::Tree(item) => vec![tree_item_path(self.tree, item)],
+            // A right-click selects the clicked item, so act on the whole selection.
+            Target::Item(_) => self.selected_list_paths(),
+            Target::Quick(_) | Target::CurrentFolder => return,
+        };
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(action) = self.recycle(&paths) {
+            self.history.borrow_mut().did(action);
+        }
+
+        // Show what's left.
+        if let Target::Tree(item) = target
+            && !paths[0].exists()
+        {
+            // The folder went from the tree: move up to its parent and re-read that.
+            let parent = tree_next(self.tree, TVGN_PARENT, item);
+            let shown_is_gone = self.current.borrow().starts_with(&paths[0]);
+            if self.selected_tree_item() == item || shown_is_gone {
+                self.select_tree_item(parent);
+                self.refresh();
+            } else {
+                send(self.tree, TVM_DELETEITEM, 0, item);
+                self.refresh();
+            }
+        } else {
+            // Re-reads the list and the selected folder's branch in the tree.
+            self.refresh();
+        }
+    }
+
+    /// Sends items to the Recycle Bin. Returns what actually went, so Undo can bring it back.
+    fn recycle(&self, paths: &[PathBuf]) -> Option<UndoAction> {
+        let since = filetime_now().saturating_sub(2 * 10_000_000);
+        self.shell_op(FO_DELETE, paths, None, FOF_ALLOWUNDO | FOF_WANTNUKEWARNING);
+        let gone: Vec<PathBuf> = paths.iter().filter(|p| !p.exists()).cloned().collect();
+        (!gone.is_empty()).then_some(UndoAction::Delete { paths: gone, since })
+    }
+
+    /// Runs a shell file operation (delete, copy or move) on a list of paths, with Windows'
+    /// own confirmation, progress and error dialogs. `to` gives one destination per path
+    /// (with FOF_MULTIDESTFILES).
+    fn shell_op(&self, func: u32, from: &[PathBuf], to: Option<&[PathBuf]>, flags: u32) {
+        // The shell wants paths one after another, each null-terminated, with an extra null
+        // at the end.
+        let list = |paths: &[PathBuf]| {
+            let mut out: Vec<u16> = paths.iter().flat_map(|p| wide_path(p)).collect();
+            out.push(0);
+            out
+        };
+        let from = list(from);
+        let to = to.map(list);
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: self.main,
+            wFunc: func,
+            pFrom: from.as_ptr(),
+            pTo: to.as_ref().map_or(null(), |t| t.as_ptr()),
+            fFlags: flags as u16,
+            fAnyOperationsAborted: 0,
+            hNameMappings: null_mut(),
+            lpszProgressTitle: null(),
+        };
+        unsafe { SHFileOperationW(&mut op) };
+    }
+
+    /// Ctrl+Z: undoes the most recent delete, copy, move or rename.
+    fn undo(&self) {
+        let Some(action) = self.history.borrow_mut().take_done() else {
+            return;
+        };
+        // What was really undone, which Redo can do again.
+        let undone = match action {
+            UndoAction::Delete { paths, since } => {
+                let paths = self.restore_deleted(&paths, since);
+                (!paths.is_empty()).then_some(UndoAction::Delete { paths, since })
+            }
+            UndoAction::Rename { from, to } => self
+                .rename_back(&to, &from)
+                .then_some(UndoAction::Rename { from, to }),
+            UndoAction::Copy { mut copies } => {
+                // Remove the copies, to the Recycle Bin, as Explorer's Undo Copy does.
+                copies.retain(|(_, copy)| copy.exists());
+                if !copies.is_empty() {
+                    let created: Vec<PathBuf> =
+                        copies.iter().map(|(_, copy)| copy.clone()).collect();
+                    self.recycle(&created);
+                }
+                self.refresh();
+                copies.retain(|(_, copy)| !copy.exists());
+                (!copies.is_empty()).then_some(UndoAction::Copy { copies })
+            }
+            UndoAction::Move { mut moves } => {
+                // Move everything that's still where it went back to where it was.
+                moves.retain(|(was, now)| now.exists() && !was.exists());
+                if !moves.is_empty() {
+                    let (back_to, back_from): (Vec<_>, Vec<_>) = moves.iter().cloned().unzip();
+                    self.shell_op(
+                        FO_MOVE,
+                        &back_from,
+                        Some(&back_to),
+                        FOF_MULTIDESTFILES | FOF_ALLOWUNDO,
+                    );
+                }
+                self.refresh();
+                moves.retain(|(was, now)| was.exists() && !now.exists());
+                (!moves.is_empty()).then_some(UndoAction::Move { moves })
+            }
+        };
+        if let Some(action) = undone {
+            self.history.borrow_mut().undid(action);
+        }
+    }
+
+    /// Ctrl+Y: does again what was last undone. As with Undo, nothing is overwritten: what
+    /// can't be done any more, because the items or their places have changed, is left out.
+    fn redo(&self) {
+        let Some(action) = self.history.borrow_mut().take_undone() else {
+            return;
+        };
+        let can_repeat = |(from, to): &(PathBuf, PathBuf)| from.exists() && !to.exists();
+        let done = match action {
+            UndoAction::Delete { mut paths, .. } => {
+                paths.retain(|p| p.exists());
+                if paths.is_empty() {
+                    return;
+                }
+                let action = self.recycle(&paths);
+                let current = self.current.borrow().clone();
+                let gone = |p: &PathBuf| !p.exists() && current.starts_with(p);
+                if paths.iter().any(gone) {
+                    self.leave_missing_folder(&current);
+                }
+                let folders = paths
+                    .iter()
+                    .filter_map(|p| p.parent())
+                    .map(Path::to_path_buf);
+                self.folders_changed(folders.collect(), &[]);
+                action
+            }
+            UndoAction::Rename { from, to } => self
+                .rename_back(&from, &to)
+                .then_some(UndoAction::Rename { from, to }),
+            UndoAction::Copy { mut copies } => {
+                copies.retain(can_repeat);
+                self.carry_out(copies, false)
+            }
+            UndoAction::Move { mut moves } => {
+                moves.retain(can_repeat);
+                self.carry_out(moves, true)
+            }
+        };
+        if let Some(action) = done {
+            self.history.borrow_mut().redid(action);
+        }
+    }
+
+    /// Renames an item for Undo or Redo, unless it is gone or the name has been taken. Returns
+    /// whether it was renamed.
+    fn rename_back(&self, from: &PathBuf, to: &PathBuf) -> bool {
+        if !from.exists() || to.exists() {
+            return false;
+        }
+        self.shell_op(
+            FO_RENAME,
+            std::slice::from_ref(from),
+            Some(std::slice::from_ref(to)),
+            FOF_ALLOWUNDO,
+        );
+        let renamed = to.exists();
+        if renamed {
+            self.after_rename(from, to);
+        }
+        renamed
+    }
+
+    // ---- Rename ----
+
+    /// Starts editing a name in place (F2, or Rename in the right-click menu).
+    fn start_rename(&self, target: Target) {
+        if !self.can_delete(target) {
+            return;
+        }
+        match target {
+            Target::Tree(item) => unsafe {
+                SetFocus(self.tree);
+                SendMessageW(self.tree, TVM_EDITLABELW, 0, item);
+            },
+            Target::Item(index) => unsafe {
+                SetFocus(self.list);
+                SendMessageW(self.list, LVM_EDITLABELW, index as usize, 0);
+            },
+            Target::Quick(_) | Target::CurrentFolder => {}
+        }
+    }
+
+    /// Renames `path` to the name the user typed, after checking it. Returns quietly if the
+    /// name didn't change or the user backed out.
+    fn rename(&self, path: &Path, typed: &str, is_dir: bool) {
+        let old_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let new_name = match fs_model::validate_name(typed) {
+            Ok(name) => name,
+            Err(message) => {
+                let text = wide(&message);
+                unsafe {
+                    MessageBoxW(self.main, text.as_ptr(), w!("Rename"), MB_OK | MB_ICONERROR)
+                };
+                return;
+            }
+        };
+        if new_name == old_name {
+            return;
+        }
+        if !is_dir && fs_model::extension_changed(&old_name, &new_name) {
+            let answer = unsafe {
+                MessageBoxW(
+                    self.main,
+                    w!(
+                        "If you change a file name extension, the file might become unusable.\n\nAre you sure you want to change it?"
+                    ),
+                    w!("Rename"),
+                    MB_YESNO | MB_ICONWARNING,
+                )
+            };
+            if answer != IDYES {
+                return;
+            }
+        }
+        let new_path = path.with_file_name(&new_name);
+        // The shell shows its own message if the name is taken or the item is in use.
+        self.shell_op(
+            FO_RENAME,
+            &[path.to_path_buf()],
+            Some(std::slice::from_ref(&new_path)),
+            FOF_ALLOWUNDO,
+        );
+        if new_path.exists() && (!path.exists() || old_name.eq_ignore_ascii_case(&new_name)) {
+            self.history.borrow_mut().did(UndoAction::Rename {
+                from: path.to_path_buf(),
+                to: new_path.clone(),
+            });
+            self.after_rename(path, &new_path);
+        }
+    }
+
+    /// Finds a folder's item in the tree, without opening any branches.
+    fn find_tree_item(&self, path: &Path) -> HTREEITEM {
+        use std::path::Component;
+        // An empty path is "This PC"; any other starts with a drive (or a network share).
+        let mut item = self.this_pc();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => item = self.find_drive(prefix),
+                Component::Normal(name) if item != 0 => {
+                    item = self.find_child(item, &name.to_string_lossy());
+                }
+                _ => {}
+            }
+            if item == 0 {
+                return 0;
+            }
+        }
+        item
+    }
+
+    /// Brings both panes up to date after `from` was renamed to `to`.
+    fn after_rename(&self, from: &Path, to: &Path) {
+        // Rename the folder in the tree, if it's there, and keep its siblings in order.
+        let item = self.find_tree_item(from);
+        if item != 0 {
+            let mut text = wide(
+                &to.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+            tv.mask = TVIF_TEXT;
+            tv.hItem = item;
+            tv.pszText = text.as_mut_ptr();
+            send(self.tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
+            send(
+                self.tree,
+                TVM_SORTCHILDREN,
+                0,
+                tree_next(self.tree, TVGN_PARENT, item),
+            );
+        }
+        // Paths that ran through the renamed folder now run through its new name.
+        let moved = |p: &PathBuf| match p.strip_prefix(from) {
+            Ok(rest) => to.join(rest),
+            Err(_) => p.clone(),
+        };
+        for list in [&self.back, &self.forward] {
+            let updated: Vec<PathBuf> = list.borrow().iter().map(moved).collect();
+            *list.borrow_mut() = updated;
+        }
+        let current = moved(&self.current.borrow());
+        self.show_folder(current);
+        notify_changed(to.parent().unwrap_or(to));
+
+        // Select the renamed item in the list, if it's in the folder being shown.
+        let index = self
+            .entries
+            .borrow()
+            .iter()
+            .position(|e| Some(e.name.as_str()) == to.file_name().and_then(|n| n.to_str()));
+        if let Some(index) = index {
+            let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+            item.state = LVIS_SELECTED | LVIS_FOCUSED;
+            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            send(
+                self.list,
+                LVM_SETITEMSTATE,
+                index,
+                &item as *const _ as isize,
+            );
+            send(self.list, LVM_ENSUREVISIBLE, index, 0);
+        }
+    }
+
+    // ---- Copy, cut and paste ----
+
+    /// Paths to copy or cut: the selected list items, or a folder in the tree.
+    fn paths_for_clipboard(&self, target: Target) -> Vec<PathBuf> {
+        match target {
+            Target::Tree(item) if self.can_delete(target) => vec![tree_item_path(self.tree, item)],
+            Target::Item(_) if self.can_delete(target) => self.selected_list_paths(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn copy(&self, target: Target, cut: bool) {
+        let paths = self.paths_for_clipboard(target);
+        if !paths.is_empty() {
+            unsafe { clipboard_put_files(self.main, &paths, cut) };
+            self.set_cut(if cut { paths } else { Vec::new() });
+        }
+    }
+
+    /// Escape after a cut: un-fade the items and take them off the clipboard.
+    fn cancel_cut(&self) {
+        self.set_cut(Vec::new());
+        if unsafe { GetClipboardOwner() } == self.main {
+            unsafe { clipboard_clear(self.main) };
+        }
+    }
+
+    fn is_cut(&self, path: &Path) -> bool {
+        self.cut
+            .borrow()
+            .iter()
+            .any(|c| recycle::same_path(c, path))
+    }
+
+    /// Changes which items show as cut (faded), in both panes.
+    fn set_cut(&self, paths: Vec<PathBuf>) {
+        let old = std::mem::replace(&mut *self.cut.borrow_mut(), paths);
+        for path in &old {
+            let item = self.find_tree_item(path);
+            if item != 0 {
+                let hidden = tree_item(self.tree, item).1 != 0;
+                tree_set_faded(self.tree, item, hidden);
+            }
+        }
+        let new = self.cut.borrow().clone();
+        for path in &new {
+            let item = self.find_tree_item(path);
+            if item != 0 {
+                tree_set_faded(self.tree, item, true);
+            }
+        }
+        unsafe { InvalidateRect(self.list, null(), 0) };
+    }
+
+    /// The folder a paste goes into: a drive or folder in the tree, a folder in the list,
+    /// or the folder being shown.
+    fn paste_destination(&self, target: Target) -> Option<PathBuf> {
+        match target {
+            Target::Item(index) => {
+                let entries = self.entries.borrow();
+                let entry = entries.get(index as usize).filter(|e| e.is_dir)?;
+                Some(self.current.borrow().join(&entry.name))
+            }
+            Target::Tree(_) | Target::Quick(_) | Target::CurrentFolder => self.folder_of(target),
+        }
+    }
+
+    /// Pastes files from the clipboard (copied or cut here or in Explorer) into `folder`.
+    /// Nothing is overwritten: a name that's taken gets " - Copy" added, as in Explorer.
+    fn paste(&self, folder: &Path) {
+        let Some((sources, cut)) = (unsafe { clipboard_get_files(self.main) }) else {
+            return;
+        };
+        if self.transfer(sources, folder, cut) && cut {
+            // Like Explorer, a cut can be pasted once.
+            unsafe { clipboard_clear(self.main) };
+            self.set_cut(Vec::new());
+        }
+    }
+
+    /// Copies or moves files into `folder` (for paste and drop), and records it for Undo.
+    /// Nothing is overwritten: a name that's taken gets " - Copy" added, as in Explorer.
+    /// Returns false if there was nothing to do.
+    fn transfer(&self, sources: Vec<PathBuf>, folder: &Path, cut: bool) -> bool {
+        let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for source in sources {
+            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            // Cutting and pasting into the same folder changes nothing.
+            if cut && source.parent() == Some(folder) {
+                continue;
+            }
+            let dest = fs_model::unique_destination(folder, &name, source.is_dir(), |p| {
+                p.exists() || items.iter().any(|(_, to)| to == p)
+            });
+            items.push((source, dest));
+        }
+        if items.is_empty() {
+            return false;
+        }
+        if let Some(action) = self.carry_out(items, cut) {
+            self.history.borrow_mut().did(action);
+        }
+        true
+    }
+
+    /// Copies or moves items, each given as (where it is, where it goes), and updates the
+    /// panes. Returns what really happened, so Undo can reverse it.
+    fn carry_out(&self, mut items: Vec<(PathBuf, PathBuf)>, cut: bool) -> Option<UndoAction> {
+        if items.is_empty() {
+            return None;
+        }
+        let func = if cut { FO_MOVE } else { FO_COPY };
+        let (from, to): (Vec<_>, Vec<_>) = items.iter().cloned().unzip();
+        self.shell_op(func, &from, Some(&to), FOF_MULTIDESTFILES | FOF_ALLOWUNDO);
+
+        let parent = |path: &PathBuf| path.parent().map(Path::to_path_buf);
+        let mut changed: Vec<PathBuf> = to.iter().filter_map(parent).collect();
+        items.retain(|(was, now)| now.exists() && !(cut && was.exists()));
+        if cut {
+            changed.extend(items.iter().filter_map(|(was, _)| parent(was)));
+            self.folders_changed(changed, &items);
+        } else {
+            self.folders_changed(changed, &[]);
+        }
+        if items.is_empty() {
+            None
+        } else if cut {
+            Some(UndoAction::Move { moves: items })
+        } else {
+            Some(UndoAction::Copy { copies: items })
+        }
+    }
+
+    /// Updates the panes after files were added to or taken from `folders`. If the folder
+    /// being shown was itself moved (`moved` holds old and new paths), follows it.
+    fn folders_changed(&self, mut folders: Vec<PathBuf>, moved: &[(PathBuf, PathBuf)]) {
+        let mut unique: Vec<PathBuf> = Vec::new();
+        for folder in folders.drain(..) {
+            if !unique.iter().any(|f| recycle::same_path(f, &folder)) {
+                unique.push(folder);
+            }
+        }
+        let folders = unique;
+        let mut left = Vec::new();
+        for folder in &folders {
+            notify_changed(folder);
+            if !self.folder_changed(folder) {
+                left.push(folder.clone());
+            }
+        }
+        let current = self.current.borrow().clone();
+        let new_place = moved.iter().find_map(|(was, now)| {
+            let rest = current.strip_prefix(was).ok()?;
+            Some(now.join(rest))
+        });
+        if let Some(new_place) = new_place {
+            self.go_to(&new_place);
+        }
+        // Branches that held the selected folder can be re-read once it has moved.
+        for folder in left {
+            if !self.current.borrow().starts_with(&folder) {
+                self.folder_changed(&folder);
+            }
+        }
+    }
+
+    /// Ctrl+A: in the tree or list, selects everything in the list and moves the keyboard
+    /// there, as Explorer does. In the address bar or a name being edited, selects all the
+    /// text instead.
+    fn select_all(&self) {
+        let focus = unsafe { GetFocus() };
+        if [self.tree, self.list, self.quick, self.main].contains(&focus) {
+            self.mark_selected(usize::MAX, true);
+            unsafe { SetFocus(self.list) };
+        } else if !focus.is_null() {
+            let parent = unsafe { GetParent(focus) };
+            if focus == self.address || parent == self.tree || parent == self.list {
+                send(focus, EM_SETSEL, 0, -1);
+            }
+        }
+    }
+
+    /// Selects or unselects an item in the list, or every item if `index` is `usize::MAX`.
+    fn mark_selected(&self, index: usize, selected: bool) {
+        let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+        item.state = if selected { LVIS_SELECTED } else { 0 };
+        item.stateMask = LVIS_SELECTED;
+        send(
+            self.list,
+            LVM_SETITEMSTATE,
+            index,
+            &item as *const _ as isize,
+        );
+    }
+
+    fn select_none(&self) {
+        self.mark_selected(usize::MAX, false);
+    }
+
+    /// Selects the items that aren't selected, and only those.
+    fn invert_selection(&self) {
+        let count = self.entries.borrow().len();
+        let selected = |index| {
+            let state = send(self.list, LVM_GETITEMSTATE, index, LVIS_SELECTED as isize);
+            state as u32 & LVIS_SELECTED != 0
+        };
+        let unselected: Vec<usize> = (0..count).filter(|&index| !selected(index)).collect();
+        // Marking them all is one step for the list, so change the smaller part one by one.
+        if unselected.len() <= count / 2 {
+            self.mark_selected(usize::MAX, false);
+            for index in unselected {
+                self.mark_selected(index, true);
+            }
+        } else {
+            let was_selected: Vec<usize> = (0..count).filter(|&index| selected(index)).collect();
+            self.mark_selected(usize::MAX, true);
+            for index in was_selected {
+                self.mark_selected(index, false);
+            }
+        }
+    }
+
+    /// "Copy as path": puts the paths of the selected items (or the tree's folder, or the
+    /// folder being shown) on the clipboard as text, quoted, one per line, as Explorer does.
+    fn copy_as_path(&self, target: Target) {
+        let paths = match target {
+            Target::Item(_) => self.selected_list_paths(),
+            _ => self.target_path(target).into_iter().collect(),
+        };
+        if !paths.is_empty() {
+            let text = fs_model::copy_as_path_text(&paths);
+            unsafe { clipboard_put_text(self.main, &text) };
+        }
+    }
+
+    /// Ctrl+C, Ctrl+X and Ctrl+V while the tree or the list has the keyboard.
+    fn clipboard_key(&self, key: u8) -> bool {
+        let focus = unsafe { GetFocus() };
+        if ![self.tree, self.list, self.quick].contains(&focus) {
+            return false;
+        }
+        match key {
+            // Ctrl+Shift+C: Copy as path, as in Windows 11's Explorer.
+            b'C' if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 => {
+                if let Some(target) = self.focused_target() {
+                    self.copy_as_path(target);
+                }
+            }
+            b'C' | b'X' => {
+                if let Some(target) = self.focused_target() {
+                    self.copy(target, key == b'X');
+                }
+            }
+            b'V' => {
+                // In the list, paste into the folder being shown, as Explorer does.
+                let target = if focus == self.list {
+                    Target::CurrentFolder
+                } else {
+                    self.focused_target().unwrap_or(Target::CurrentFolder)
+                };
+                if let Some(folder) = self.paste_destination(target) {
+                    self.paste(&folder);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Undo Delete: puts back items deleted to the Recycle Bin. Returns those it put back.
+    fn restore_deleted(&self, paths: &[PathBuf], since: u64) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut bins: Vec<PathBuf> = paths.iter().filter_map(|p| recycle::bin_for(p)).collect();
+        bins.dedup();
+        for bin in &bins {
+            found.extend(recycle::find(bin, paths, since));
+        }
+
+        let mut restored = Vec::new();
+        let mut problems = Vec::new();
+        for path in paths {
+            match found
+                .iter()
+                .find(|item| recycle::same_path(&item.original, path))
+            {
+                Some(item) => match recycle::restore(item) {
+                    Ok(()) => {
+                        notify_changed(path.parent().unwrap_or(path));
+                        restored.push(path.clone());
+                    }
+                    Err(err) => problems.push(format!("{}: {err}", path.display())),
+                },
+                None => problems.push(format!(
+                    "{}: not in the Recycle Bin any more",
+                    path.display()
+                )),
+            }
+        }
+        for bin in &bins {
+            notify_changed(bin);
+        }
+        self.refresh();
+        if !problems.is_empty() {
+            let text = wide(&format!(
+                "Some items couldn't be restored:\n\n{}",
+                problems.join("\n")
+            ));
+            unsafe {
+                MessageBoxW(
+                    self.main,
+                    text.as_ptr(),
+                    w!("Undo Delete"),
+                    MB_OK | MB_ICONWARNING,
+                )
+            };
+        }
+        restored
+    }
+
+    /// Opens the standard Windows Properties window for a file, folder or drive. For "This
+    /// PC", as in Explorer, opens the page about the computer in Windows' Settings.
+    fn show_properties(&self, target: Target) {
+        if self.is_this_pc(target) {
+            unsafe {
+                ShellExecuteW(
+                    self.main,
+                    w!("open"),
+                    w!("ms-settings:about"),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            return;
+        }
+        if let Some(path) = self.target_path(target) {
+            let path = wide_path(&path);
+            unsafe { SHObjectProperties(self.main, SHOP_FILEPATH as u32, path.as_ptr(), null()) };
+        }
+    }
+
+    /// Handles WM_CONTEXTMENU from the tree or the list. `x`/`y` are screen coordinates,
+    /// or -1 when the menu was asked for from the keyboard (menu key or Shift+F10).
+    fn context_menu(&self, control: HWND, x: i32, y: i32) {
+        let from_keyboard = x == -1 && y == -1;
+        if !from_keyboard && self.on_column_headings(control, x, y) {
+            self.columns_menu(x, y);
+            return;
+        }
+        let mut quick_item: HTREEITEM = 0;
+        let target = if control == self.tree {
+            let item = if from_keyboard {
+                self.selected_tree_item()
+            } else {
+                self.tree_item_at(self.tree, POINT { x, y })
+            };
+            if item == 0 {
+                return;
+            }
+            Target::Tree(item)
+        } else if control == self.quick {
+            quick_item = if from_keyboard {
+                tree_next(self.quick, TVGN_CARET, 0)
+            } else {
+                self.tree_item_at(self.quick, POINT { x, y })
+            };
+            let Some(target) = self.quick_target(quick_item) else {
+                return;
+            };
+            target
+        } else if control == self.list {
+            self.list_target()
+        } else {
+            return;
+        };
+        let is_this_pc = self.is_this_pc(target);
+        if self.target_path(target).is_none() && !is_this_pc {
+            return;
+        }
+
+        let mut pt = POINT { x, y };
+        if from_keyboard {
+            // Put the menu at the item the keyboard is on.
+            let mut rc: RECT = unsafe { std::mem::zeroed() };
+            match target {
+                Target::Tree(item) => {
+                    // TVM_GETITEMRECT takes the item in the RECT it fills.
+                    unsafe { *(&mut rc as *mut RECT as *mut HTREEITEM) = item };
+                    send(self.tree, TVM_GETITEMRECT, 1, &mut rc as *mut _ as isize);
+                }
+                Target::Item(index) => {
+                    rc.left = LVIR_BOUNDS as i32;
+                    send(
+                        self.list,
+                        LVM_GETITEMRECT,
+                        index as usize,
+                        &mut rc as *mut _ as isize,
+                    );
+                }
+                Target::Quick(_) => {
+                    unsafe { *(&mut rc as *mut RECT as *mut HTREEITEM) = quick_item };
+                    send(self.quick, TVM_GETITEMRECT, 1, &mut rc as *mut _ as isize);
+                }
+                Target::CurrentFolder => {}
+            }
+            pt = POINT {
+                x: rc.left + self.px(24.0),
+                y: rc.bottom,
+            };
+            unsafe { ClientToScreen(control, &mut pt) };
+        }
+
+        // In the tree, show which item the menu is for without moving the selection.
+        if let Target::Tree(item) = target {
+            send(self.tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, item);
+        }
+        if quick_item != 0 {
+            let highlight = TVGN_DROPHILITE as usize;
+            send(self.quick, TVM_SELECTITEM, highlight, quick_item);
+        }
+        let pin_choice = self.pin_choice(target);
+        let command = unsafe {
+            let menu = CreatePopupMenu();
+            if !matches!(target, Target::CurrentFolder) {
+                AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, w!("&Open"));
+                SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
+                if is_this_pc || self.folder_of(target).is_some() {
+                    AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        MENU_NEW_WINDOW as usize,
+                        w!("Open in new &window"),
+                    );
+                }
+                if let Some(choice) = &pin_choice {
+                    let text = match choice {
+                        PinChoice::Pin(_) => w!("Pin to &Quick access"),
+                        PinChoice::Unpin(_) => w!("Unpin from &Quick access"),
+                    };
+                    AppendMenuW(menu, MF_STRING, MENU_PIN as usize, text);
+                }
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            if self.can_delete(target) {
+                AppendMenuW(menu, MF_STRING, MENU_CUT as usize, w!("Cu&t\tCtrl+X"));
+                AppendMenuW(menu, MF_STRING, MENU_COPY as usize, w!("&Copy\tCtrl+C"));
+            }
+            if !is_this_pc {
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_COPY_PATH as usize,
+                    w!("Copy &as path\tCtrl+Shift+C"),
+                );
+            }
+            if self.paste_destination(target).is_some() {
+                let can_paste = IsClipboardFormatAvailable(CF_HDROP as u32) != 0;
+                let flags = if can_paste {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                AppendMenuW(menu, flags, MENU_PASTE as usize, w!("&Paste\tCtrl+V"));
+            }
+            if !is_this_pc {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            if self.can_delete(target) {
+                AppendMenuW(menu, MF_STRING, MENU_DELETE as usize, w!("&Delete"));
+                AppendMenuW(menu, MF_STRING, MENU_RENAME as usize, w!("Rena&me\tF2"));
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            if let Some(last) = self.history.borrow().last_done() {
+                AppendMenuW(menu, MF_STRING, MENU_UNDO as usize, last.menu_text());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            AppendMenuW(menu, MF_STRING, MENU_PROPERTIES as usize, w!("P&roperties"));
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                self.main,
+                null(),
+            );
+            DestroyMenu(menu);
+            command
+        };
+        if let Target::Tree(_) = target {
+            send(self.tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
+        }
+        if quick_item != 0 {
+            send(self.quick, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
+        }
+
+        match (command, target) {
+            (MENU_OPEN, Target::Tree(item)) => self.select_tree_item(item),
+            (MENU_OPEN, Target::Item(index)) => self.activate(index),
+            (MENU_OPEN, Target::Quick(index)) => self.open_quick_link(index),
+            (MENU_PIN, _) => {
+                if let Some(choice) = pin_choice {
+                    self.change_pins(choice);
+                }
+            }
+            (MENU_NEW_WINDOW, _) => self.open_in_new_window(target),
+            (MENU_PROPERTIES, _) => self.show_properties(target),
+            (MENU_DELETE, _) => self.delete(target),
+            (MENU_UNDO, _) => self.undo(),
+            (MENU_CUT, _) => self.copy(target, true),
+            (MENU_COPY, _) => self.copy(target, false),
+            (MENU_RENAME, _) => self.start_rename(target),
+            (MENU_COPY_PATH, _) => self.copy_as_path(target),
+            (MENU_PASTE, _) => {
+                if let Some(folder) = self.paste_destination(target) {
+                    self.paste(&folder);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Drag and drop ----
+
+    /// A drag started on the tree or list: drags the selected items (or the tree's folder)
+    /// with the shell's own data object, so they can be dropped here or in other apps.
+    fn begin_drag(&self, target: Target) {
+        let paths = self.paths_for_clipboard(target);
+        if paths.is_empty() {
+            return;
+        }
+        let data = dnd::data_object_for(&paths);
+        if data.is_null() {
+            return;
+        }
+        dnd::drag(self.main, data);
+        unsafe { dnd::release(data) };
+        // A drop on another app (Explorer, say) may move or delete the items, maybe in the
+        // background: look now and again in a moment.
+        *self.dragged_out.borrow_mut() = paths;
+        self.after_drag_out();
+        unsafe { SetTimer(self.main, TIMER_AFTER_DRAG, 1500, None) };
+    }
+
+    /// Updates the panes if items dragged out of the window are no longer where they were.
+    fn after_drag_out(&self) {
+        let gone: Vec<PathBuf> = self
+            .dragged_out
+            .borrow()
+            .iter()
+            .filter(|p| !p.exists())
+            .cloned()
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        self.dragged_out.borrow_mut().retain(|p| p.exists());
+        let folders = gone
+            .iter()
+            .filter_map(|p| p.parent())
+            .map(Path::to_path_buf)
+            .collect();
+        self.folders_changed(folders, &[]);
+    }
+
+    /// The folder a drop at `point` (screen coordinates) on `pane` would go into, and the
+    /// item to highlight: a folder under the mouse, or in the list, the folder being shown.
+    fn drop_folder_at(&self, pane: HWND, point: POINT) -> (Option<PathBuf>, (HWND, isize)) {
+        let none = (null_mut(), -1);
+        let mut client = point;
+        unsafe { ScreenToClient(pane, &mut client) };
+        if pane == self.tree {
+            let mut hit = TVHITTESTINFO {
+                pt: client,
+                flags: 0,
+                hItem: 0,
+            };
+            let item = send(self.tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize);
+            if item != 0 && hit.flags & TVHT_ONITEM != 0 {
+                return (Some(tree_item_path(self.tree, item)), (self.tree, item));
+            }
+            return (None, none);
+        }
+        let mut hit: LVHITTESTINFO = unsafe { std::mem::zeroed() };
+        hit.pt = client;
+        let index = send(self.list, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
+        if index >= 0 && hit.flags & LVHT_ONITEM != 0 {
+            let entries = self.entries.borrow();
+            if let Some(entry) = entries.get(index as usize).filter(|e| e.is_dir) {
+                let folder = self.current.borrow().join(&entry.name);
+                return (Some(folder), (self.list, index));
+            }
+        }
+        let current = self.current.borrow().clone();
+        ((!current.as_os_str().is_empty()).then_some(current), none)
+    }
+
+    /// Highlights the folder a drop would go into, as Explorer does.
+    fn set_drop_highlight(&self, new: (HWND, isize)) {
+        let old = self.drop_highlight.replace(new);
+        if old == new {
+            return;
+        }
+        self.drop_image.show(false);
+        for (pane, item) in [old, new] {
+            if pane == self.list {
+                send(self.list, LVM_REDRAWITEMS, item as usize, item);
+            }
+        }
+        let tree_item = if new.0 == self.tree { new.1 } else { 0 };
+        if old.0 == self.tree || tree_item != 0 {
+            send(
+                self.tree,
+                TVM_SELECTITEM,
+                TVGN_DROPHILITE as usize,
+                tree_item,
+            );
+        }
+        unsafe {
+            UpdateWindow(self.list);
+            UpdateWindow(self.tree);
+        }
+        self.drop_image.show(true);
+    }
+
+    /// While dragging near an edge a pane can scroll past, scrolls it; while resting on a
+    /// closed folder in the tree for a moment, opens it.
+    fn drag_assist(&self, pane: HWND, point: POINT, highlight: (HWND, isize)) {
+        let now = Instant::now();
+        let mut client = point;
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            ScreenToClient(pane, &mut client);
+            GetClientRect(pane, &mut rect);
+        }
+        let edge = if pane == self.list {
+            self.list_row()
+        } else {
+            self.tree_row()
+        };
+        // The list view scrolls sideways.
+        let sideways = pane == self.list && self.view.get() == View::List;
+        let (position, end, scroll) = if sideways {
+            (client.x, rect.right, WM_HSCROLL)
+        } else {
+            (client.y, rect.bottom, WM_VSCROLL)
+        };
+        let direction = if position < edge {
+            Some(SB_LINEUP)
+        } else if position > end - edge {
+            Some(SB_LINEDOWN)
+        } else {
+            None
+        };
+        let due = |since: Option<Instant>, wait: u64| {
+            since.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(wait))
+        };
+        if let Some(direction) = direction
+            && due(self.drop_scrolled.get(), 100)
+        {
+            self.drop_scrolled.set(Some(now));
+            self.drop_image.show(false);
+            send(pane, scroll, direction as usize, 0);
+            unsafe { UpdateWindow(pane) };
+            self.drop_image.show(true);
+        }
+
+        let item = if highlight.0 == self.tree {
+            highlight.1
+        } else {
+            0
+        };
+        let (hovered, since) = self.drop_hover.get();
+        if item != hovered {
+            self.drop_hover.set((item, Some(now)));
+        } else if item != 0 && since.is_some() && due(since, 1000) {
+            self.drop_hover.set((item, None));
+            let state = send(
+                self.tree,
+                TVM_GETITEMSTATE,
+                item as usize,
+                TVIS_EXPANDED as isize,
+            );
+            if state as u32 & TVIS_EXPANDED == 0 {
+                self.drop_image.show(false);
+                send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
+                unsafe { UpdateWindow(self.tree) };
+                self.drop_image.show(true);
+            }
+        }
+    }
+
+    /// Where the dragged files would go at `point`, and whether they'd be copied or moved.
+    fn drop_plan(
+        &self,
+        pane: HWND,
+        keys: u32,
+        point: POINT,
+        allowed: DROPEFFECT,
+    ) -> (Option<PathBuf>, DropAction, (HWND, isize)) {
+        let (folder, highlight) = self.drop_folder_at(pane, point);
+        let ctrl = keys & dnd::MK_CONTROL != 0;
+        let shift = keys & dnd::MK_SHIFT != 0;
+        let mut action = folder.as_deref().map_or(DropAction::None, |folder| {
+            fs_model::drop_action(&self.drop_files.borrow(), folder, ctrl, shift)
+        });
+        // Some apps' items can only be copied: then a plain drag copies.
+        if action == DropAction::Move && allowed & DROPEFFECT_MOVE == 0 && !shift {
+            action = DropAction::Copy;
+        }
+        let effect = drop_effect(action);
+        if effect & allowed == 0 {
+            action = DropAction::None;
+        }
+        let highlight = if action == DropAction::None {
+            (null_mut(), -1)
+        } else {
+            highlight
+        };
+        (folder, action, highlight)
+    }
+
+    /// Puts "Move to Documents" or "Copy to Documents" under the drag picture, as Explorer
+    /// does. It is set again on every move of the mouse, as in Microsoft's own sample:
+    /// the shell can drop the text (after the drag has been over other windows, say), and
+    /// setting it once on the way back in doesn't always bring it back.
+    fn set_drop_text(&self, action: DropAction, folder: Option<&Path>) {
+        let folder = folder.map(Path::to_path_buf).unwrap_or_default();
+        let key = (action, folder);
+        let changed = *self.drop_text.borrow() != key;
+        let (image, message) = match action {
+            DropAction::Copy => (dnd::DROPIMAGE_COPY, "Copy to %1"),
+            DropAction::Move => (dnd::DROPIMAGE_MOVE, "Move to %1"),
+            DropAction::None => (dnd::DROPIMAGE_NONE, ""),
+        };
+        if changed {
+            let insert = if action == DropAction::None {
+                String::new()
+            } else {
+                display_name(&key.1)
+            };
+            *self.drop_insert.borrow_mut() = insert;
+            *self.drop_text.borrow_mut() = key;
+        }
+        let insert = self.drop_insert.borrow();
+        dnd::set_drop_description(self.drop_data.get(), image, message, &insert, changed);
+    }
+
+    /// Takes the text off the drag picture when it leaves us, for the next window to set.
+    fn clear_drop_text(&self) {
+        dnd::set_drop_description(self.drop_data.get(), dnd::DROPIMAGE_INVALID, "", "", true);
+        self.drop_data.set(null_mut());
+        *self.drop_text.borrow_mut() = (DropAction::None, PathBuf::new());
+    }
+
+    fn drop_event(&self, pane: HWND, event: DropEvent) -> DROPEFFECT {
+        match event {
+            DropEvent::Enter {
+                data,
+                keys,
+                point,
+                allowed,
+            } => {
+                *self.drop_files.borrow_mut() = unsafe { dnd::dropped_files(data) };
+                self.drop_hover.set((0, None));
+                self.drop_data.set(data);
+                // Unset, so the first text is always sent.
+                *self.drop_text.borrow_mut() = (DropAction::None, PathBuf::from("?"));
+                let (folder, action, highlight) = self.drop_plan(pane, keys, point, allowed);
+                let effect = drop_effect(action);
+                self.set_drop_text(action, folder.as_deref());
+                self.drop_image.enter(pane, data, point, effect);
+                // Only once the helper has the picture: highlighting hides and re-shows the
+                // picture (IDropTargetHelper::Show), and doing that before DragEnter left it
+                // without its text when a drag came back into the window over a folder.
+                self.set_drop_highlight(highlight);
+                effect
+            }
+            DropEvent::Over {
+                keys,
+                point,
+                allowed,
+            } => {
+                let (folder, action, highlight) = self.drop_plan(pane, keys, point, allowed);
+                self.set_drop_text(action, folder.as_deref());
+                self.set_drop_highlight(highlight);
+                self.drag_assist(pane, point, self.drop_folder_at(pane, point).1);
+                let effect = drop_effect(action);
+                self.drop_image.over(point, effect);
+                effect
+            }
+            DropEvent::Leave => {
+                self.set_drop_highlight((null_mut(), -1));
+                self.clear_drop_text();
+                self.drop_image.leave();
+                self.drop_files.borrow_mut().clear();
+                DROPEFFECT_NONE
+            }
+            DropEvent::Drop {
+                data,
+                keys,
+                point,
+                allowed,
+            } => {
+                let (folder, action, _) = self.drop_plan(pane, keys, point, allowed);
+                self.set_drop_highlight((null_mut(), -1));
+                self.clear_drop_text();
+                self.drop_image.drop(data, point, drop_effect(action));
+                let files = std::mem::take(&mut *self.drop_files.borrow_mut());
+                match (folder, action) {
+                    (Some(folder), DropAction::Copy) => {
+                        self.transfer(files, &folder, false);
+                        DROPEFFECT_COPY
+                    }
+                    (Some(folder), DropAction::Move) => {
+                        self.transfer(files, &folder, true);
+                        // The move is done here, so the app the files came from must not
+                        // delete them itself (an "optimised move").
+                        DROPEFFECT_NONE
+                    }
+                    _ => DROPEFFECT_NONE,
+                }
+            }
+        }
+    }
+
+    // ---- Messages ----
+
+    fn on_notify(&self, hdr: *const NMHDR) -> Option<isize> {
+        let (from, code) = unsafe { ((*hdr).idFrom, (*hdr).code) };
+        match (from, code) {
+            (ID_TREE, TVN_ITEMEXPANDINGW) => {
+                let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
+                if nm.action & TVE_EXPAND != 0 {
+                    self.fill_branch(nm.itemNew.hItem);
+                }
+                Some(0)
+            }
+            (ID_QUICK, NM_CUSTOMDRAW) => {
+                let draw = unsafe { &*(hdr as *const NMTVCUSTOMDRAW) };
+                Some(match draw.nmcd.dwDrawStage {
+                    CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as isize,
+                    CDDS_ITEMPREPAINT => CDRF_NOTIFYPOSTPAINT as isize,
+                    CDDS_ITEMPOSTPAINT => {
+                        self.paint_pin(draw);
+                        0
+                    }
+                    _ => 0,
+                })
+            }
+            // One click opens a link. It is posted, for when the panel is done with the click.
+            (ID_QUICK, NM_CLICK | NM_RETURN) => {
+                let item = if code == NM_RETURN {
+                    tree_next(self.quick, TVGN_CARET, 0)
+                } else {
+                    let mut point = POINT { x: 0, y: 0 };
+                    unsafe { GetCursorPos(&mut point) };
+                    self.tree_item_at(self.quick, point)
+                };
+                if let Some(Target::Quick(index)) = self.quick_target(item) {
+                    unsafe { PostMessageW(self.main, WM_QUICK_OPEN, index, 0) };
+                }
+                // For Enter, 1 stops the beep.
+                Some((code == NM_RETURN) as isize)
+            }
+            (ID_QUICK, TVN_KEYDOWN) => {
+                match unsafe { (*(hdr as *const NMLVKEYDOWN)).wVKey } {
+                    VK_BACK => self.go_up(),
+                    VK_F5 => {
+                        self.read_quick_links();
+                        self.refresh();
+                    }
+                    _ => {}
+                }
+                Some(0)
+            }
+            // Highlighting the row under the mouse also gives it a hand cursor, as if it were
+            // a link. Explorer keeps the arrow. (A name being edited has its own cursor.)
+            (ID_TREE | ID_QUICK, NM_SETCURSOR) => {
+                if send(self.tree, TVM_GETEDITCONTROL, 0, 0) != 0 {
+                    return Some(0);
+                }
+                unsafe { SetCursor(LoadCursorW(null_mut(), IDC_ARROW)) };
+                Some(1)
+            }
+            // A tree with nothing selected selects its first visible item when it gets the
+            // keyboard, which would show that folder. Refuse it: only clicks, keys and the
+            // app itself select. (At the start nothing is shown yet, and it may.)
+            (ID_TREE | ID_QUICK, TVN_SELCHANGINGW) => {
+                let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
+                let unasked = nm.itemOld.hItem == 0
+                    && !matches!(nm.action, TVC_BYMOUSE | TVC_BYKEYBOARD)
+                    && !self.selecting.get()
+                    && (from == ID_QUICK || !self.current.borrow().as_os_str().is_empty());
+                Some(unasked as isize)
+            }
+            (ID_TREE, TVN_SELCHANGEDW) => {
+                if self.quiet_select.get() {
+                    return Some(0);
+                }
+                let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
+                let path = tree_item_path(self.tree, nm.itemNew.hItem);
+                self.record_history(&path);
+                self.show_folder(path);
+                self.update_buttons();
+                Some(0)
+            }
+            (ID_TREE, TVN_KEYDOWN) | (ID_LIST, LVN_KEYDOWN) => {
+                // NMTVKEYDOWN and NMLVKEYDOWN have the same layout.
+                let key = unsafe { (*(hdr as *const NMLVKEYDOWN)).wVKey };
+                match key {
+                    VK_BACK => self.go_up(),
+                    VK_F5 => self.refresh(),
+                    VK_F2 => {
+                        let target = if from == ID_TREE {
+                            Target::Tree(self.selected_tree_item())
+                        } else {
+                            self.list_target()
+                        };
+                        self.start_rename(target);
+                    }
+                    VK_DELETE => {
+                        let target = if from == ID_TREE {
+                            Target::Tree(self.selected_tree_item())
+                        } else {
+                            self.list_target()
+                        };
+                        if self.can_delete(target) {
+                            self.delete(target);
+                        }
+                    }
+                    _ => {}
+                }
+                Some(0)
+            }
+            (ID_LIST, LVN_GETDISPINFOW) => {
+                let nm = unsafe { &mut *(hdr as *mut NMLVDISPINFOW) };
+                self.cell(&mut nm.item);
+                Some(0)
+            }
+            (ID_LIST, NM_CUSTOMDRAW) => {
+                let draw = unsafe { &(*(hdr as *const NMLVCUSTOMDRAW)).nmcd };
+                let view = self.view.get();
+                let index = draw.dwItemSpec as i32;
+                if draw.dwDrawStage == CDDS_PREPAINT
+                    && view == View::Content
+                    && self.content_width().is_some()
+                {
+                    // A scroll bar can go without the list telling anyone. Not now, as the
+                    // list is in the middle of drawing.
+                    unsafe { PostMessageW(self.main, WM_FIT_CONTENT, 0, 0) };
+                }
+                Some(match draw.dwDrawStage {
+                    CDDS_PREPAINT if view.picture_size().is_some() => CDRF_NOTIFYITEMDRAW,
+                    CDDS_ITEMPREPAINT if matches!(view, View::Tiles | View::Content) => {
+                        self.paint_item(draw);
+                        CDRF_SKIPDEFAULT
+                    }
+                    CDDS_ITEMPREPAINT => CDRF_NOTIFYPOSTPAINT,
+                    CDDS_ITEMPOSTPAINT => {
+                        self.paint_picture(draw.hdc, index, self.item_rect(index, LVIR_ICON));
+                        CDRF_DODEFAULT
+                    }
+                    _ => CDRF_DODEFAULT,
+                } as isize)
+            }
+            (_, TBN_DROPDOWN) => {
+                match unsafe { (*(hdr as *const NMTOOLBARW)).iItem } {
+                    CMD_VIEW => self.view_menu(),
+                    CMD_MORE => self.more_menu(),
+                    _ => self.sort_menu(),
+                }
+                Some(TBDDRET_DEFAULT as isize)
+            }
+            (_, NM_CUSTOMDRAW) if unsafe { (*hdr).hwndFrom } == self.command_bar => {
+                let draw = unsafe { &(*(hdr as *const NMTBCUSTOMDRAW)).nmcd };
+                let button = match draw.dwItemSpec as i32 {
+                    CMD_SORT => Some((w!("\u{E8CB}"), SORT_TEXT)),
+                    CMD_VIEW => Some((w!("\u{E8FD}"), VIEW_TEXT)),
+                    _ => None,
+                };
+                Some(match (draw.dwDrawStage, button) {
+                    (CDDS_PREPAINT, _) => CDRF_NOTIFYITEMDRAW,
+                    (CDDS_ITEMPREPAINT, Some(_)) => CDRF_NOTIFYPOSTPAINT,
+                    (CDDS_ITEMPOSTPAINT, Some((glyph, text))) => {
+                        self.paint_drop_button(draw, glyph, text);
+                        CDRF_DODEFAULT
+                    }
+                    _ => CDRF_DODEFAULT,
+                } as isize)
+            }
+            (_, TTN_GETDISPINFOW) => {
+                // Tooltips for the buttons, which are identified by command.
+                let nm = unsafe { &mut *(hdr as *mut NMTTDISPINFOW) };
+                let tip = match from as i32 {
+                    CMD_BACK => w!("Back (Alt+Left Arrow)"),
+                    CMD_FORWARD => w!("Forward (Alt+Right Arrow)"),
+                    CMD_UP => w!("Up to parent folder (Alt+Up Arrow)"),
+                    CMD_REFRESH => w!("Refresh (F5)"),
+                    CMD_OPTIONS => w!("Options"),
+                    CMD_CUT => w!("Cut (Ctrl+X)"),
+                    CMD_COPY => w!("Copy (Ctrl+C)"),
+                    CMD_PASTE => w!("Paste (Ctrl+V)"),
+                    CMD_RENAME => w!("Rename (F2)"),
+                    CMD_DELETE => w!("Delete (Delete)"),
+                    CMD_MORE => w!("See more"),
+                    _ => return None,
+                };
+                nm.lpszText = tip as *mut u16;
+                Some(0)
+            }
+            // Renaming in place: Windows shows an edit box over the name.
+            (ID_TREE, TVN_BEGINLABELEDITW) => {
+                let nm = unsafe { &*(hdr as *const NMTVDISPINFOW) };
+                // Drives can't be renamed here; returning 1 cancels the edit.
+                Some(!self.can_delete(Target::Tree(nm.item.hItem)) as isize)
+            }
+            (ID_TREE, TVN_ENDLABELEDITW) => {
+                let nm = unsafe { &*(hdr as *const NMTVDISPINFOW) };
+                if !nm.item.pszText.is_null() {
+                    let typed = unsafe { from_wide_ptr(nm.item.pszText) };
+                    let path = tree_item_path(self.tree, nm.item.hItem);
+                    self.rename(&path, &typed, true);
+                }
+                // The tree's text is updated by `after_rename` if the rename happened.
+                Some(0)
+            }
+            (ID_LIST, LVN_BEGINLABELEDITW) => {
+                let nm = unsafe { &*(hdr as *const NMLVDISPINFOW) };
+                if !self.can_delete(Target::Item(nm.item.iItem)) {
+                    return Some(1);
+                }
+                // Select the name without its extension, as Explorer does.
+                let stem = self
+                    .entries
+                    .borrow()
+                    .get(nm.item.iItem as usize)
+                    .map(|e| fs_model::name_stem_len(&e.name, e.is_dir));
+                let Some(stem) = stem else { return Some(1) };
+                let edit = send(self.list, LVM_GETEDITCONTROL, 0, 0) as HWND;
+                if !edit.is_null() {
+                    // First, as the box scrolls to what is selected.
+                    self.place_rename_box(edit, nm.item.iItem);
+                    send(edit, EM_SETSEL, 0, stem as isize);
+                }
+                Some(0)
+            }
+            (ID_LIST, LVN_ENDLABELEDITW) => {
+                let nm = unsafe { &*(hdr as *const NMLVDISPINFOW) };
+                if !nm.item.pszText.is_null() {
+                    let typed = unsafe { from_wide_ptr(nm.item.pszText) };
+                    let entry = self
+                        .entries
+                        .borrow()
+                        .get(nm.item.iItem as usize)
+                        .map(|e| (e.name.clone(), e.is_dir));
+                    if let Some((name, is_dir)) = entry {
+                        let path = self.current.borrow().join(name);
+                        self.rename(&path, &typed, is_dir);
+                    }
+                }
+                // The list has no text of its own (virtual mode): it is re-read instead.
+                Some(0)
+            }
+            (ID_LIST, LVN_ITEMCHANGED) | (ID_LIST, LVN_ODSTATECHANGED) => {
+                self.request_status_update();
+                Some(0)
+            }
+            (ID_LIST, LVN_BEGINDRAG) => {
+                let nm = unsafe { &*(hdr as *const NMLISTVIEW) };
+                self.begin_drag(Target::Item(nm.iItem));
+                Some(0)
+            }
+            (ID_TREE, TVN_BEGINDRAGW) => {
+                let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
+                self.begin_drag(Target::Tree(nm.itemNew.hItem));
+                Some(0)
+            }
+            (ID_LIST, LVN_COLUMNCLICK) => {
+                let nm = unsafe { &*(hdr as *const NMLISTVIEW) };
+                self.sort_by_column(nm.iSubItem);
+                Some(0)
+            }
+            (ID_LIST, LVN_ITEMACTIVATE) => {
+                let nm = unsafe { &*(hdr as *const NMITEMACTIVATE) };
+                self.activate(nm.iItem);
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    fn handle(&self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        let x = (lparam & 0xFFFF) as i16 as i32;
+        match msg {
+            WM_SIZE => self.layout(),
+            WM_DPICHANGED => {
+                let place = unsafe { *(lparam as *const RECT) };
+                self.rescale((wparam & 0xFFFF) as f32 / 96.0, place);
+            }
+            WM_UPDATE_STATUS => self.update_status(),
+            WM_COLUMNS_DRAGGED => self.columns_dragged(),
+            WM_FIT_CONTENT => self.fit_content(),
+            WM_PICTURES_READY => self.show_pictures(),
+            WM_QUICK_OPEN => self.open_quick_link(wparam),
+            WM_QUICK_READ => unsafe {
+                SetTimer(hwnd, TIMER_QUICK_LINKS, 1, None);
+            },
+            WM_TIMER if wparam == TIMER_QUICK_CHANGED => self.read_quick_links(),
+            // One change to the list comes as several, so wait for the last.
+            WM_QUICK_CHANGED => {
+                if quick::is_change(wparam, lparam) {
+                    unsafe { SetTimer(hwnd, TIMER_QUICK_CHANGED, FOLDER_CHANGED_DELAY, None) };
+                }
+            }
+            WM_FILTER_OPEN => self.open_filter(wparam as i32),
+            WM_FILTER_TICKED => self.filter_ticked(wparam, lparam != 0),
+            WM_FILTER_DAYS => {
+                let (first, last) = (wparam as i64, lparam as i64);
+                self.filter_days((first <= last).then_some((first, last)));
+            }
+            // Closing the list makes it ask again, by when it is gone.
+            WM_FILTER_DONE => {
+                if wparam as HWND == self.filter_popup.get() {
+                    self.close_filter();
+                }
+            }
+            WM_PAINT => self.paint(hwnd),
+            WM_SETFOCUS => {
+                // To where the folder being shown is highlighted, if that can be seen.
+                let from_link =
+                    self.selected_tree_item() == 0 && tree_next(self.quick, TVGN_CARET, 0) != 0;
+                let pane = match (self.options.get().navigation_pane, from_link) {
+                    (false, _) => self.list,
+                    (true, true) => self.quick,
+                    (true, false) => self.tree,
+                };
+                unsafe { SetFocus(pane) };
+            }
+            WM_NOTIFY => return self.on_notify(lparam as *const NMHDR),
+            // The address edit box losing the keyboard: back to the clickable path.
+            WM_COMMAND if lparam as HWND == self.address => {
+                if ((wparam >> 16) & 0xFFFF) as u32 == EN_KILLFOCUS {
+                    self.end_address_edit();
+                }
+                return None;
+            }
+            WM_COMMAND => match (wparam & 0xFFFF) as i32 {
+                CMD_BACK => self.go_back(),
+                CMD_FORWARD => self.go_forward(),
+                CMD_UP => self.go_up(),
+                CMD_REFRESH => self.refresh(),
+                CMD_OPTIONS => self.show_options(),
+                command @ CMD_CUT..=CMD_DELETE => self.run_command(command),
+                _ => return None,
+            },
+            // A read-only edit asks for colours as if it were static text, and would get a
+            // grey background: keep the address box white.
+            WM_CTLCOLORSTATIC if lparam as HWND == self.address => unsafe {
+                SetBkColor(wparam as HDC, GetSysColor(COLOR_WINDOW));
+                return Some(GetSysColorBrush(COLOR_WINDOW) as isize);
+            },
+            WM_CONTEXTMENU => {
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                self.context_menu(wparam as HWND, x, y);
+            }
+            WM_SETCURSOR if wparam as HWND == hwnd && (lparam & 0xFFFF) as u32 == HTCLIENT => {
+                let mut pt = POINT { x: 0, y: 0 };
+                unsafe {
+                    GetCursorPos(&mut pt);
+                    ScreenToClient(hwnd, &mut pt);
+                }
+                if self.dragging.get() || self.over_splitter(pt.x, pt.y) {
+                    unsafe { SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE)) };
+                    return Some(1);
+                }
+                return None;
+            }
+            WM_LBUTTONDOWN if self.over_splitter(x, ((lparam >> 16) & 0xFFFF) as i16 as i32) => {
+                self.dragging.set(true);
+                unsafe { SetCapture(hwnd) };
+            }
+            WM_MOUSEMOVE if self.dragging.get() => {
+                self.split_x.set(x);
+                self.layout();
+            }
+            WM_MOUSEMOVE => {
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                self.crumb_hover_at(x, y);
+            }
+            WM_MOUSELEAVE => self.crumb_hover_at(-1, -1),
+            WM_LBUTTONDOWN if self.in_address_box(x, ((lparam >> 16) & 0xFFFF) as i16 as i32) => {
+                self.address_click(x, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+            }
+            WM_LBUTTONUP | WM_CAPTURECHANGED if self.dragging.get() => {
+                self.dragging.set(false);
+                if msg == WM_LBUTTONUP {
+                    unsafe { ReleaseCapture() };
+                }
+                self.split_x.set(self.split());
+                options::save_splitter(self.split_x.get(), self.scale.get());
+            }
+            // Something else went on the clipboard (here or in another app): cut items are
+            // no longer cut, so stop fading them, as Explorer does.
+            WM_CLIPBOARDUPDATE => {
+                self.update_commands();
+                if !self.cut.borrow().is_empty() && unsafe { GetClipboardOwner() } != self.main {
+                    self.set_cut(Vec::new());
+                }
+            }
+            WM_TIMER if wparam == TIMER_COLUMNS_RESIZED => {
+                unsafe { KillTimer(hwnd, TIMER_COLUMNS_RESIZED) };
+                self.save_column_widths();
+            }
+            WM_TIMER if wparam == TIMER_AFTER_DRAG => {
+                unsafe { KillTimer(hwnd, TIMER_AFTER_DRAG) };
+                self.after_drag_out();
+                self.dragged_out.borrow_mut().clear();
+            }
+            WM_FOLDER_CHANGED | WM_PARENT_CHANGED => {
+                // What changed doesn't matter, as the folder is re-read, but the shell's
+                // record of it must be opened and closed to be freed.
+                unsafe {
+                    let lock = SHChangeNotification_Lock(
+                        wparam as HANDLE,
+                        lparam as u32,
+                        null_mut(),
+                        null_mut(),
+                    );
+                    if !lock.is_null() {
+                        SHChangeNotification_Unlock(lock);
+                    }
+                }
+                self.folder_event(msg == WM_FOLDER_CHANGED);
+            }
+            // Also sent to the window that saved them, which finds nothing new.
+            _ if msg == self.options_message => {
+                unsafe { SetTimer(hwnd, TIMER_OPTIONS_CHANGED, 50, None) };
+            }
+            WM_DESTROY => unsafe {
+                self.save_column_widths();
+                self.stop_watching();
+                let watching = self.quick_watch.replace(0);
+                if watching != 0 {
+                    SHChangeNotifyDeregister(watching);
+                }
+                RevokeDragDrop(self.tree);
+                RevokeDragDrop(self.list);
+                PostQuitMessage(0)
+            },
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+
+/// Watches what the list's headings tell the list, which it doesn't all pass on to us.
+unsafe extern "system" fn list_proc(
+    list: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    main: usize,
+) -> LRESULT {
+    let main = main as HWND;
+    unsafe {
+        if msg == WM_NOTIFY {
+            match (*(lparam as *const NMHDR)).code {
+                // A heading changed: its width, or only its sort arrow. Comes in a stream
+                // while one is being resized.
+                HDN_ITEMCHANGEDW | HDN_ITEMCHANGEDA => {
+                    SetTimer(main, TIMER_COLUMNS_RESIZED, 300, None);
+                }
+                HDN_ENDDRAG => {
+                    PostMessageW(main, WM_COLUMNS_DRAGGED, 0, 0);
+                }
+                HDN_DROPDOWN => {
+                    let index = (*(lparam as *const NMHEADERW)).iItem;
+                    PostMessageW(main, WM_FILTER_OPEN, index as usize, 0);
+                }
+                _ => {}
+            }
+        }
+        // The rows are as wide as the list in the content view, so it never needs to scroll
+        // sideways, but it may think so for a moment while its size changes.
+        if msg == WM_NCCALCSIZE {
+            let content = |app: &App| app.view.get() == View::Content;
+            let style = GetWindowLongPtrW(list, GWL_STYLE);
+            if style & WS_HSCROLL as isize != 0 && APP.with(|cell| cell.get().is_some_and(content))
+            {
+                SetWindowLongPtrW(list, GWL_STYLE, style & !(WS_HSCROLL as isize));
+            }
+        }
+        let result = DefSubclassProc(list, msg, wparam, lparam);
+        // Also sent when a scroll bar comes or goes.
+        if msg == WM_SIZE {
+            APP.with(|cell| cell.get().map(App::fit_content));
+        }
+        result
+    }
+}
+
+/// Used on the box for typing a new name, in the views where the list would put it in the
+/// wrong place: keeps it at `App::rename_box`.
+unsafe extern "system" fn rename_box_proc(
+    edit: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGING
+        && let Some(place) = APP.with(|cell| cell.get().map(|app| app.rename_box.get()))
+    {
+        let position = unsafe { &mut *(lparam as *mut WINDOWPOS) };
+        position.x = place.left;
+        position.y = place.top;
+        position.cx = place.right - place.left;
+        // In the tiles view a long name wraps.
+        let lines = send(edit, EM_GETLINECOUNT, 0, 0).max(1) as i32;
+        let line_h = APP.with(|cell| cell.get().map_or(0, |app| app.fonts.get().text_h));
+        position.cy = place.bottom - place.top + (lines - 1) * line_h;
+        position.flags &= !(SWP_NOMOVE | SWP_NOSIZE);
+    }
+    unsafe { DefSubclassProc(edit, msg, wparam, lparam) }
+}
+
+/// Used on the list's headings while a column's filter is open: they don't hear of the mouse
+/// moving away, so the heading that was clicked stays highlighted, as in Explorer.
+unsafe extern "system" fn hold_highlight_proc(
+    header: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE | WM_MOUSELEAVE => 0,
+        _ => unsafe { DefSubclassProc(header, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let handled = APP.with(|app| {
+        app.get()
+            .and_then(|app| app.handle(hwnd, msg, wparam, lparam))
+    });
+    match handled {
+        Some(result) => result,
+        None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Reads a bitmap as 32-bit top-down pixels.
+unsafe fn bitmap_pixels(dc: HDC, bitmap: HBITMAP, w: i32, h: i32) -> Vec<u32> {
+    let mut pixels = vec![0u32; (w * h) as usize];
+    let mut bi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    unsafe {
+        GetDIBits(
+            dc,
+            bitmap,
+            0,
+            h as u32,
+            pixels.as_mut_ptr().cast(),
+            &mut bi,
+            DIB_RGB_COLORS,
+        )
+    };
+    pixels
+}
+
+/// Adds the icon with an index in the system image lists to `to`, `size` pixels wide and tall
+/// and centred in `to`'s images. Returns its index in `to`.
+unsafe fn add_system_icon(index: i32, size: i32, to: HIMAGELIST) -> i32 {
+    unsafe {
+        let (mut tw, mut th) = (0, 0);
+        ImageList_GetIconSize(to, &mut tw, &mut th);
+        // Windows makes its lists for the scaling of the main monitor. For another, a larger
+        // icon is shrunk.
+        let lists = SYSTEM_SIZES.map(system_icons);
+        let large_enough = |&&(_, w): &&(HIMAGELIST, i32)| w >= size;
+        let &(from, w) = lists.iter().find(large_enough).unwrap_or(&lists[2]);
+        let icon = ImageList_GetIcon(from, index, ILD_NORMAL);
+        let mut info: ICONINFO = std::mem::zeroed();
+        if icon.is_null() || GetIconInfo(icon, &mut info) == 0 || info.hbmColor.is_null() {
+            let i = ImageList_ReplaceIcon(to, -1, icon);
+            if !icon.is_null() {
+                DestroyIcon(icon);
+            }
+            return i;
+        }
+
+        let dc = GetDC(null_mut());
+        let mut color = bitmap_pixels(dc, info.hbmColor, w, w);
+        let mask = bitmap_pixels(dc, info.hbmMask, w, w);
+        ReleaseDC(null_mut(), dc);
+        if color.iter().all(|pixel| pixel >> 24 == 0) {
+            // An old icon, whose mask says what is see-through.
+            for (pixel, mask) in color.iter_mut().zip(mask) {
+                if mask & 0xFF_FFFF == 0 {
+                    *pixel |= 0xFF00_0000;
+                }
+            }
+        }
+        let shrunk = fs_model::shrink_icon(&color, w as usize, size as usize);
+        let (color, w) = match shrunk {
+            Some(color) => (color, size),
+            None => (color, w),
+        };
+
+        // New colour image: transparent padding around the icon.
+        let top = ((th - w) / 2).max(0);
+        let left = ((tw - w) / 2).max(0);
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = tw;
+        bi.bmiHeader.biHeight = -th;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        let new_color = CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        // New 1-bit mask (rows padded to 16 bits): 1 = transparent.
+        let stride = ((tw + 15) / 16 * 2) as usize;
+        let mut new_mask = vec![0xFFu8; stride * th as usize];
+
+        if !bits.is_null() {
+            let dst = std::slice::from_raw_parts_mut(bits as *mut u32, (tw * th) as usize);
+            for y in 0..w.min(th - top) {
+                for x in 0..w.min(tw - left) {
+                    let pixel = color[(y * w + x) as usize];
+                    let (x, y) = ((x + left) as usize, (y + top) as usize);
+                    dst[y * tw as usize + x] = pixel;
+                    if pixel >> 24 != 0 {
+                        new_mask[y * stride + x / 8] &= !(0x80u8 >> (x % 8));
+                    }
+                }
+            }
+        }
+        let new_mask_bitmap = CreateBitmap(tw, th, 1, 1, new_mask.as_ptr().cast());
+        let padded = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: new_mask_bitmap,
+            hbmColor: new_color,
+        };
+        let padded_icon = CreateIconIndirect(&padded);
+        let i = ImageList_ReplaceIcon(to, -1, padded_icon);
+
+        DestroyIcon(padded_icon);
+        DestroyIcon(icon);
+        DeleteObject(new_color);
+        DeleteObject(new_mask_bitmap);
+        DeleteObject(info.hbmColor);
+        DeleteObject(info.hbmMask);
+        i
+    }
+}
+
+/// Loads the embedded app icon at the system's size for `metric` (large or small icon).
+unsafe fn load_app_icon(instance: HINSTANCE, metric: SYSTEM_METRICS_INDEX) -> HICON {
+    unsafe {
+        let size = GetSystemMetrics(metric);
+        LoadImageW(instance, 1 as _, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) as HICON
+    }
+}
+
+/// The current time as a FILETIME (100 ns ticks since 1601), the clock the Recycle Bin uses.
+fn filetime_now() -> u64 {
+    let since_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (since_unix.as_nanos() / 100) as u64 + 116_444_736_000_000_000
+}
+
+/// The address bar's parts for a folder: its drive (by its shell name, "Local Disk (C:)")
+/// or network share, then each folder down to it. For an empty path, "This PC".
+fn build_crumbs(path: &Path) -> Vec<Crumb> {
+    use std::path::Component;
+    if path.as_os_str().is_empty() {
+        return vec![Crumb {
+            label: "This PC".into(),
+            path: PathBuf::new(),
+        }];
+    }
+    let mut crumbs = Vec::new();
+    let mut so_far = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => so_far.push(prefix.as_os_str()),
+            Component::RootDir => {
+                so_far.push("\\");
+                crumbs.push(Crumb {
+                    label: display_name(&so_far),
+                    path: so_far.clone(),
+                });
+            }
+            Component::Normal(name) => {
+                so_far.push(name);
+                crumbs.push(Crumb {
+                    label: name.to_string_lossy().into_owned(),
+                    path: so_far.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    crumbs
+}
+
+/// Expands environment variables in typed text, e.g. %USERPROFILE%\Documents.
+fn expand_environment(text: &str) -> String {
+    let source = wide(text);
+    unsafe {
+        let needed = ExpandEnvironmentStringsW(source.as_ptr(), null_mut(), 0);
+        if needed == 0 {
+            return text.to_owned();
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let len = ExpandEnvironmentStringsW(source.as_ptr(), buf.as_mut_ptr(), needed);
+        if len == 0 || len > needed {
+            return text.to_owned();
+        }
+        String::from_utf16_lossy(&buf[..len as usize - 1])
+    }
+}
+
+/// A folder's name as the shell shows it: "Documents", or "Local Disk (C:)" for a drive.
+fn display_name(path: &Path) -> String {
+    let info = shell_info(&wide_path(path), 0, SHGFI_DISPLAYNAME);
+    let name = from_wide(&info.szDisplayName);
+    if name.is_empty() {
+        path.display().to_string()
+    } else {
+        name
+    }
+}
+
+/// The cursor a drop shows: copy, move or "no".
+fn drop_effect(action: DropAction) -> DROPEFFECT {
+    match action {
+        DropAction::None => DROPEFFECT_NONE,
+        DropAction::Copy => DROPEFFECT_COPY,
+        DropAction::Move => DROPEFFECT_MOVE,
+    }
+}
+
+/// OLE's calls about drags over the tree and list, passed to the app.
+fn on_drop_event(pane: HWND, event: DropEvent) -> DROPEFFECT {
+    APP.with(|cell| {
+        cell.get()
+            .map_or(DROPEFFECT_NONE, |app| app.drop_event(pane, event))
+    })
+}
+
+/// Tells the shell a folder's contents changed, so other Explorer windows and the
+/// Recycle Bin update.
+fn notify_changed(folder: &Path) {
+    let path = wide_path(folder);
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEDIR as i32,
+            SHCNF_PATHW,
+            path.as_ptr().cast(),
+            null(),
+        )
+    };
+}
+
+/// "Preferred DropEffect": tells Explorer (and us) whether files on the clipboard were cut.
+fn drop_effect_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) }
+}
+
+/// Puts files on the clipboard in the standard file-list format, which Explorer and other
+/// apps understand, marked as copied or cut.
+unsafe fn clipboard_put_files(owner: HWND, paths: &[PathBuf], cut: bool) {
+    unsafe {
+        // DROPFILES header, then the paths, each null-terminated, then a final null.
+        let mut names: Vec<u16> = paths.iter().flat_map(|p| wide_path(p)).collect();
+        names.push(0);
+        let header = DROPFILES {
+            pFiles: size_of::<DROPFILES>() as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: 0,
+            fWide: 1,
+        };
+        let bytes = size_of::<DROPFILES>() + names.len() * 2;
+        let files = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        let effect = GlobalAlloc(GMEM_MOVEABLE, size_of::<u32>());
+        if files.is_null() || effect.is_null() {
+            return;
+        }
+        let p = GlobalLock(files) as *mut u8;
+        std::ptr::write_unaligned(p as *mut DROPFILES, header);
+        std::ptr::copy_nonoverlapping(
+            names.as_ptr() as *const u8,
+            p.add(size_of::<DROPFILES>()),
+            names.len() * 2,
+        );
+        GlobalUnlock(files);
+        let e = GlobalLock(effect) as *mut u32;
+        *e = if cut {
+            DROPEFFECT_MOVE
+        } else {
+            DROPEFFECT_COPY
+        };
+        GlobalUnlock(effect);
+
+        if OpenClipboard(owner) == 0 {
+            GlobalFree(files);
+            GlobalFree(effect);
+            return;
+        }
+        EmptyClipboard();
+        // Once set, the clipboard owns the memory.
+        if SetClipboardData(CF_HDROP as u32, files).is_null() {
+            GlobalFree(files);
+        }
+        if SetClipboardData(drop_effect_format(), effect).is_null() {
+            GlobalFree(effect);
+        }
+        CloseClipboard();
+    }
+}
+
+/// Reads files from the clipboard: their paths, and whether they were cut (rather than copied).
+unsafe fn clipboard_get_files(owner: HWND) -> Option<(Vec<PathBuf>, bool)> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP as u32) == 0 || OpenClipboard(owner) == 0 {
+            return None;
+        }
+        let drop = GetClipboardData(CF_HDROP as u32);
+        let paths = if drop.is_null() {
+            Vec::new()
+        } else {
+            dnd::hdrop_paths(drop)
+        };
+        let mut cut = false;
+        let effect = GetClipboardData(drop_effect_format());
+        if !effect.is_null() {
+            let e = GlobalLock(effect) as *const u32;
+            if !e.is_null() {
+                cut = *e & DROPEFFECT_MOVE != 0;
+                GlobalUnlock(effect);
+            }
+        }
+        CloseClipboard();
+        (!paths.is_empty()).then_some((paths, cut))
+    }
+}
+
+/// Puts text on the clipboard.
+unsafe fn clipboard_put_text(owner: HWND, text: &str) {
+    unsafe {
+        let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+        if memory.is_null() {
+            return;
+        }
+        let p = GlobalLock(memory) as *mut u16;
+        if p.is_null() {
+            GlobalFree(memory);
+            return;
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
+        GlobalUnlock(memory);
+        if OpenClipboard(owner) == 0 {
+            GlobalFree(memory);
+            return;
+        }
+        EmptyClipboard();
+        // Once set, the clipboard owns the memory.
+        if SetClipboardData(CF_UNICODETEXT as u32, memory).is_null() {
+            GlobalFree(memory);
+        }
+        CloseClipboard();
+    }
+}
+
+unsafe fn clipboard_clear(owner: HWND) {
+    unsafe {
+        if OpenClipboard(owner) != 0 {
+            EmptyClipboard();
+            CloseClipboard();
+        }
+    }
+}
+
+/// Puts the list's columns in the chosen order from left to right.
+fn set_column_order(list: HWND, columns: Columns) {
+    let order = columns.order();
+    send(
+        list,
+        LVM_SETCOLUMNORDERARRAY,
+        order.len(),
+        order.as_ptr() as isize,
+    );
+}
+
+/// Adds a column to the list with the given index and width in pixels.
+fn insert_column(list: HWND, index: usize, column: Column, width: i32) {
+    let mut text = wide(column.title());
+    let mut col: LVCOLUMNW = unsafe { std::mem::zeroed() };
+    col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+    col.fmt = match column {
+        Column::Size => LVCFMT_RIGHT,
+        _ => LVCFMT_LEFT,
+    };
+    col.cx = width;
+    col.pszText = text.as_mut_ptr();
+    send(list, LVM_INSERTCOLUMNW, index, &col as *const _ as isize);
+}
+
+fn create_child(
+    parent: HWND,
+    class: *const u16,
+    style: u32,
+    ex_style: u32,
+    id: usize,
+    font: HFONT,
+) -> HWND {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class,
+            null(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | style,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            id as HMENU,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        SendMessageW(hwnd, WM_SETFONT, font as usize, 0);
+        hwnd
+    }
+}
+
+/// The icon font Explorer uses: Segoe Fluent Icons on Windows 11, and on Windows 10, which
+/// doesn't have it, Segoe MDL2 Assets. Both have the same glyphs at the same characters.
+/// `size` is in pixels.
+fn create_icon_font(size: f32, weight: u32, quality: FONT_QUALITY) -> HFONT {
+    let create = |name| unsafe {
+        CreateFontW(
+            -size.round() as i32,
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            quality as u32,
+            0,
+            name,
+        )
+    };
+    const FLUENT: &str = "Segoe Fluent Icons";
+    let font = create(wide(FLUENT).as_ptr());
+    // Windows picks another font in place of one it doesn't have, so ask which it picked.
+    let mut face = [0u16; LF_FACESIZE as usize];
+    unsafe {
+        let dc = GetDC(null_mut());
+        let old = SelectObject(dc, font);
+        GetTextFaceW(dc, face.len() as i32, face.as_mut_ptr());
+        SelectObject(dc, old);
+        ReleaseDC(null_mut(), dc);
+    }
+    if from_wide(&face) == FLUENT {
+        return font;
+    }
+    unsafe { DeleteObject(font) };
+    create(w!("Segoe MDL2 Assets"))
+}
+
+/// A flat toolbar of buttons `width` wide (at 100%), each a command and the glyph it shows.
+fn create_toolbar(
+    parent: HWND,
+    font: HFONT,
+    scale: f32,
+    width: f32,
+    glyphs: &[(i32, PCWSTR)],
+) -> HWND {
+    let toolbar = create_child(
+        parent,
+        TOOLBARCLASSNAMEW,
+        TBSTYLE_FLAT
+            | TBSTYLE_TOOLTIPS
+            | TBSTYLE_TRANSPARENT
+            | (CCS_NORESIZE | CCS_NOPARENTALIGN | CCS_NODIVIDER) as u32,
+        0,
+        0,
+        font,
+    );
+    send(toolbar, TB_BUTTONSTRUCTSIZE, size_of::<TBBUTTON>(), 0);
+    send(toolbar, TB_SETBITMAPSIZE, 0, 0);
+    let buttons: Vec<TBBUTTON> = glyphs
+        .iter()
+        .map(|&(command, glyph)| {
+            let mut button: TBBUTTON = unsafe { std::mem::zeroed() };
+            button.iBitmap = I_IMAGENONE;
+            button.idCommand = command;
+            button.fsState = TBSTATE_ENABLED as u8;
+            button.fsStyle = BTNS_BUTTON as u8;
+            button.iString = glyph as isize;
+            button
+        })
+        .collect();
+    send(
+        toolbar,
+        TB_ADDBUTTONSW,
+        buttons.len(),
+        buttons.as_ptr() as isize,
+    );
+    size_buttons(toolbar, width, scale);
+    toolbar
+}
+
+/// Makes a toolbar's buttons `width` wide (at 100%). Windows shrinks them to fit their text
+/// whenever buttons are added, so this has to be done again after that.
+fn size_buttons(toolbar: HWND, width: f32, scale: f32) {
+    let button_w = (width * scale).round() as isize;
+    let button_h = (BAR_HEIGHT * scale).round() as isize;
+    send(toolbar, TB_SETBUTTONSIZE, 0, (button_h << 16) | button_w);
+}
+
+/// The words on the Sort and View buttons.
+const SORT_TEXT: PCWSTR = w!("Sort");
+const VIEW_TEXT: PCWSTR = w!("View");
+
+/// Adds the Sort, View and See more buttons to the toolbar, with separators. `paint_drop_button`
+/// draws what is on the first two, and `size_drop_buttons` has to be called after this.
+fn add_drop_buttons(toolbar: HWND) {
+    let separator = |command| {
+        let mut separator: TBBUTTON = unsafe { std::mem::zeroed() };
+        separator.fsStyle = BTNS_SEP as u8;
+        separator.idCommand = command;
+        separator
+    };
+    let drop_button = |command| {
+        let mut button: TBBUTTON = unsafe { std::mem::zeroed() };
+        button.iBitmap = I_IMAGENONE;
+        button.idCommand = command;
+        button.fsState = TBSTATE_ENABLED as u8;
+        // The toolbar draws no arrow of its own for this style, unlike BTNS_WHOLEDROPDOWN.
+        button.fsStyle = BTNS_DROPDOWN as u8;
+        button
+    };
+    let mut more = drop_button(CMD_MORE);
+    more.iString = w!("\u{E712}") as isize;
+    let buttons = [
+        separator(CMD_SEPARATOR),
+        drop_button(CMD_SORT),
+        drop_button(CMD_VIEW),
+        separator(CMD_MORE_SEPARATOR),
+        more,
+    ];
+    send(
+        toolbar,
+        TB_ADDBUTTONSW,
+        buttons.len(),
+        buttons.as_ptr() as isize,
+    );
+}
+
+/// Gives the separators and the Sort and View buttons their widths, which differ from the other
+/// buttons'. `size_buttons` has to come before this.
+fn size_drop_buttons(toolbar: HWND, font: HFONT, scale: f32) {
+    let px = |v: f32| (v * scale).round() as i32;
+    let drop_width = |text| {
+        2 * px(DROP_PAD)
+            + px(DROP_ICON)
+            + px(DROP_GAP)
+            + text_width(font, text)
+            + px(DROP_GAP)
+            + px(DROP_ARROW)
+    };
+    for (command, width) in [
+        (CMD_SEPARATOR, px(12.0)),
+        (CMD_SORT, drop_width(SORT_TEXT)),
+        (CMD_VIEW, drop_width(VIEW_TEXT)),
+        (CMD_MORE_SEPARATOR, px(12.0)),
+    ] {
+        let mut info: TBBUTTONINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = size_of::<TBBUTTONINFOW>() as u32;
+        info.dwMask = TBIF_SIZE;
+        info.cx = width as u16;
+        send(
+            toolbar,
+            TB_SETBUTTONINFOW,
+            command as usize,
+            &info as *const _ as isize,
+        );
+    }
+}
+
+/// The sizes Windows keeps its icons in, smallest first: 16, 32 and 48 pixels at 100%.
+const SYSTEM_SIZES: [u32; 3] = [SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE];
+
+/// One of Windows' own image lists, and how wide its icons are. An icon has the same index in
+/// all of them.
+fn system_icons(size: u32) -> (HIMAGELIST, i32) {
+    const IID_IIMAGELIST: GUID = GUID::from_u128(0x46eb5926_582e_4017_9fdf_e8998daa0950);
+    let mut icons = null_mut();
+    let (mut w, mut h) = (0, 0);
+    unsafe {
+        // An IImageList can be used as an HIMAGELIST. The shell keeps one for the whole process.
+        SHGetImageList(size as i32, &IID_IIMAGELIST, &mut icons);
+        ImageList_GetIconSize(icons as HIMAGELIST, &mut w, &mut h);
+    }
+    (icons as HIMAGELIST, w)
+}
+
+/// Whether Windows' Disk Cleanup and Optimize Drives work on a drive, given by its root. Neither
+/// does on network drives and discs, and Disk Cleanup doesn't on USB sticks and cards.
+fn drive_tools(root: &str) -> (bool, bool) {
+    // windows-sys has these with a feature that isn't otherwise needed.
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    let kind = unsafe { GetDriveTypeW(wide(root).as_ptr()) };
+    let fixed = kind == DRIVE_FIXED;
+    (fixed, fixed || kind == DRIVE_REMOVABLE)
+}
+
+/// The DPI that a scale stands for.
+fn dpi(scale: f32) -> u32 {
+    (scale * 96.0).round() as u32
+}
+
+/// The icons beside the items of a menu. They must outlive the menu, which doesn't own them.
+struct MenuIcons {
+    /// Their height in pixels.
+    size: i32,
+    bitmaps: Vec<HBITMAP>,
+}
+
+/// What `MenuIcons::add_unmarked` puts beside an item.
+#[derive(Clone, Copy)]
+enum MenuPicture {
+    /// A character of the icon font.
+    Glyph(PCWSTR),
+    Drawn(&'static Icon),
+}
+
+impl MenuIcons {
+    /// Puts an icon beside the item at `position` of a menu, with the item's mark. The item
+    /// should be checked too: that doesn't show, but screen readers are told.
+    fn add(&mut self, menu: HMENU, position: u32, icon: &Icon, mark: Mark) {
+        let (color, accent) = MenuIcons::colors();
+        let pixels = icons::draw(icon, mark, self.size as usize, color, accent);
+        self.set(menu, position, &pixels);
+    }
+
+    /// Puts an icon beside an item of a menu that has no ticks or dots, so no space for them.
+    fn add_unmarked(&mut self, menu: HMENU, position: u32, picture: MenuPicture, enabled: bool) {
+        // Windows doesn't grey the icon of an item that can't be picked.
+        let (color, accent) = if enabled {
+            MenuIcons::colors()
+        } else {
+            let grey = unsafe { GetSysColor(COLOR_GRAYTEXT) };
+            (grey, grey)
+        };
+        let size = self.size as usize;
+        let pixels: Vec<u32> = match picture {
+            MenuPicture::Glyph(glyph) => glyph_coverage(glyph, self.size)
+                .into_iter()
+                .map(|alpha| icons::tinted(alpha, color))
+                .collect(),
+            MenuPicture::Drawn(icon) => {
+                let width = icons::width(size);
+                icons::draw(icon, Mark::None, size, color, accent)
+                    .chunks(width)
+                    .flat_map(|row| &row[width - size..])
+                    .copied()
+                    .collect()
+            }
+        };
+        self.set(menu, position, &pixels);
+    }
+
+    /// Explorer's grey, and its blue, unless the menu's colours have been changed (by a high
+    /// contrast theme, say) and they might not show up.
+    fn colors() -> (COLORREF, COLORREF) {
+        let text = unsafe { GetSysColor(COLOR_MENUTEXT) };
+        if text == 0 {
+            (0x0055_5555, 0x00D4_7800)
+        } else {
+            (text, text)
+        }
+    }
+
+    /// Gives an item a picture of `size` rows of pixels, from the top down.
+    fn set(&mut self, menu: HMENU, position: u32, pixels: &[u32]) {
+        let (bitmap, bits) = create_bitmap(pixels.len() as i32 / self.size, self.size);
+        if bits.is_null() {
+            return;
+        }
+        unsafe {
+            std::slice::from_raw_parts_mut(bits, pixels.len()).copy_from_slice(pixels);
+            let mut info: MENUITEMINFOW = std::mem::zeroed();
+            info.cbSize = size_of::<MENUITEMINFOW>() as u32;
+            info.fMask = MIIM_BITMAP;
+            info.hbmpItem = bitmap;
+            SetMenuItemInfoW(menu, position, 1, &info);
+        }
+        self.bitmaps.push(bitmap);
+    }
+}
+
+/// Makes a bitmap of 32-bit pixels, from the top down. Returns it and its pixels, which are
+/// null if it couldn't be made.
+fn create_bitmap(width: i32, height: i32) -> (HBITMAP, *mut u32) {
+    let mut bi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = width;
+    bi.bmiHeader.biHeight = -height;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut core::ffi::c_void = null_mut();
+    let bitmap =
+        unsafe { CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+    (bitmap, bits as *mut u32)
+}
+
+/// How much of each pixel a character of the icon font covers, out of 255, drawn `size` pixels
+/// tall and wide.
+fn glyph_coverage(glyph: PCWSTR, size: i32) -> Vec<u32> {
+    let (bitmap, bits) = create_bitmap(size, size);
+    if bits.is_null() {
+        return Vec::new();
+    }
+    unsafe {
+        let font = create_icon_font(size as f32, FW_NORMAL, ANTIALIASED_QUALITY);
+        let dc = CreateCompatibleDC(null_mut());
+        let old_bitmap = SelectObject(dc, bitmap);
+        let old_font = SelectObject(dc, font);
+        // White on black, so that any of the colours is the coverage.
+        SetTextColor(dc, 0x00FF_FFFF);
+        SetBkMode(dc, TRANSPARENT as i32);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: size,
+            bottom: size,
+        };
+        let format = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP;
+        DrawTextW(dc, glyph, -1, &mut rect, format);
+        GdiFlush();
+        let pixels = std::slice::from_raw_parts(bits, (size * size) as usize);
+        let coverage = pixels.iter().map(|pixel| pixel & 0xFF).collect();
+        SelectObject(dc, old_font);
+        SelectObject(dc, old_bitmap);
+        DeleteDC(dc);
+        DeleteObject(font);
+        DeleteObject(bitmap);
+        coverage
+    }
+}
+
+impl Drop for MenuIcons {
+    fn drop(&mut self) {
+        for &bitmap in &self.bitmaps {
+            unsafe { DeleteObject(bitmap) };
+        }
+    }
+}
+
+/// How wide a text is in a font, in pixels.
+fn text_width(font: HFONT, text: PCWSTR) -> i32 {
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe {
+        let dc = GetDC(null_mut());
+        let old = SelectObject(dc, font);
+        DrawTextW(dc, text, -1, &mut rc, DT_CALCRECT | DT_SINGLELINE);
+        SelectObject(dc, old);
+        ReleaseDC(null_mut(), dc);
+    }
+    rc.right
+}
+
+pub fn run() {
+    unsafe {
+        // DPI awareness and the Common Controls version come from the manifest (see build.rs).
+        // The shell calls (icons, opening files) expect COM to be set up on this thread, and
+        // drag and drop needs OLE.
+        OleInitialize(null());
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_DATE_CLASSES,
+        };
+        InitCommonControlsEx(&icc);
+
+        let instance = GetModuleHandleW(null());
+        let class_name = w!("RsFileExplorerWindow");
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            // The app icon embedded by build.rs (resource id 1), at the sizes Windows asks for.
+            hIcon: load_app_icon(instance, SM_CXICON),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            lpszMenuName: null(),
+            lpszClassName: class_name,
+            hIconSm: load_app_icon(instance, SM_CXSMICON),
+        };
+        RegisterClassExW(&class);
+
+        let main = CreateWindowExW(
+            0,
+            class_name,
+            w!("RS File Explorer"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+
+        // Sized for the monitor Windows put it on, but no larger than fits there.
+        let scale = GetDpiForWindow(main) as f32 / 96.0;
+        let mut monitor: MONITORINFO = std::mem::zeroed();
+        monitor.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(
+            MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        );
+        let mut place: RECT = std::mem::zeroed();
+        GetWindowRect(main, &mut place);
+        let work = monitor.rcWork;
+        let (w, h) = (OPENING_SIZE.0 * scale, OPENING_SIZE.1 * scale);
+        let (x, w) = fs_model::fit_between(place.left, w as i32, work.left, work.right);
+        let (y, h) = fs_model::fit_between(place.top, h as i32, work.top, work.bottom);
+        SetWindowPos(main, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+
+        let fonts = Fonts::new(scale);
+        let (font, icon_font) = (fonts.text, fonts.icon);
+        // The status bar sizes itself along the bottom of the window.
+        let status = create_child(main, STATUSCLASSNAMEW, SBARS_SIZEGRIP, 0, 0, font);
+        // Every button is on a flat toolbar, like Explorer's, and shows a glyph.
+        let toolbar = create_toolbar(
+            main,
+            icon_font,
+            scale,
+            BUTTON_WIDTH,
+            &[
+                (CMD_BACK, w!("\u{E72B}")),
+                (CMD_FORWARD, w!("\u{E72A}")),
+                (CMD_UP, w!("\u{E74A}")),
+                (CMD_REFRESH, w!("\u{E72C}")),
+            ],
+        );
+        let options_bar = create_toolbar(
+            main,
+            icon_font,
+            scale,
+            BUTTON_WIDTH,
+            &[(CMD_OPTIONS, w!("\u{E713}"))],
+        );
+        // In the order Explorer has them.
+        let command_bar = create_toolbar(
+            main,
+            icon_font,
+            scale,
+            COMMAND_WIDTH,
+            &[
+                (CMD_CUT, w!("\u{E8C6}")),
+                (CMD_COPY, w!("\u{E8C8}")),
+                (CMD_PASTE, w!("\u{E77F}")),
+                (CMD_RENAME, w!("\u{E8AC}")),
+                (CMD_DELETE, w!("\u{E74D}")),
+            ],
+        );
+        add_drop_buttons(command_bar);
+        size_buttons(command_bar, COMMAND_WIDTH, scale);
+        size_drop_buttons(command_bar, font, scale);
+
+        let address = create_child(main, w!("EDIT"), ES_AUTOHSCROLL as u32, 0, 0, font);
+        let tree = create_child(
+            main,
+            WC_TREEVIEWW,
+            TVS_HASBUTTONS
+                | TVS_LINESATROOT
+                | TVS_SHOWSELALWAYS
+                | TVS_FULLROWSELECT
+                | TVS_TRACKSELECT // highlights the row under the mouse
+                | TVS_EDITLABELS,
+            0,
+            ID_TREE,
+            font,
+        );
+        let quick = create_child(
+            main,
+            WC_TREEVIEWW,
+            // The links have no buttons, but leaving room for them lines the icons up with
+            // the tree's.
+            TVS_HASBUTTONS
+                | TVS_LINESATROOT
+                | TVS_SHOWSELALWAYS
+                | TVS_FULLROWSELECT
+                | TVS_TRACKSELECT
+                | TVS_DISABLEDRAGDROP
+                | TVS_NOHSCROLL,
+            0,
+            ID_QUICK,
+            font,
+        );
+        let list = create_child(
+            main,
+            WC_LISTVIEWW,
+            LVS_REPORT | LVS_OWNERDATA | LVS_SHAREIMAGELISTS | LVS_SHOWSELALWAYS | LVS_EDITLABELS,
+            0,
+            ID_LIST,
+            font,
+        );
+
+        // The modern Explorer look for both panes.
+        SetWindowTheme(list, w!("Explorer"), null());
+        for tree in [tree, quick] {
+            SetWindowTheme(tree, w!("Explorer"), null());
+            SendMessageW(
+                tree,
+                TVM_SETEXTENDEDSTYLE,
+                TVS_EX_DOUBLEBUFFER as usize,
+                TVS_EX_DOUBLEBUFFER as isize,
+            );
+        }
+        let list_ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP;
+        SendMessageW(
+            list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            list_ex as usize,
+            list_ex as isize,
+        );
+
+        // Icons come from the system image list, which Windows already has loaded.
+        let folder = shell_info(
+            &wide("folder"),
+            FILE_ATTRIBUTE_DIRECTORY,
+            SHGFI_USEFILEATTRIBUTES,
+        );
+        let folder_open = shell_info(
+            &wide("folder"),
+            FILE_ATTRIBUTE_DIRECTORY,
+            SHGFI_USEFILEATTRIBUTES | SHGFI_OPENICON,
+        );
+        let options = Options::load();
+        for (index, column) in options.columns.by_index().enumerate() {
+            let width = options.widths.pixels(column, scale);
+            insert_column(list, index, column, width);
+        }
+        set_column_order(list, options.columns);
+        SetWindowSubclass(list, Some(list_proc), 1, main as usize);
+
+        let app = App {
+            main,
+            address,
+            fonts: Cell::new(fonts),
+            crumbs: RefCell::new(Vec::new()),
+            crumb_boxes: RefCell::new(Vec::new()),
+            crumbs_hidden: Cell::new(0),
+            crumb_hover: Cell::new(None),
+            crumb_pressed: Cell::new(None),
+            editing_address: Cell::new(false),
+            address_error: RefCell::new(String::new()),
+            quiet_select: Cell::new(false),
+            selecting: Cell::new(false),
+            tree,
+            list,
+            quick,
+            quick_links: RefCell::new(Vec::new()),
+            quick_watch: Cell::new(0),
+            scale: Cell::new(scale),
+            split_x: Cell::new(options::load_splitter(scale)),
+            dragging: Cell::new(false),
+            folder_icon: folder.iIcon,
+            folder_open_icon: folder_open.iIcon,
+            row_icons: Cell::new(0),
+            row_icon_index: RefCell::new(HashMap::new()),
+            view: Cell::new(options::load_view()),
+            blank_icons: Cell::new(0),
+            pictures: Pictures::new(main),
+            name_width: Cell::new(0),
+            rename_box: Cell::new(std::mem::zeroed()),
+            wheel: Cell::new(0),
+            current: RefCell::new(PathBuf::new()),
+            entries: RefCell::new(Vec::new()),
+            filtered_out: RefCell::new(Vec::new()),
+            filters: RefCell::new(Filters::default()),
+            filter_popup: Cell::new(null_mut()),
+            filter_column: Cell::new(Column::Name),
+            filter_choices: RefCell::new(Vec::new()),
+            filter_closed: Cell::new(None),
+            kinds: RefCell::new(Vec::new()),
+            kind_by_ext: RefCell::new(HashMap::new()),
+            file_icons: RefCell::new(HashMap::new()),
+            sort: Cell::new((Column::Name, true)),
+            toolbar,
+            options_bar,
+            command_bar,
+            options: Cell::new(options),
+            options_message: options::changed_message(),
+            status,
+            status_pending: Cell::new(false),
+            status_h: Cell::new(0),
+            back: RefCell::new(Vec::new()),
+            forward: RefCell::new(Vec::new()),
+            moving_through_history: Cell::new(false),
+            history: RefCell::new(History::default()),
+            cut: RefCell::new(Vec::new()),
+            drop_image: dnd::DropImage::new(),
+            drop_files: RefCell::new(Vec::new()),
+            drop_data: Cell::new(null_mut()),
+            drop_text: RefCell::new((DropAction::None, PathBuf::new())),
+            drop_insert: RefCell::new(String::new()),
+            drop_highlight: Cell::new((null_mut(), -1)),
+            drop_hover: Cell::new((0, None)),
+            drop_scrolled: Cell::new(None),
+            dragged_out: RefCell::new(Vec::new()),
+            watches: Cell::new([0; 2]),
+            update_waiting: Cell::new(false),
+            contents_changed: Cell::new(false),
+            read_time: Cell::new(Duration::ZERO),
+        };
+        APP.with(|cell| {
+            let _ = cell.set(app);
+            let app = cell.get().expect("app was just set");
+            app.size_rows();
+            app.add_this_pc();
+            app.update_buttons();
+            app.update_status();
+            // The list asks us, item by item, whether to draw it as cut or as a drop target.
+            SendMessageW(
+                app.list,
+                LVM_SETCALLBACKMASK,
+                (LVIS_CUT | LVIS_DROPHILITED) as usize,
+                0,
+            );
+            dnd::register(app.tree, on_drop_event);
+            dnd::register(app.list, on_drop_event);
+            AddClipboardFormatListener(main);
+            app.update_headings();
+            if app.view.get() != View::Details {
+                app.show_view();
+            }
+            app.layout();
+            ShowWindow(app.address, SW_HIDE);
+            // Shows the drives.
+            app.select_tree_item(app.this_pc());
+        });
+
+        ShowWindow(main, SW_SHOWDEFAULT);
+        SetFocus(if options.navigation_pane { tree } else { list });
+        // A folder to open with, from "Open in new window" (or a shortcut or command line).
+        if let Some(arg) = std::env::args_os().nth(1) {
+            let path = PathBuf::from(arg);
+            if path.is_dir() {
+                APP.with(|cell| {
+                    if let Some(app) = cell.get() {
+                        // Back shouldn't lead to "This PC", which was only passed through.
+                        app.moving_through_history.set(true);
+                        app.go_to(&path);
+                        app.moving_through_history.set(false);
+                    }
+                });
+            }
+        }
+
+        APP.with(|cell| cell.get().map(App::update_quick_access));
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // Handled only here, so it waits while a menu, message box, drag or file
+            // operation (which run message loops of their own) is using the list's items.
+            if msg.message == WM_TIMER
+                && msg.hwnd == main
+                && matches!(
+                    msg.wParam,
+                    TIMER_FOLDER_CHANGED | TIMER_OPTIONS_CHANGED | TIMER_QUICK_LINKS
+                )
+            {
+                APP.with(|cell| match cell.get() {
+                    Some(app) if msg.wParam == TIMER_FOLDER_CHANGED => app.update_changed_folder(),
+                    Some(app) if msg.wParam == TIMER_QUICK_LINKS => app.show_quick_links(),
+                    Some(app) => app.load_options(),
+                    None => {}
+                });
+                continue;
+            }
+            // Explorer's navigation shortcuts: Alt+Left/Right/Up and the mouse's back and
+            // forward buttons, wherever the focus or mouse is in the window.
+            // Escape in the tree or list cancels a cut, as in Explorer.
+            // In the address bar, Enter goes to the path typed and Escape puts it back.
+            // Ctrl+L, Alt+D and F4 start typing a path, as in Explorer.
+            if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+                let key = msg.wParam as u16;
+                let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+                let handled = APP.with(|cell| {
+                    let app = cell.get()?;
+                    let in_address = GetFocus() == app.address;
+                    match (msg.message, key) {
+                        (WM_KEYDOWN, VK_RETURN) if in_address => app.address_enter(),
+                        (WM_KEYDOWN, VK_ESCAPE) if in_address => app.cancel_address_edit(),
+                        (WM_KEYDOWN, VK_F4) => app.begin_address_edit(),
+                        (WM_KEYDOWN, 0x4C) if ctrl => app.begin_address_edit(),
+                        (WM_SYSKEYDOWN, 0x44) => app.begin_address_edit(),
+                        _ => return None,
+                    }
+                    Some(())
+                });
+                if handled.is_some() {
+                    continue;
+                }
+            }
+            if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
+                let cancelled = APP.with(|cell| {
+                    let app = cell.get()?;
+                    let focus = GetFocus();
+                    let in_panes = [app.tree, app.list, app.quick].contains(&focus);
+                    (in_panes && !app.cut.borrow().is_empty()).then(|| app.cancel_cut())
+                });
+                if cancelled.is_some() {
+                    continue;
+                }
+            }
+            // Ctrl+Z (undo), Ctrl+Y (redo), Ctrl+A (select all), and Ctrl+C, Ctrl+X, Ctrl+V in the tree and list.
+            if msg.message == WM_KEYDOWN && GetKeyState(VK_CONTROL as i32) < 0 {
+                let handled = APP.with(|cell| {
+                    let app = cell.get()?;
+                    match msg.wParam as u8 {
+                        key @ (b'Z' | b'Y') if msg.wParam < 0x100 => {
+                            // While a name is being edited, they belong to the edit box.
+                            let focus = GetFocus();
+                            if ![app.tree, app.list, app.quick, main].contains(&focus) {
+                                return None;
+                            }
+                            if key == b'Z' {
+                                app.undo()
+                            } else {
+                                app.redo()
+                            }
+                            Some(())
+                        }
+                        b'A' if msg.wParam < 0x100 => {
+                            app.select_all();
+                            Some(())
+                        }
+                        // Explorer's shortcuts for its views.
+                        key @ b'1'..=b'8'
+                            if msg.wParam < 0x100
+                                && GetKeyState(VK_SHIFT as i32) < 0
+                                && !app.items_in_use() =>
+                        {
+                            app.set_view(View::from_number(u64::from(key - b'0'))?);
+                            Some(())
+                        }
+                        key if msg.wParam < 0x100 => app.clipboard_key(key).then_some(()),
+                        _ => None,
+                    }
+                });
+                if handled.is_some() {
+                    continue;
+                }
+            }
+            if msg.message == WM_MOUSEWHEEL && msg.wParam as u32 & dnd::MK_CONTROL != 0 {
+                let over = WindowFromPoint(msg.pt);
+                let turn = (msg.wParam >> 16) as i16 as i32;
+                let zoomed = APP.with(|cell| {
+                    let app = cell.get()?;
+                    (over == app.list).then(|| app.zoom(turn))
+                });
+                if zoomed.is_some() {
+                    continue;
+                }
+            }
+            let navigation = match msg.message {
+                WM_SYSKEYDOWN => match msg.wParam as u16 {
+                    VK_LEFT => Some(CMD_BACK),
+                    VK_RIGHT => Some(CMD_FORWARD),
+                    VK_UP => Some(CMD_UP),
+                    _ => None,
+                },
+                WM_XBUTTONUP => match (msg.wParam >> 16) as u16 {
+                    XBUTTON1 => Some(CMD_BACK),
+                    _ => Some(CMD_FORWARD),
+                },
+                _ => None,
+            };
+            if let Some(command) = navigation {
+                SendMessageW(main, WM_COMMAND, command as usize, 0);
+                continue;
+            }
+            // Alt+Enter: Properties, as in Explorer.
+            if msg.message == WM_SYSKEYDOWN && msg.wParam == VK_RETURN as usize {
+                let handled = APP.with(|cell| {
+                    let app = cell.get()?;
+                    let target = app.focused_target()?;
+                    app.show_properties(target);
+                    Some(())
+                });
+                if handled.is_some() {
+                    continue;
+                }
+            }
+            // In a column's filter, Enter and Escape close it and Tab moves between its parts.
+            let popup = APP.with(|cell| cell.get().map(|app| app.filter_popup.get()));
+            if let Some(popup) = popup
+                && !popup.is_null()
+                && (msg.hwnd == popup || IsChild(popup, msg.hwnd) != 0)
+            {
+                if msg.message == WM_KEYDOWN && matches!(msg.wParam as u16, VK_ESCAPE | VK_RETURN) {
+                    APP.with(|cell| cell.get().map(App::close_filter));
+                    continue;
+                }
+                if IsDialogMessageW(popup, &msg) != 0 {
+                    continue;
+                }
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        APP.with(|cell| {
+            cell.get().map(|app| {
+                app.fonts.get().delete();
+                ImageList_Destroy(app.row_icons.get());
+                ImageList_Destroy(app.blank_icons.get())
+            })
+        });
+    }
+}

@@ -1,0 +1,107 @@
+# RS File Explorer
+
+A small, fast file explorer for Windows, written in Rust.
+
+The window is split in two:
+
+- **Left:** your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
+- **Right:** the contents of the selected folder, with name, date modified, type and size,
+  or whichever columns you pick.
+
+Under the address bar, a toolbar like Explorer's has buttons for Cut, Copy, Paste, Rename and
+Delete. They act on what is selected on the right (Paste, on the folder being shown), and are
+greyed when there is nothing for them to do. After a separator, Sort drops down a menu of
+the columns to sort by, and whether to go up or down. View, beside it, drops down Explorer's
+views: extra large, large, medium and small icons, list, details, tiles and content. Its
+Show menu has ticks for the navigation pane, which is the left-hand side, and for the compact
+view, which fits more items in both panes. After another separator, See more (the three dots)
+drops down the rest: Undo, Redo, Pin to Quick access, Copy path, Select all, Select none, Invert
+selection, Properties and Options, and for a drive Cleanup and Optimize. As in Explorer, what is on it depends on what is selected on
+the right; with nothing selected, it is for the folder being shown.
+
+The window fits itself to the scaling of the monitor it is on, and does so again when it is
+moved to another or the scaling is changed. A new window is never larger than the screen.
+
+A status bar along the bottom shows how many items the folder holds and, as in Explorer, how
+many are selected, with their total size when only files are selected.
+
+The window title names the folder being shown, e.g. "Documents - RS File Explorer", or
+"Local Disk (C:) - RS File Explorer" for a drive.
+
+## Using it
+
+| Action | How |
+| --- | --- |
+| Show a folder's contents | Click it in the tree |
+| See the drives | Click This PC at the top of the tree, or go up from a drive. The app starts there, unless it is given a folder to show. The ⟳ button or F5 looks for drives that were plugged in or removed |
+| See the computer's properties | Right-click This PC and pick Properties (or press Alt+Enter): opens the About page in Windows' Settings, as Explorer does |
+| Go into a folder | Double-click it (or select it and press Enter) on the right |
+| Use Quick access | The links above the tree are the ones pinned in Windows' own Explorer, in the same order and with its pin icon at the end. Click one to go there. To add to them, right-click a folder or drive (in the tree or the list; several selected folders work too) and pick Pin to Quick access; to take one away, right-click it and pick Unpin from Quick access. Both are also under ⋯ on the toolbar, for what is selected on the right or, with nothing selected, the folder being shown. The list is shared with Explorer, so a change made in either shows in both. As in Explorer, files can't be pinned here |
+| Hide Quick access | Click ⋯ on the toolbar, pick Options and untick Show the Quick access panel. On unless unticked, and remembered. While it is off, the right-click menu doesn't offer to pin |
+| Keep quick links apart from the tree | Clicking a folder's quick link also opens the tree to that folder and highlights it there. To leave the tree as it is and highlight only the link, click ⋯ on the toolbar, pick Options and untick Show a clicked link's folder in the tree too. On unless unticked, and remembered |
+| Open in a new window | Right-click a folder or drive (in the tree or the list) and pick Open in new window. The app can also be started with a folder to show, e.g. `rs-file-explorer.exe "D:\Photos"` |
+| Open a file | Double-click it, or press Enter; it opens in its usual app |
+| Jump along the path | The address bar shows the path as parts, as in Explorer: click a drive or folder to go there, or the › after one to pick from its subfolders. A long path is shortened behind «, which lists the folders left out |
+| Type or paste a path | Click empty space in the address bar (or press Ctrl+L, Alt+D or F4), type or paste a path and press Enter; Esc cancels. Quotes, / and %VARIABLES% work, and a path without a drive is taken from the folder being shown. A file's path opens the file with its usual app (or runs a program), and the window stays on the folder it was showing |
+| Delete | Right-click and pick Delete, or press the Delete key. Items go to the Recycle Bin |
+| Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options. While the toolbar is hidden, there is a ⚙ button at the right-hand end of the address bar instead |
+| Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
+| Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut |
+| Copy as path | Right-click and pick Copy as path, click ⋯ on the toolbar and pick Copy path, or press Ctrl+Shift+C: puts the full path in quotes on the clipboard, one line per item, as Explorer does |
+| Drag and drop | Drag files and folders onto a folder in the tree or list, into the folder being shown, or to and from Explorer and other apps. As in Explorer, it moves within a drive and copies between drives; hold Ctrl to copy or Shift to move. The drag shows large icons with "Move to" or "Copy to" and the folder name under them. Hovering on a closed tree folder opens it, and dragging near the top or bottom edge scrolls. Undo reverses a drop made here |
+| Rename | F2, Rename in the right-click menu, or click the name of a selected item; type the new name and press Enter (Esc cancels) |
+| Undo | Ctrl+Z, or Undo in the right-click menu or under ⋯ on the toolbar: reverses the last delete, copy, move or rename, one at a time |
+| Redo | Ctrl+Y, or Redo under ⋯ on the toolbar: does again what was last undone, one at a time, until something new is done |
+| See Properties | Right-click a file, folder or drive and pick Properties (or press Alt+Enter). Properties is also under ⋯ on the toolbar |
+| Clean up or optimize a drive | Select it under This PC, or go to it and select nothing, then click ⋯ on the toolbar and pick Cleanup or Optimize. They open Windows' own Disk Cleanup, for that drive, and Optimize Drives, which lists them all. Network drives and discs have neither, and USB sticks and cards only Optimize |
+| Go back / forward | The ← and → buttons, Alt+Left / Alt+Right, or the mouse's back and forward buttons |
+| Go up a level | The ↑ button, Alt+Up or Backspace |
+| Refresh | The ⟳ button or F5 |
+| Sort the contents | Click a column header; click again to reverse. Or click Sort on the toolbar and pick a column (most are under More, and it needn't be one that is shown), or Ascending or Descending; a dot marks the ones in use |
+| Change the view | Click View on the toolbar and pick one; a dot marks the one in use. Or press Ctrl+Shift+1 to 8, in the order of the menu, or hold Ctrl and turn the mouse wheel over the contents. The views with big icons, tiles and content show thumbnails of photos and other files that have them. The view applies to every folder in the window, and new windows start with the one picked last. The column headings are only in the details view; in the others, sort with the toolbar, and filters stay on until you go to another folder |
+| Filter the contents | Point at a column heading, click the arrow at its right-hand end and tick what to show, as in Explorer: types, sizes, dates ("Last week"), first letters and so on, whichever the folder has. Ticks in one column add to each other, and filters on several columns combine. A ✓ marks a filtered column's heading. Esc, or a click elsewhere, closes the list. Untick everything to clear a filter; going to another folder, or hiding the column, clears it too |
+| Choose the columns | Right-click the column headings and tick the ones to show: Date modified, Type, Size, Date created, Date accessed, File extension and Attributes. Name is always shown, as in Explorer. Drag a heading to move its column. The choice, order and widths are remembered and apply to every folder and open window |
+| Show hidden files and folders | Click ⋯ on the toolbar, pick Options and tick Show hidden files and folders. Hidden items show with faded icons, as in Explorer |
+| Filter by exact dates | Click ⋯ on the toolbar, pick Options and tick Show a calendar in the filters of date columns. Those filters then have a calendar above the choices: click a day, or drag across several, and untick the box above it to clear them. Off unless ticked, and remembered |
+| Show or hide the toolbar | Click ⋯ on the toolbar, pick Options and untick Show the toolbar. To show it again, click the ⚙ button, which is at the right-hand end of the address bar while the toolbar is hidden. It is shown unless unticked, and the choice is remembered and applies to every open window |
+| Show or hide the navigation pane | Click View on the toolbar, point at Show and click Navigation pane. Without it, the contents take up the whole width. It is shown unless unticked, and the choice is remembered and applies to every open window. If the toolbar is hidden, show that first, with the ⚙ button |
+| Fit more items in | Click View on the toolbar, point at Show and click Compact view. The rows in both panes are then closer together, by as much as in Explorer, in the details, list and small icons views. Off unless ticked, and the choice is remembered and applies to every open window |
+| Resize the panes | Drag the gap between them. New windows start with the position it was last dragged to |
+
+The folder being shown updates by itself when something outside the app changes it: files and
+folders that are added, deleted, renamed or saved show up within about a second, keeping
+the selection and scroll position. If the folder itself is deleted or renamed, the
+folder above it is shown. Some network drives don't report changes; use Refresh there.
+
+Hidden files and folders are left out unless they are turned on in Options. The choice is
+remembered (in the registry, under `HKEY_CURRENT_USER\Software\RS File Explorer`) and applies
+to every open window. Windows' own protected files, such as `desktop.ini` and `pagefile.sys`,
+are always left out, as they are in Explorer unless a separate setting is changed.
+
+## Low memory by design
+
+The explorer uses the Win32 TreeView and ListView controls that are part of Windows, rather
+than a GUI framework, so there is no GPU renderer or font atlas to load:
+
+- Icons come from the system image list that Windows already has in memory.
+- Tree branches are read only when you expand them, and the tree keeps no copy of folder paths.
+- The contents list runs in virtual mode: it stores no text, and formats each visible cell
+  only when it is drawn. Only one compact record per item in the current folder is kept.
+- Thumbnails and big icons are made only for items that are drawn, and only in the views that
+  show them. They are kept up to a limit of 32 MB, and dropped on leaving the folder.
+- The release build is optimized for size (about 300 KB) and needs only Windows' own DLLs.
+
+## Building
+
+Install Rust from <https://rustup.rs> (with the MSVC toolchain, which brings the Windows SDK's
+resource compiler used to embed the app icon), then:
+
+```
+cargo build --release
+```
+
+The program is at `target\release\rs-file-explorer.exe`. Run it straight away with `cargo run --release`.
+
+Run the tests with `cargo test`.
+
+The app icon is `assets/icon.ico`, drawn by `assets/make_icon.py` (needs Pillow).

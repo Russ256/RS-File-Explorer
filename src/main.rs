@@ -1,0 +1,34 @@
+//! RS File Explorer: a small, native Windows file explorer.
+//!
+//! The window is built directly on Win32 common controls (TreeView and ListView), so it
+//! needs no GUI framework or GPU renderer and uses very little memory.
+
+// No console window behind the explorer.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod dnd;
+#[cfg(windows)]
+mod filter;
+mod fs_model;
+mod icons;
+#[cfg(windows)]
+mod options;
+#[cfg(windows)]
+mod pictures;
+#[cfg(windows)]
+mod quick;
+mod recycle;
+#[cfg(windows)]
+mod win;
+
+#[cfg(windows)]
+fn main() {
+    win::run();
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("RS File Explorer runs on Windows only.");
+    std::process::exit(1);
+}
