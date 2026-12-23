@@ -107,9 +107,6 @@ const CMD_BACK: i32 = 101;
 const CMD_FORWARD: i32 = 102;
 const CMD_UP: i32 = 103;
 const CMD_REFRESH: i32 = 104;
-/// The button right of the address bar, shown only while the toolbar is hidden: Options is
-/// otherwise on the toolbar's See more menu.
-const CMD_OPTIONS: i32 = 105;
 // The toolbar under the address bar.
 const CMD_CUT: i32 = 111;
 const CMD_COPY: i32 = 112;
@@ -402,13 +399,10 @@ struct App {
     sort: Cell<(Column, bool)>,
     /// The Back/Forward/Up/Refresh buttons.
     toolbar: HWND,
-    /// The Options button, at the right-hand end of the bar. Hidden while the toolbar is shown.
-    options_bar: HWND,
     options: Cell<Options>,
     /// Sent by every window of the app when it saves the options.
     options_message: u32,
-    /// The Cut/Copy/Paste/Rename/Delete, Sort, View and See more buttons, under the address bar (see
-    /// `Options::toolbar`).
+    /// The Cut/Copy/Paste/Rename/Delete, Sort, View and See more buttons, under the address bar.
     command_bar: HWND,
     /// The status bar along the bottom: item count and selection.
     status: HWND,
@@ -753,7 +747,6 @@ impl App {
         }
         for (toolbar, width) in [
             (self.toolbar, BUTTON_WIDTH),
-            (self.options_bar, BUTTON_WIDTH),
             (self.command_bar, COMMAND_WIDTH),
         ] {
             send(toolbar, WM_SETFONT, fonts.icon as usize, 1);
@@ -807,15 +800,6 @@ impl App {
         let split = self.split();
         unsafe {
             MoveWindow(self.toolbar, pad, pad, buttons_w, bar_h, 1);
-            let options_w = self.px(BUTTON_WIDTH);
-            MoveWindow(
-                self.options_bar,
-                w - pad - options_w,
-                pad,
-                options_w,
-                bar_h,
-                1,
-            );
             MoveWindow(
                 self.command_bar,
                 pad,
@@ -825,10 +809,6 @@ impl App {
                 bar_h,
                 1,
             );
-            let shown = self.options.get().toolbar;
-            ShowWindow(self.command_bar, if shown { SW_SHOWNA } else { SW_HIDE });
-            // Without the toolbar there has to be another way to the options, to show it again.
-            ShowWindow(self.options_bar, if shown { SW_HIDE } else { SW_SHOWNA });
             // A single-line edit box always draws its text at the top, so the edit has no
             // border of its own and is exactly one line tall, centred in a box we draw.
             let address_box = self.address_box();
@@ -901,16 +881,10 @@ impl App {
         let left = pad + 4 * self.px(BUTTON_WIDTH) + pad;
         let height = self.px(ADDRESS_HEIGHT);
         let top = pad + (self.px(BAR_HEIGHT) - height) / 2;
-        // The Options button is only there while the toolbar isn't (see `layout`).
-        let options_w = if self.options.get().toolbar {
-            0
-        } else {
-            self.px(BUTTON_WIDTH) + pad
-        };
         RECT {
             left,
             top,
-            right: (rc.right - pad - options_w).max(left),
+            right: (rc.right - pad).max(left),
             bottom: top + height,
         }
     }
@@ -920,14 +894,9 @@ impl App {
         self.px(6.0) + self.px(BAR_HEIGHT) + self.px(6.0)
     }
 
-    /// Where the two panes start, below the address bar and the toolbar if it is shown.
+    /// Where the two panes start, below the address bar and the toolbar.
     fn panes_top(&self) -> i32 {
-        let toolbar_h = if self.options.get().toolbar {
-            self.px(BAR_HEIGHT) + self.px(6.0)
-        } else {
-            0
-        };
-        self.address_bottom() + toolbar_h
+        self.address_bottom() + self.px(BAR_HEIGHT) + self.px(6.0)
     }
 
     /// Where the splitter is: where the user put it, or as near as fits in the window. That
@@ -988,15 +957,13 @@ impl App {
                 FillRect(dc, &line, GetSysColorBrush(COLOR_3DLIGHT));
             }
             // A thin line between the toolbar and the panes, as in Explorer.
-            if self.options.get().toolbar {
-                let edge = RECT {
-                    left: 0,
-                    top: top - line_w,
-                    right: rc.right,
-                    bottom: top,
-                };
-                FillRect(dc, &edge, GetSysColorBrush(COLOR_3DLIGHT));
-            }
+            let edge = RECT {
+                left: 0,
+                top: top - line_w,
+                right: rc.right,
+                bottom: top,
+            };
+            FillRect(dc, &edge, GetSysColorBrush(COLOR_3DLIGHT));
             // The address box: a thin grey border around white.
             let address_box = self.address_box();
             FillRect(dc, &address_box, GetSysColorBrush(COLOR_3DSHADOW));
@@ -2878,7 +2845,7 @@ impl App {
                 send(self.tree, TVM_ENSUREVISIBLE, 0, selected);
             }
         }
-        if (old.toolbar, old.navigation_pane) != (options.toolbar, options.navigation_pane) {
+        if old.navigation_pane != options.navigation_pane {
             let focus = unsafe { GetFocus() };
             if !options.navigation_pane && [self.tree, self.quick].contains(&focus) {
                 // Don't leave the keyboard in a pane that is about to be hidden.
@@ -2886,7 +2853,7 @@ impl App {
             }
             self.layout();
             let selected = self.selected_tree_item();
-            if options.navigation_pane && !old.navigation_pane && selected != 0 {
+            if options.navigation_pane && selected != 0 {
                 send(self.tree, TVM_ENSUREVISIBLE, 0, selected);
             }
         }
@@ -5466,7 +5433,6 @@ impl App {
                     CMD_FORWARD => w!("Forward (Alt+Right Arrow)"),
                     CMD_UP => w!("Up to parent folder (Alt+Up Arrow)"),
                     CMD_REFRESH => w!("Refresh (F5)"),
-                    CMD_OPTIONS => w!("Options"),
                     CMD_CUT => w!("Cut (Ctrl+X)"),
                     CMD_COPY => w!("Copy (Ctrl+C)"),
                     CMD_PASTE => w!("Paste (Ctrl+V)"),
@@ -5619,7 +5585,6 @@ impl App {
                 CMD_FORWARD => self.go_forward(),
                 CMD_UP => self.go_up(),
                 CMD_REFRESH => self.refresh(),
-                CMD_OPTIONS => self.show_options(),
                 command @ CMD_CUT..=CMD_DELETE => self.run_command(command),
                 _ => return None,
             },
@@ -6644,13 +6609,6 @@ pub fn run() {
                 (CMD_REFRESH, w!("\u{E72C}")),
             ],
         );
-        let options_bar = create_toolbar(
-            main,
-            icon_font,
-            scale,
-            BUTTON_WIDTH,
-            &[(CMD_OPTIONS, w!("\u{E713}"))],
-        );
         // In the order Explorer has them.
         let command_bar = create_toolbar(
             main,
@@ -6790,7 +6748,6 @@ pub fn run() {
             file_icons: RefCell::new(HashMap::new()),
             sort: Cell::new((Column::Name, true)),
             toolbar,
-            options_bar,
             command_bar,
             options: Cell::new(options),
             options_message: options::changed_message(),
