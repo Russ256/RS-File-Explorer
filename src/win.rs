@@ -179,6 +179,7 @@ const MENU_RENAME: i32 = 8;
 const MENU_COPY_PATH: i32 = 9;
 const MENU_NEW_WINDOW: i32 = 10;
 const MENU_PIN: i32 = 11;
+const MENU_TERMINAL: i32 = 12;
 
 /// What a right-click menu or Alt+Enter applies to.
 #[derive(Clone, Copy)]
@@ -4062,6 +4063,38 @@ impl App {
         };
     }
 
+    /// "Open in Terminal": starts Windows Terminal in the folder or drive or, on a computer
+    /// without it, Windows PowerShell.
+    ///
+    /// The folder is given as the directory to start in, not as an argument, because Terminal
+    /// takes a `;` in its arguments as the end of a command. The programs need full paths, as
+    /// Windows would otherwise look for them in that folder first.
+    fn open_in_terminal(&self, target: Target) {
+        let Some(folder) = self.folder_of(target) else {
+            return;
+        };
+        let terminal = expand_environment("%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe");
+        // It is an app execution alias, a kind of link that `Path::exists` can't follow.
+        let (program, arg) = if std::fs::symlink_metadata(&terminal).is_ok() {
+            (terminal, w!("-d ."))
+        } else {
+            let powershell = "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+            (expand_environment(powershell), null())
+        };
+        let program = wide(&program);
+        let folder = wide_path(&folder);
+        unsafe {
+            ShellExecuteW(
+                self.main,
+                w!("open"),
+                program.as_ptr(),
+                arg,
+                folder.as_ptr(),
+                SW_SHOWNORMAL,
+            )
+        };
+    }
+
     /// Files and folders can be deleted; "This PC", drives and the folder being shown (from empty
     /// space in the list) can't.
     fn can_delete(&self, target: Target) -> bool {
@@ -4855,18 +4888,26 @@ impl App {
             send(self.quick, TVM_SELECTITEM, highlight, quick_item);
         }
         let pin_choice = self.pin_choice(target);
+        let is_folder = self.folder_of(target).is_some();
         let command = unsafe {
             let menu = CreatePopupMenu();
+            let add_terminal = || {
+                let text = w!("Open in T&erminal");
+                AppendMenuW(menu, MF_STRING, MENU_TERMINAL as usize, text);
+            };
             if !matches!(target, Target::CurrentFolder) {
                 AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, w!("&Open"));
                 SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
-                if is_this_pc || self.folder_of(target).is_some() {
+                if is_this_pc || is_folder {
                     AppendMenuW(
                         menu,
                         MF_STRING,
                         MENU_NEW_WINDOW as usize,
                         w!("Open in new &window"),
                     );
+                }
+                if is_folder {
+                    add_terminal();
                 }
                 if let Some(choice) = &pin_choice {
                     let text = match choice {
@@ -4875,6 +4916,9 @@ impl App {
                     };
                     AppendMenuW(menu, MF_STRING, MENU_PIN as usize, text);
                 }
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            } else if is_folder {
+                add_terminal();
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
             if self.can_delete(target) {
@@ -4940,6 +4984,7 @@ impl App {
                 }
             }
             (MENU_NEW_WINDOW, _) => self.open_in_new_window(target),
+            (MENU_TERMINAL, _) => self.open_in_terminal(target),
             (MENU_PROPERTIES, _) => self.show_properties(target),
             (MENU_DELETE, _) => self.delete(target),
             (MENU_UNDO, _) => self.undo(),
