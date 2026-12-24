@@ -27,7 +27,7 @@ cargo clippy --target x86_64-pc-windows-msvc            # needs llvm-rc (package
 cargo build --release --target x86_64-pc-windows-gnu    # needs gcc-mingw-w64-x86-64; makes a runnable .exe
 ```
 
-There are no UI tests in the repository. `.github/workflows/ci.yml` runs the formatting check, the unit tests and Clippy (for the Windows target, with warnings as errors) on pull requests and `main`; run the same before pushing. `claude-review.yml` has Claude review pull requests, and `claude.yml` answers `@claude` in comments. `.github/workflows/release.yml` is run by hand to publish a release (see `README.md`); it stamps the version typed in, so `Cargo.toml`'s isn't raised for a release.
+`.github/workflows/ci.yml` runs the formatting check, the unit tests and Clippy (for the Windows target, with warnings as errors) on pull requests and `main`; run the same before pushing. `claude-review.yml` has Claude review pull requests, and `claude.yml` answers `@claude` in comments. `.github/workflows/release.yml` is run by hand to publish a release (see `README.md`); it stamps the version typed in, so `Cargo.toml`'s isn't raised for a release.
 
 ## Branches
 
