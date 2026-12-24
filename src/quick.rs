@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
 
 use crate::com::{Com, get, get_text, method, wide_path};
-use crate::fs_model::{self, Entry, HiddenItems};
+use crate::fs_model::{self, Entry, HiddenItems, Privacy};
 use crate::jump_list;
 use crate::recycle;
 
@@ -57,7 +57,7 @@ pub struct QuickLink {
     pub path: PathBuf,
     /// In the system image list.
     pub icon: i32,
-    /// Or else there because it is used often. Explorer shows those on its Home page only.
+    /// Or else there because it is used often.
     pub pinned: bool,
     /// Where it is, in Explorer's words: "Stored locally", say.
     pub location: String,
@@ -302,8 +302,8 @@ static UPDATING_JUMP_LIST: Mutex<()> = Mutex::new(());
 
 /// Reads the links and recent files on a thread of its own, as Windows takes over a tenth of a
 /// second to give them, and sends `message` to `window` each time `take` has some of it. The
-/// thread then puts the pinned links on the taskbar's list too.
-pub fn start_reading(window: HWND, message: u32) {
+/// thread then puts the pinned links on the taskbar's list too. `privacy` says what to leave out.
+pub fn start_reading(window: HWND, message: u32, privacy: Privacy) {
     let number = {
         let mut reading = READING.lock().unwrap();
         reading.0 += 1;
@@ -313,7 +313,9 @@ pub fn start_reading(window: HWND, message: u32) {
     let window = window as usize;
     std::thread::spawn(move || {
         unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
-        let (mut links, recent) = read();
+        let (mut links, mut recent) = read();
+        links.retain(|link| link.pinned || privacy.shows_folder(&link.path, &recent));
+        recent.retain(|&(_, used)| privacy.shows_file(used));
         // If another reading was started since, this one may be out of date.
         let give = |put: &dyn Fn(&mut Found)| {
             let mut reading = READING.lock().unwrap();

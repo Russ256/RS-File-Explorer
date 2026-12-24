@@ -1758,6 +1758,50 @@ try {
     Send-Keys '%{LEFT}'
     Check 'and Back returns from it' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }
 
+    # Privacy, which isn't shared with File Explorer.
+    function Get-Recent { @([Native]::Rows($app.MainWindowHandle).Name) }
+    function Get-Shown { "$((Get-ItemProperty $explorerKey).ShowRecent) $((Get-ItemProperty $explorerKey).ShowFrequent)" }
+    $explorers = Get-Shown
+    $recentBox = 'Show &recently used files'
+    $oftenBox = 'Show &frequently used folders'
+    Open-Options 'General'
+    Check 'recent files and folders used often are shown at first' {
+        [Native]::OptionButton($recentBox)[3] -eq 1 -and [Native]::OptionButton($oftenBox)[3] -eq 1
+    }
+    Save-Screen '22-privacy'
+    Click-OptionButton $recentBox
+    Click-OptionButton $oftenBox
+    Send-Keys '{ENTER}'
+    Check 'the app remembers not to show them' {
+        (Get-ItemProperty $own).ShowRecent -eq 0 -and (Get-ItemProperty $own).ShowFrequent -eq 0
+    }
+    Check 'Home is then without recent files' {
+        -not [Native]::HasList($app.MainWindowHandle) -and [Native]::Tiles($app.MainWindowHandle).Name -contains 'Documents'
+    }
+    Save-Screen '22-home-without-recent-files'
+    Open-Options 'General'
+    Click-OptionButton $recentBox
+    Click-OptionButton $oftenBox
+    Send-Keys '{ENTER}'
+    Check 'and has them again' { (Get-Recent) -contains 'one.txt' }
+    Open-Options 'General'
+    Click-OptionButton '&Clear'
+    Check 'Clear empties the recent files at once' {
+        [Native]::HasList($app.MainWindowHandle) -and -not (Get-Recent) -and [Native]::OptionButton('&Clear')
+    }
+    Save-Screen '22-cleared'
+    Send-Keys '{ESC}'
+    Check 'the pinned folders stay' { [Native]::Tiles($app.MainWindowHandle).Name -contains 'Documents' }
+    Check 'File Explorer keeps its own choices' { (Get-Shown) -eq $explorers }
+    Check 'and its own recent files' {
+        $shell = (New-Object -ComObject Shell.Application).Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}')
+        @($shell.Items() | ForEach-Object Path) -like '*one.txt'
+    }
+    Start-Sleep 2
+    [Native]::AddRecent("$folder\picture.png")
+    Check 'a file used after that is shown, alone' { "$(Get-Recent)" -eq 'picture.png' }
+    Save-Screen '22-used-after-clearing'
+
     $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
     # What it opens to.
     function Check-Start([string] $title) {

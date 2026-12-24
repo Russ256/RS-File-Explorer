@@ -46,31 +46,37 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 /// the drop-down list are WS_CHILD, WS_VISIBLE, WS_VSCROLL, WS_TABSTOP and CBS_DROPDOWNLIST. The tick
 /// boxes with two lines of text are BS_TOP and BS_MULTILINE.
 const OPTIONS_PAGES: &str = r#"
-2 DIALOGEX 0, 0, 240, 178
+2 DIALOGEX 0, 0, 240, 209
 STYLE 0x48C00048
 CAPTION "General"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
     LTEXT "&Open RS File Explorer to:", -1, 7, 9, 96, 10
     CONTROL "", 140, "ComboBox", 0x50210003, 106, 7, 127, 60
-    GROUPBOX "Browse folders", -1, 7, 27, 226, 46
-    CONTROL "", 112, "Static", 0x50000003, 14, 40, 20, 20
-    AUTORADIOBUTTON "Open each folder in the sa&me window", 110, 42, 38, 184, 12, 0x00030000
-    AUTORADIOBUTTON "Open each folder in its own &window", 111, 42, 53, 184, 12
-    GROUPBOX "Click items as follows", -1, 7, 80, 226, 76, 0x00020000
-    CONTROL "", 124, "Static", 0x50000003, 14, 93, 20, 20
-    AUTORADIOBUTTON "&Single-click to open an item (point to select)", 120, 42, 91, 184, 12, 0x00030000
-    AUTORADIOBUTTON "&Double-click to open an item (single-click to select)", 121, 42, 136, 184, 12
-    AUTORADIOBUTTON "Underline icon titles consistent with my &browser", 122, 54, 106, 172, 12, 0x00030000
-    AUTORADIOBUTTON "Underline icon titles only when I &point at them", 123, 54, 121, 172, 12
+    GROUPBOX "Browse folders", -1, 7, 26, 226, 40
+    CONTROL "", 112, "Static", 0x50000003, 14, 38, 20, 20
+    AUTORADIOBUTTON "Open each folder in the sa&me window", 110, 42, 36, 184, 12, 0x00030000
+    AUTORADIOBUTTON "Open each folder in its own &window", 111, 42, 49, 184, 12
+    GROUPBOX "Click items as follows", -1, 7, 71, 226, 66, 0x00020000
+    CONTROL "", 124, "Static", 0x50000003, 14, 83, 20, 20
+    AUTORADIOBUTTON "&Single-click to open an item (point to select)", 120, 42, 81, 184, 12, 0x00030000
+    AUTORADIOBUTTON "&Double-click to open an item (single-click to select)", 121, 42, 120, 184, 12
+    AUTORADIOBUTTON "Underline icon titles consistent with my &browser", 122, 54, 94, 172, 12, 0x00030000
+    AUTORADIOBUTTON "Underline icon titles only when I &point at them", 123, 54, 107, 172, 12
+    GROUPBOX "Privacy", -1, 7, 142, 226, 60, 0x00020000
+    CONTROL "", 153, "Static", 0x50000003, 14, 154, 20, 20
+    AUTOCHECKBOX "Show &recently used files", 150, 42, 152, 184, 12, 0x00030000
+    AUTOCHECKBOX "Show &frequently used folders", 151, 42, 165, 184, 12
+    LTEXT "Clear RS File Explorer history", -1, 42, 185, 130, 10
+    PUSHBUTTON "&Clear", 152, 183, 182, 43, 14
 END
-3 DIALOGEX 0, 0, 240, 178
+3 DIALOGEX 0, 0, 240, 209
 STYLE 0x48C00048
 CAPTION "View"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
     LTEXT "&Advanced settings:", -1, 7, 7, 226, 10
-    CONTROL "", 100, "SysTreeView32", 0x50811020, 7, 19, 226, 152
+    CONTROL "", 100, "SysTreeView32", 0x50811020, 7, 19, 226, 183
 END
 4 DIALOGEX 0, 0, 240, 168
 STYLE 0x48C00048

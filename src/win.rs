@@ -61,7 +61,9 @@ use crate::icons::{self, Icon, Mark};
 use crate::linux;
 use crate::new_menu::NewMenu;
 use crate::open_with::{self, OpenWith, Opener};
-use crate::options::{self, ExplorerSettings, Options, Underline, WM_OPTIONS_PICKED};
+use crate::options::{
+    self, ExplorerSettings, Options, Underline, WM_CLEAR_HISTORY, WM_OPTIONS_PICKED,
+};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, QuickLink};
 use crate::recycle;
@@ -2883,7 +2885,7 @@ impl App {
         const NAVIGATION_PANE: usize = 100;
         const COMPACT: usize = 101;
         // Finishes a name being typed, as changing the view moves the items.
-        if !self.at_home() || !self.home_closed.get()[1] {
+        if !self.at_home() || !self.recent_closed() {
             unsafe { SetFocus(self.list) };
         }
         let options = self.options.get();
@@ -3658,7 +3660,7 @@ impl App {
     /// Starts reading the links again. `show_quick_links` follows.
     fn read_quick_links(&self) {
         unsafe { KillTimer(self.main, TIMER_QUICK_CHANGED) };
-        quick::start_reading(self.main, WM_QUICK_READ);
+        quick::start_reading(self.main, WM_QUICK_READ, self.options.get().privacy);
     }
 
     /// Shows the links and recent files that were read, if they changed. Called when
@@ -3691,7 +3693,8 @@ impl App {
         }
     }
 
-    /// Puts Home and, unless the options say not to, the pinned links in the Quick access panel.
+    /// Puts Home and, unless the options say not to, the links in the Quick access panel: the
+    /// pinned ones and then those to folders used often.
     fn fill_quick_panel(&self) {
         let links = if self.options.get().quick_access {
             self.quick_links.borrow().clone()
@@ -3705,11 +3708,11 @@ impl App {
             self.quick, TVI_ROOT, TVI_LAST, "Home", home, home, HOME_LINK,
         );
         tree_set_has_children(self.quick, item, false);
-        if links.iter().any(|link| link.pinned) {
+        if !links.is_empty() {
             let item = tree_insert(self.quick, TVI_ROOT, TVI_LAST, "", home, home, LINE_LINK);
             tree_set_has_children(self.quick, item, false);
         }
-        for (index, link) in links.iter().enumerate().filter(|(_, link)| link.pinned) {
+        for (index, link) in links.iter().enumerate() {
             let icon = self.row_icon(link.icon);
             let item = tree_insert(
                 self.quick,
@@ -4056,7 +4059,8 @@ impl App {
         };
         let inner = left + self.px(HOME_INDENT);
         let (tile, row) = self.tile_spacing(client.right - inner);
-        let [tiles_closed, recent_closed] = self.home_closed.get();
+        let tiles_closed = self.home_closed.get()[0];
+        let recent_closed = self.recent_closed();
         let rows = match self.quick_links.borrow().len() {
             _ if tiles_closed => 0,
             count => fs_model::tile_rows(count, tile, client.right - inner),
@@ -4073,7 +4077,11 @@ impl App {
         };
         let heading = part(left, top, self.px(HOME_HEADING));
         let tiles = part(inner, heading.bottom, height);
-        let second = part(left, tiles.bottom, self.px(HOME_HEADING));
+        let second = if self.options.get().privacy.recent {
+            part(left, tiles.bottom, self.px(HOME_HEADING))
+        } else {
+            RECT::default()
+        };
         let rest = if recent_closed {
             0
         } else {
@@ -4084,6 +4092,12 @@ impl App {
             headings: [heading, second],
             tiles,
         })
+    }
+
+    /// Whether the recent files on the Home page can't be seen: they are closed, or the options
+    /// say not to show them, and then they have no heading either.
+    fn recent_closed(&self) -> bool {
+        self.home_closed.get()[1] || !self.options.get().privacy.recent
     }
 
     /// Draws the headings of the Home page, with the arrows that close and open its parts.
@@ -4099,6 +4113,9 @@ impl App {
             .zip(texts)
             .zip(self.home_closed.get())
         {
+            if place.bottom <= place.top {
+                continue;
+            }
             let arrow = if closed {
                 w!("\u{E76C}")
             } else {
@@ -4247,7 +4264,7 @@ impl App {
     /// How wide the columns of the recent files are: the name, the date and where each is.
     fn recent_widths(&self) -> [i32; 3] {
         // The list isn't resized while it is closed.
-        let closed = self.home_closed.get()[1];
+        let closed = self.recent_closed();
         let list = if closed { self.tiles } else { self.list };
         let mut client: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(list, &mut client) };
@@ -4386,6 +4403,10 @@ impl App {
         }
         if old.quick_access != options.quick_access {
             self.update_quick_access();
+        }
+        if old.privacy != options.privacy {
+            self.layout();
+            self.read_quick_links();
         }
         // Without its link to show where we are, the tree has to.
         if options.link_in_tree || !options.quick_access {
@@ -6154,7 +6175,7 @@ impl App {
             // Not while the recent files are closed, and can't be seen.
             Target::Item(index) => {
                 !self.showing_roots()
-                    && !(self.at_home() && self.home_closed.get()[1])
+                    && !(self.at_home() && self.recent_closed())
                     && !self.is_in_archive(index)
                     && !self.archived_selected()
             }
@@ -7702,7 +7723,11 @@ impl App {
                     CDDS_ITEMPREPAINT if draw.nmcd.lItemlParam == HOME_LINK => 0,
                     CDDS_ITEMPREPAINT => CDRF_NOTIFYPOSTPAINT as isize,
                     CDDS_ITEMPOSTPAINT => {
-                        self.paint_pin(draw);
+                        let index = draw.nmcd.lItemlParam as usize;
+                        let links = self.quick_links.borrow();
+                        if links.get(index).is_some_and(|link| link.pinned) {
+                            self.paint_pin(draw);
+                        }
                         0
                     }
                     _ => 0,
@@ -8134,6 +8159,12 @@ impl App {
                 // The other options are saved with them.
                 self.save_column_widths();
                 self.change_options(self.options.get().with_picked(wparam as isize, lparam));
+            }
+            WM_CLEAR_HISTORY => {
+                self.save_column_widths();
+                let mut options = self.options.get();
+                options.privacy.cleared = filetime_now();
+                self.change_options(options);
             }
             WM_UPDATE_STATUS => self.update_status(),
             WM_COLUMNS_DRAGGED => self.columns_dragged(),
