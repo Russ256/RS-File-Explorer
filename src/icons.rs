@@ -110,6 +110,14 @@ pub const INVERT_SELECTION: Icon = Icon {
     accent_to: SIZE,
 };
 
+/// The start of a path, `:\`, in a frame.
+pub const COPY_PATH: Icon = plain(&[
+    Frame(0.5, 2.5, 15.5, 13.5, 2.0),
+    Line(4.5, 6.0, 4.5, 6.5),
+    Line(4.5, 10.0, 4.5, 10.5),
+    Line(8.0, 5.0, 11.5, 11.0),
+]);
+
 /// A folder.
 pub const CURRENT_FOLDER: Icon = plain(&[
     Frame(1.5, 5.5, 14.5, 13.5, 1.5),
@@ -282,6 +290,22 @@ pub fn width(size: usize) -> usize {
     (MARK_SPACE * size as f32 / SIZE).round() as usize + size
 }
 
+/// The width of a picture from `draw_mark`, on the scale of `SIZE`.
+const MARK_WIDTH: f32 = 12.0;
+
+/// The pixels of a mark alone, as `draw` gives them, for an item without an icon.
+pub fn draw_mark(mark: Mark, size: usize, color: u32) -> Vec<u32> {
+    let scale = size as f32 / SIZE;
+    let width = (MARK_WIDTH * scale).round() as usize;
+    let middle = |pixel: usize| (pixel as f32 + 0.5) / scale;
+    (0..width * size)
+        .map(|i| {
+            let (x, y) = (middle(i % width), middle(i / width));
+            tinted(coverage(mark.strokes(), x, y, scale), color)
+        })
+        .collect()
+}
+
 /// The pixels of an icon with a mark in front of it, `size` tall, from the top down, as Windows
 /// blends them: alpha, red, green and blue from the highest byte, with the colours multiplied by
 /// the alpha. The two colours given are Windows `COLORREF`s.
@@ -364,6 +388,14 @@ mod tests {
         assert_eq!(filled(&SELECT_ALL), [true; 4]);
         assert_eq!(filled(&SELECT_NONE), [false; 4]);
         assert_eq!(filled(&INVERT_SELECTION), [true, false, false, true]);
+    }
+
+    #[test]
+    fn marks_alone_are_like_those_beside_icons() {
+        let beside = draw(&for_view(View::Tiles), Mark::Tick, 16, 0, 0);
+        let alone = draw_mark(Mark::Tick, 16, 0);
+        assert!((0..16).all(|y| alone[y * 12..][..12] == beside[y * 44..][..12]));
+        assert!(draw_mark(Mark::None, 16, 0).iter().all(|&pixel| pixel == 0));
     }
 
     #[test]

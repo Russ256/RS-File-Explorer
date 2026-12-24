@@ -143,6 +143,23 @@ impl View {
     }
 }
 
+/// The middle of a picture `width` pixels wide, as a square of `size`. Where the picture is
+/// smaller than that, the square is see-through.
+pub fn centre_square(pixels: &[u32], width: usize, size: usize) -> Vec<u32> {
+    let height = pixels.len() / width;
+    // Where a place in the square is in the picture, along one side.
+    let from = |place: usize, side: usize| {
+        (place + side.saturating_sub(size) / 2).checked_sub(size.saturating_sub(side) / 2)
+    };
+    (0..size * size)
+        .map(|i| {
+            let x = from(i % size, width).filter(|&x| x < width);
+            let y = from(i / size, height).filter(|&y| y < height);
+            x.zip(y).map_or(0, |(x, y)| pixels[y * width + x])
+        })
+        .collect()
+}
+
 /// Gets a picture's pixels (alpha, red, green, blue, from the highest byte) ready to be
 /// blended by Windows, which wants the colours already multiplied by the alpha. The shell
 /// gives some pictures that way and others not. Returns whether to use the alpha at all.
@@ -2806,6 +2823,21 @@ mod tests {
         assert!(!history.can_redo());
         assert_eq!(history.take_done(), Some("delete"));
         assert_eq!(history.take_done(), Some("copy"));
+    }
+
+    #[test]
+    fn centre_squares() {
+        // Three wide and two tall.
+        let pixels = [1, 2, 3, 4, 5, 6];
+        assert_eq!(centre_square(&pixels, 3, 1), [2]);
+        assert_eq!(centre_square(&pixels, 3, 2), [1, 2, 4, 5]);
+        assert_eq!(
+            centre_square(&pixels, 3, 4),
+            [0, 0, 0, 0, 1, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 0]
+        );
+        // A row icon has space around it.
+        let row: Vec<u32> = (0..20 * 21).collect();
+        assert_eq!(centre_square(&row, 20, 16)[0], 2 * 20 + 2);
     }
 
     #[test]
