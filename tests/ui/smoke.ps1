@@ -1791,11 +1791,15 @@ try {
     }
     Save-Screen '22-cleared'
     Send-Keys '{ESC}'
+    Check 'so are the folders used often' {
+        [Native]::Tiles($app.MainWindowHandle).Name -notcontains (Split-Path -Leaf $folder)
+    }
     Check 'the pinned folders stay' { [Native]::Tiles($app.MainWindowHandle).Name -contains 'Documents' }
     Check 'File Explorer keeps its own choices' { (Get-Shown) -eq $explorers }
-    Check 'and its own recent files' {
+    Check 'its lists, which are the same, are cleared too' {
         $shell = (New-Object -ComObject Shell.Application).Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}')
-        @($shell.Items() | ForEach-Object Path) -like '*one.txt'
+        $paths = @($shell.Items() | ForEach-Object Path)
+        $paths.Count -and -not ($paths -like "$folder*")
     }
     Start-Sleep 2
     [Native]::AddRecent("$folder\picture.png")

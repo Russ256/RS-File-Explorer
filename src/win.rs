@@ -1162,14 +1162,14 @@ impl App {
         };
     }
 
-    /// The height of the Quick access panel: as many rows as it has, up to half of the space. It
-    /// scrolls if there are more.
+    /// The height of the Quick access panel: as many rows as it has, up to two thirds of the
+    /// space. It scrolls if there are more.
     fn quick_height(&self) -> i32 {
         let rows = send(self.quick, TVM_GETCOUNT, 0, 0) as i32;
         let row = send(self.quick, TVM_GETITEMHEIGHT, 0, 0) as i32;
         let space = (self.panes_bottom() - self.panes_top()).max(0);
         // Whole rows only, or the last one would be cut off.
-        rows.min(space / 2 / row.max(1)) * row
+        rows.min(space * 2 / 3 / row.max(1)) * row
     }
 
     /// Where the Quick access panel starts: with as much space above Home as there is between it
@@ -8161,10 +8161,8 @@ impl App {
                 self.change_options(self.options.get().with_picked(wparam as isize, lparam));
             }
             WM_CLEAR_HISTORY => {
-                self.save_column_widths();
-                let mut options = self.options.get();
-                options.privacy.cleared = filetime_now();
-                self.change_options(options);
+                quick::clear_history();
+                unsafe { SetTimer(hwnd, TIMER_QUICK_CHANGED, FOLDER_CHANGED_DELAY, None) };
             }
             WM_UPDATE_STATUS => self.update_status(),
             WM_COLUMNS_DRAGGED => self.columns_dragged(),

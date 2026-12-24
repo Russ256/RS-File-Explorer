@@ -21,8 +21,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
 
 use crate::com::{Com, get, get_text, method, wide_path};
-use crate::fs_model::{self, Entry, HiddenItems, Privacy};
+use crate::fs_model::{self, Entry, HiddenItems};
 use crate::jump_list;
+use crate::options::Privacy;
 use crate::recycle;
 
 /// The pinned and often used folders. Can hold a pinned Desktop that Explorer doesn't show,
@@ -314,8 +315,10 @@ pub fn start_reading(window: HWND, message: u32, privacy: Privacy) {
     std::thread::spawn(move || {
         unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
         let (mut links, mut recent) = read();
-        links.retain(|link| link.pinned || privacy.shows_folder(&link.path, &recent));
-        recent.retain(|&(_, used)| privacy.shows_file(used));
+        links.retain(|link| link.pinned || privacy.frequent);
+        if !privacy.recent {
+            recent.clear();
+        }
         // If another reading was started since, this one may be out of date.
         let give = |put: &dyn Fn(&mut Found)| {
             let mut reading = READING.lock().unwrap();
@@ -468,6 +471,12 @@ pub fn watch(window: HWND, message: u32) -> u32 {
         ILFree(folder);
         id
     }
+}
+
+/// Clears Windows' lists of the files and folders used, which Explorer shows too. The pinned
+/// folders stay.
+pub fn clear_history() {
+    unsafe { SHAddToRecentDocs(SHARD_PATHW as u32, null()) };
 }
 
 /// Whether the message sent for `watch` is about Quick access or, if `recent`, about the recent

@@ -67,7 +67,7 @@ BEGIN
     CONTROL "", 153, "Static", 0x50000003, 14, 154, 20, 20
     AUTOCHECKBOX "Show &recently used files", 150, 42, 152, 184, 12, 0x00030000
     AUTOCHECKBOX "Show &frequently used folders", 151, 42, 165, 184, 12
-    LTEXT "Clear RS File Explorer history", -1, 42, 185, 130, 10
+    LTEXT "Clear history, also in File Explorer", -1, 42, 185, 136, 10
     PUSHBUTTON "&Clear", 152, 183, 182, 43, 14
 END
 3 DIALOGEX 0, 0, 240, 209

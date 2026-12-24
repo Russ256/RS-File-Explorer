@@ -1571,38 +1571,6 @@ pub fn parse_typed_path(text: &str, current: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(format!("{root}{}", parts.join("\\"))))
 }
 
-/// What the app shows of the files and folders that were used, as Windows keeps them.
-#[derive(Clone, Copy, PartialEq)]
-pub struct Privacy {
-    /// Show the recent files.
-    pub recent: bool,
-    /// Show the folders used often.
-    pub frequent: bool,
-    /// When the user cleared it, as a FILETIME, or 0. That is only for this app: Windows' lists
-    /// stay as they are, and what was used before then is left out.
-    pub cleared: u64,
-}
-
-impl Privacy {
-    /// Whether to show a file that was last used at a time.
-    pub fn shows_file(&self, used: u64) -> bool {
-        self.recent && self.is_new(used)
-    }
-
-    /// Whether to show a folder that is used often. Windows doesn't say when it last was, so one
-    /// comes back after clearing when a file in it is used. `files` has when each last was.
-    pub fn shows_folder(&self, folder: &Path, files: &[(String, u64)]) -> bool {
-        let is_new = |(file, used): &(String, u64)| {
-            self.is_new(*used) && Path::new(file).starts_with(folder)
-        };
-        self.frequent && (self.cleared == 0 || files.iter().any(is_new))
-    }
-
-    fn is_new(&self, used: u64) -> bool {
-        self.cleared == 0 || used > self.cleared
-    }
-}
-
 /// Where an item is once `from` was renamed to `to`: None if it isn't in there, nor is it.
 pub fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     let rest = path.strip_prefix(from).ok()?;
@@ -3256,26 +3224,5 @@ mod tests {
         assert_eq!(dotted_extension("a.tar.gz"), ".gz");
         assert_eq!(dotted_extension("README"), "");
         assert_eq!(dotted_extension("odd."), "");
-    }
-
-    #[test]
-    fn history_starts_again_when_cleared() {
-        let files = [("/work/old.txt".into(), 5), ("/new/one.txt".into(), 20)];
-        let mut history = Privacy {
-            recent: true,
-            frequent: true,
-            cleared: 0,
-        };
-        assert!(history.shows_file(0));
-        assert!(history.shows_folder(Path::new("/work"), &files));
-        history.cleared = 10;
-        assert!(!history.shows_file(5));
-        assert!(history.shows_file(20));
-        assert!(!history.shows_folder(Path::new("/work"), &files));
-        assert!(history.shows_folder(Path::new("/new"), &files));
-        assert!(!history.shows_folder(Path::new("/ne"), &files));
-        (history.recent, history.frequent) = (false, false);
-        assert!(!history.shows_file(20));
-        assert!(!history.shows_folder(Path::new("/new"), &files));
     }
 }

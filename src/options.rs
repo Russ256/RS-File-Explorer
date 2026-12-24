@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::fs_model::{Columns, HiddenItems, Privacy, SearchOptions, View, Widths, switch_ticks};
+use crate::fs_model::{Columns, HiddenItems, SearchOptions, View, Widths, switch_ticks};
 
 // These match the dialog's layout in build.rs.
 const GENERAL: PCWSTR = 2 as PCWSTR;
@@ -117,7 +117,6 @@ const UNDERLINE: PCWSTR = w!("UnderlineAsBrowser");
 const START_AT_HOME: PCWSTR = w!("StartAtHome");
 const SHOW_RECENT: PCWSTR = w!("ShowRecent");
 const SHOW_FREQUENT: PCWSTR = w!("ShowFrequent");
-const CLEARED: PCWSTR = w!("HistoryCleared");
 const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
 const COLUMNS: PCWSTR = w!("ColumnOrder");
 const WIDTHS: PCWSTR = w!("ColumnWidths");
@@ -156,7 +155,8 @@ pub struct Options {
     /// Start at the Home page, and not at This PC. On unless turned off, as in Explorer, whose
     /// own choice is separate.
     pub start_at_home: bool,
-    /// What to show of what was used. Separate from Explorer's own, which has the same choices.
+    /// What to show of Windows' lists of what was used. Separate from Explorer's own choices,
+    /// though the lists are the same.
     pub privacy: Privacy,
     /// Show the pane on the left, with the Quick access links and the tree. On unless turned
     /// off, which is done from the View menu.
@@ -166,6 +166,15 @@ pub struct Options {
     pub columns: Columns,
     /// How wide the columns are.
     pub widths: Widths,
+}
+
+/// Which of Windows' lists of what was used the app shows.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Privacy {
+    /// The recent files.
+    pub recent: bool,
+    /// The folders used often.
+    pub frequent: bool,
 }
 
 impl Options {
@@ -187,7 +196,6 @@ impl Options {
             privacy: Privacy {
                 recent: number(SHOW_RECENT).is_none_or(|value| value != 0),
                 frequent: number(SHOW_FREQUENT).is_none_or(|value| value != 0),
-                cleared: number(CLEARED).unwrap_or(0),
             },
             navigation_pane: number(NAVIGATION_PANE).is_none_or(|value| value != 0),
             columns: number(COLUMNS).map_or(Columns::default(), Columns::from_bits),
@@ -221,7 +229,6 @@ impl Options {
             && write(START_AT_HOME, REG_DWORD, &start_at_home)
             && write(SHOW_RECENT, REG_DWORD, &show_recent)
             && write(SHOW_FREQUENT, REG_DWORD, &show_frequent)
-            && write(CLEARED, REG_QWORD, &self.privacy.cleared.to_le_bytes())
             && write(NAVIGATION_PANE, REG_DWORD, &navigation_pane)
             && write(COLUMNS, REG_QWORD, &self.columns.bits().to_le_bytes())
             && write(WIDTHS, REG_BINARY, &self.widths.to_bytes());
