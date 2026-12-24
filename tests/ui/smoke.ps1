@@ -220,6 +220,12 @@ function Click-Button([string] $name) {
     Click-At $x $y
 }
 
+# The magnifying glass or cross at the end of the search box.
+function Click-SearchButton {
+    $x, $y = [Native]::SearchButton($app.MainWindowHandle)
+    Click-At $x $y
+}
+
 # A submenu comes before the menu it is on, which can have an item of the same name.
 function Find-MenuItem([string] $name) {
     [Native]::MenuItems() | Where-Object Name -eq $name | Select-Object -First 1
@@ -393,15 +399,13 @@ try {
     }
     Start-Sleep 1
     Save-Screen '10-search-results'
-    Send-Keys '^f'
-    Send-Keys '{ESC}'
-    Start-Sleep 1
-    Check 'Escape in the search box keeps the results' {
+    Click-SearchButton
+    Check 'the cross closes a search that has finished' {
         $app.Refresh()
-        $app.MainWindowTitle -like 'report - Search Results*' -and
-            (Find-Item 'deep report.txt') -and -not (Find-Item 'one.txt')
+        $app.MainWindowTitle -like 'rsfe-test-*' -and (Find-Item 'one.txt')
     }
-    Save-Screen '10-search-stopped'
+    Send-Keys '%{LEFT}'
+    Check 'Back opens it again' { (Find-Item 'deep report.txt') -and -not (Find-Item 'one.txt') }
     Set-Content "$folder\top report.txt" 'top'
     Click-Button 'Search options'
     Save-Screen '10-search-options'
@@ -483,16 +487,15 @@ try {
     Send-Keys 'zzznone{ENTER}'
     Check 'a long search goes on by itself' { @(Get-Process $name).Count -eq 2 }
     Save-Screen '14-searching'
-    $x, $y = [Native]::SearchButton($app.MainWindowHandle)
-    Click-At $x $y
+    Click-SearchButton
     Check 'the cross stops it' { @(Get-Process $name).Count -eq 1 }
     Check 'and stays on the search' {
         $app.Refresh()
         $app.MainWindowTitle -like 'zzznone - Search Results*'
     }
     Save-Screen '14-search-stopped'
-    Click-Button 'Close search'
-    Check 'Close search works after that' { Find-Item 'System32' }
+    Click-SearchButton
+    Check 'a second click closes it' { Find-Item 'System32' }
     Send-Keys '^l'
     Send-Keys "$folder{ENTER}"
     Check 'back in the folder' { Find-Item 'one.txt' }

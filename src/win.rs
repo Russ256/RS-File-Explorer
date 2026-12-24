@@ -152,7 +152,7 @@ const DROP_ARROW: f32 = 8.0;
 const ADDRESS_HEIGHT: f32 = 26.0;
 /// How wide the search box is, unless that is more than a third of the window.
 const SEARCH_WIDTH: f32 = 240.0;
-/// The space at its end for the magnifying glass, or the cross that stops a search.
+/// The space at its end for the magnifying glass, or the cross that ends a search.
 const SEARCH_BUTTON: f32 = 30.0;
 /// Width and height of a new window, at 100%, if the screen has room for it.
 const OPENING_SIZE: (f32, f32) = (1100.0, 700.0);
@@ -1148,18 +1148,17 @@ impl App {
         self.options.get().columns.for_search(self.searching())
     }
 
-    /// Whether the search box has a cross at its end: while a search is running or there is
-    /// something in the box to clear.
-    fn can_stop_search(&self) -> bool {
-        let running = matches!(&*self.search.borrow(), Some(search) if search.running.is_some());
-        running || unsafe { GetWindowTextLengthW(self.search_box) } > 0
+    /// Whether the search box has a cross at its end: while there is a search, or something in
+    /// the box to clear.
+    fn has_search_cross(&self) -> bool {
+        self.searching() || unsafe { GetWindowTextLengthW(self.search_box) } > 0
     }
 
     /// Draws the magnifying glass at the end of the search box, or a cross.
     fn paint_search_button(&self, dc: HDC) {
         let mut place = self.search_frame();
         place.left = (place.right - self.px(SEARCH_BUTTON)).max(place.left);
-        let glyph = if self.can_stop_search() {
+        let glyph = if self.has_search_cross() {
             w!("\u{E711}")
         } else {
             w!("\u{E721}")
@@ -1179,12 +1178,12 @@ impl App {
         unsafe { PtInRect(&self.search_frame(), POINT { x, y }) != 0 }
     }
 
-    /// A click beside the search box's text: the cross stops the search, and anywhere else
+    /// A click beside the search box's text: the cross ends the search, and anywhere else
     /// starts typing.
     fn search_click(&self, x: i32) {
         let on_button = x >= self.search_frame().right - self.px(SEARCH_BUTTON);
-        if on_button && self.can_stop_search() {
-            self.stop_search();
+        if on_button && self.has_search_cross() {
+            self.cancel_search();
         } else {
             self.begin_search();
         }
@@ -1211,14 +1210,23 @@ impl App {
         }
     }
 
-    /// The cross in the search box, or Escape there: empties the box and stops the search. As
-    /// in Explorer, what it found stays until `close_search`, or until going somewhere else.
-    fn stop_search(&self) {
-        unsafe {
-            SetWindowTextW(self.search_box, w!(""));
-            // Also finishes a name being typed.
-            SetFocus(self.list);
+    /// The cross in the search box, or Escape there. While a search is running, only stops it,
+    /// as what it has found may be enough. After that, closes it.
+    fn cancel_search(&self) {
+        // Also finishes a name being typed.
+        unsafe { SetFocus(self.list) };
+        let running = matches!(&*self.search.borrow(), Some(search) if search.running.is_some());
+        if running {
+            self.stop_search();
+        } else {
+            unsafe { SetWindowTextW(self.search_box, w!("")) };
+            self.close_search();
         }
+    }
+
+    /// Stops the search that is running. What it found stays until `close_search`, or until
+    /// going somewhere else.
+    fn stop_search(&self) {
         // Shows what it had found up to now, and may find that it has just finished.
         self.update_search();
         let running = match self.search.borrow_mut().as_mut() {
@@ -1234,7 +1242,6 @@ impl App {
             search.stopped = true;
         }
         send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
-        self.invalidate_search_box();
         self.update_status();
     }
 
@@ -1354,7 +1361,6 @@ impl App {
                 self.invalidate_address();
             }
             send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
-            self.invalidate_search_box();
         } else {
             // At most about a tenth of the time goes on sorting what was found.
             let delay = (started.elapsed().as_millis() as u32).saturating_mul(10);
@@ -8152,7 +8158,7 @@ pub fn run() {
                         (WM_KEYDOWN, VK_RETURN) if in_address => app.address_enter(),
                         (WM_KEYDOWN, VK_ESCAPE) if in_address => app.cancel_address_edit(),
                         (WM_KEYDOWN, VK_RETURN) if in_search => app.search_enter(),
-                        (WM_KEYDOWN, VK_ESCAPE) if in_search => app.stop_search(),
+                        (WM_KEYDOWN, VK_ESCAPE) if in_search => app.cancel_search(),
                         (WM_KEYDOWN, VK_F5) if in_search => app.reload(),
                         (WM_KEYDOWN, VK_F3) => app.begin_search(),
                         // E and F
