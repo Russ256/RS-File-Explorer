@@ -31,6 +31,16 @@ const SINGLE_CLICK: i32 = 120;
 const DOUBLE_CLICK: i32 = 121;
 const UNDERLINE_AS_BROWSER: i32 = 122;
 const UNDERLINE_POINTED: i32 = 123;
+/// The list of what to open the app to, and what is on it: the first for on.
+const START: i32 = 140;
+const START_CHOICES: [PCWSTR; 2] = [w!("Home"), w!("This PC")];
+const START_HOME_BIT: isize = 16;
+/// The Privacy group on the General tab: the places of its tick boxes in `Options::ticks`, its
+/// button and its picture, which is Explorer's.
+const PRIVACY_BOXES: [(isize, i32); 2] = [(17, 150), (18, 151)];
+const CLEAR: i32 = 152;
+const PRIVACY_PICTURE: i32 = 153;
+const PRIVACY_ICON: PCWSTR = 327 as PCWSTR;
 const NO_INDEX_BOX: i32 = 130;
 const SYSTEM_FILES_BOX: i32 = 131;
 const ARCHIVES_BOX: i32 = 132;
@@ -56,10 +66,10 @@ const SINGLE_CLICK_BIT: isize = 14;
 /// The tick boxes on the Search tab. They are Windows' own settings and not in `Options`, so
 /// their bits come after those of `Options::ticks`.
 const SEARCH_BOXES: [(isize, i32, WindowsSetting); 4] = [
-    (16, NO_INDEX_BOX, NO_INDEX),
-    (17, SYSTEM_FILES_BOX, SYSTEM_FILES),
-    (18, ARCHIVES_BOX, ARCHIVES),
-    (19, FILE_CONTENTS_BOX, FILE_CONTENTS),
+    (19, NO_INDEX_BOX, NO_INDEX),
+    (20, SYSTEM_FILES_BOX, SYSTEM_FILES),
+    (21, ARCHIVES_BOX, ARCHIVES),
+    (22, FILE_CONTENTS_BOX, FILE_CONTENTS),
 ];
 /// Where a dialog has room for a number of ours, which windows-sys doesn't say.
 const DWLP_USER: i32 = 2 * size_of::<isize>() as i32;
@@ -104,10 +114,14 @@ const LINK_IN_TREE: PCWSTR = w!("QuickAccessInTree");
 const OPEN_IN_OWN_WINDOW: PCWSTR = w!("OpenInOwnWindow");
 const OPEN_WITH_SINGLE_CLICK: PCWSTR = w!("SingleClick");
 const UNDERLINE: PCWSTR = w!("UnderlineAsBrowser");
+const START_AT_HOME: PCWSTR = w!("StartAtHome");
+const SHOW_RECENT: PCWSTR = w!("ShowRecent");
+const SHOW_FREQUENT: PCWSTR = w!("ShowFrequent");
 const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
 const COLUMNS: PCWSTR = w!("ColumnOrder");
 const WIDTHS: PCWSTR = w!("ColumnWidths");
 const VIEW: PCWSTR = w!("View");
+const HOME_CONTENT: PCWSTR = w!("HomeContent");
 const SEARCH: PCWSTR = w!("SearchOptions");
 const SPLITTER: PCWSTR = w!("SplitterPosition");
 
@@ -138,6 +152,12 @@ pub struct Options {
     /// With `single_click`, underline names as the browser does links, and not only the one
     /// that is pointed at. Off unless turned on.
     pub underline_as_browser: bool,
+    /// Start at the Home page, and not at This PC. On unless turned off, as in Explorer, whose
+    /// own choice is separate.
+    pub start_at_home: bool,
+    /// What to show of Windows' lists of what was used. Separate from Explorer's own choices,
+    /// though the lists are the same.
+    pub privacy: Privacy,
     /// Show the pane on the left, with the Quick access links and the tree. On unless turned
     /// off, which is done from the View menu.
     pub navigation_pane: bool,
@@ -146,6 +166,15 @@ pub struct Options {
     pub columns: Columns,
     /// How wide the columns are.
     pub widths: Widths,
+}
+
+/// Which of Windows' lists of what was used the app shows.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Privacy {
+    /// The recent files.
+    pub recent: bool,
+    /// The folders used often.
+    pub frequent: bool,
 }
 
 impl Options {
@@ -163,6 +192,11 @@ impl Options {
             own_window: number(OPEN_IN_OWN_WINDOW).is_some_and(|value| value != 0),
             single_click: number(OPEN_WITH_SINGLE_CLICK).is_some_and(|value| value != 0),
             underline_as_browser: number(UNDERLINE).is_some_and(|value| value != 0),
+            start_at_home: number(START_AT_HOME).is_none_or(|value| value != 0),
+            privacy: Privacy {
+                recent: number(SHOW_RECENT).is_none_or(|value| value != 0),
+                frequent: number(SHOW_FREQUENT).is_none_or(|value| value != 0),
+            },
             navigation_pane: number(NAVIGATION_PANE).is_none_or(|value| value != 0),
             columns: number(COLUMNS).map_or(Columns::default(), Columns::from_bits),
             widths: read(WIDTHS, RRF_RT_REG_BINARY).map_or(Widths::default(), Widths::from_bytes),
@@ -179,6 +213,9 @@ impl Options {
         let own_window = u32::from(self.own_window).to_le_bytes();
         let single_click = u32::from(self.single_click).to_le_bytes();
         let underline = u32::from(self.underline_as_browser).to_le_bytes();
+        let start_at_home = u32::from(self.start_at_home).to_le_bytes();
+        let show_recent = u32::from(self.privacy.recent).to_le_bytes();
+        let show_frequent = u32::from(self.privacy.frequent).to_le_bytes();
         let navigation_pane = u32::from(self.navigation_pane).to_le_bytes();
         // The settings first, so that a window that sees `SHARE` off finds them.
         let saved = (self.share || self.explorer.save_own())
@@ -189,6 +226,9 @@ impl Options {
             && write(OPEN_IN_OWN_WINDOW, REG_DWORD, &own_window)
             && write(OPEN_WITH_SINGLE_CLICK, REG_DWORD, &single_click)
             && write(UNDERLINE, REG_DWORD, &underline)
+            && write(START_AT_HOME, REG_DWORD, &start_at_home)
+            && write(SHOW_RECENT, REG_DWORD, &show_recent)
+            && write(SHOW_FREQUENT, REG_DWORD, &show_frequent)
             && write(NAVIGATION_PANE, REG_DWORD, &navigation_pane)
             && write(COLUMNS, REG_QWORD, &self.columns.bits().to_le_bytes())
             && write(WIDTHS, REG_BINARY, &self.widths.to_bytes());
@@ -224,7 +264,7 @@ impl Options {
     }
 
     /// What can be picked in the dialog, in the order that `LISTED` counts in.
-    fn ticks(&mut self) -> [&mut bool; 16] {
+    fn ticks(&mut self) -> [&mut bool; 19] {
         let [a, b, c, d, e, f, g, h, i] = self.explorer.all();
         let own = [
             &mut self.calendar,
@@ -234,9 +274,12 @@ impl Options {
             &mut self.own_window,
             &mut self.single_click,
             &mut self.underline_as_browser,
+            &mut self.start_at_home,
+            &mut self.privacy.recent,
+            &mut self.privacy.frequent,
         ];
-        let [j, k, l, m, n, o, p] = own;
-        [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p]
+        let [j, k, l, m, n, o, p, q, r, s] = own;
+        [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s]
     }
 }
 
@@ -426,6 +469,16 @@ pub fn load_view() -> View {
 pub fn save_view(view: View) {
     // Not worth a message if it can't be saved: it still applies to this window.
     write(VIEW, REG_DWORD, &(view as u32).to_le_bytes());
+}
+
+/// Whether the Home page was last seen in the content view, and not in tiles.
+pub fn load_home_content() -> bool {
+    read(HOME_CONTENT, RRF_RT_REG_DWORD).is_some_and(|value| u32::from_le_bytes(value) != 0)
+}
+
+pub fn save_home_content(content: bool) {
+    // As in `save_view`.
+    write(HOME_CONTENT, REG_DWORD, &u32::from(content).to_le_bytes());
 }
 
 /// What was last picked from Search options in any window. Read for each search, so the other
@@ -620,6 +673,8 @@ pub fn save_searching(bits: isize, on_tab: isize) -> Option<bool> {
 /// something changed. `wparam` has a bit for each option that is on, and `lparam` one for each
 /// that the tab has (see `Options::with_picked` and `save_searching`).
 pub const WM_OPTIONS_PICKED: u32 = WM_APP + 15;
+/// Sent to the same window when Clear is clicked, which doesn't wait for OK, as in Explorer.
+pub const WM_CLEAR_HISTORY: u32 = WM_APP + 16;
 
 /// Shows the Folder Options dialog over `owner`, until it is closed.
 pub fn show_dialog(owner: HWND, mut options: Options) {
@@ -668,12 +723,17 @@ fn read_page(page: HWND) -> (isize, isize) {
     let choices = CHOICES.iter().map(|&(bit, on, _)| (bit, on));
     let boxes = SEARCH_BOXES.iter().map(|&(bit, on, _)| (bit, on));
     let mut bits = (0, 0);
-    for (bit, button) in choices.chain(boxes) {
+    for (bit, button) in choices.chain(boxes).chain(PRIVACY_BOXES) {
         if has(page, button) {
             let picked = unsafe { IsDlgButtonChecked(page, button) } == BST_CHECKED;
             bits.0 |= isize::from(picked) << bit;
             bits.1 |= 1 << bit;
         }
+    }
+    if has(page, START) {
+        let home = unsafe { SendDlgItemMessageW(page, START, CB_GETCURSEL, 0, 0) } == 0;
+        bits.0 |= isize::from(home) << START_HOME_BIT;
+        bits.1 |= 1 << START_HOME_BIT;
     }
     bits
 }
@@ -818,6 +878,15 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                         let picked = if bits >> bit & 1 != 0 { on } else { off };
                         CheckDlgButton(page, picked, BST_CHECKED);
                     }
+                    for (bit, button) in PRIVACY_BOXES {
+                        CheckDlgButton(page, button, (bits >> bit & 1) as u32);
+                    }
+                    set_picture(page, PRIVACY_PICTURE, Some(PRIVACY_ICON));
+                    for text in START_CHOICES {
+                        SendDlgItemMessageW(page, START, CB_ADDSTRING, 0, text as isize);
+                    }
+                    let start = (bits >> START_HOME_BIT & 1 == 0) as usize;
+                    SendDlgItemMessageW(page, START, CB_SETCURSEL, start, 0);
                     show_choices(page, bits);
                 } else if !list.is_null() {
                     fill_list(list, bits);
@@ -827,6 +896,11 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                     }
                 }
                 SetWindowLongPtrW(page, DWLP_USER, read_page(page).0);
+                1
+            }
+            // The high half is what happened to the button: 0 for a click.
+            WM_COMMAND if wparam == CLEAR as usize => {
+                SendMessageW(GetWindow(sheet, GW_OWNER), WM_CLEAR_HISTORY, 0, 0);
                 1
             }
             // Makes Apply available if there is something to apply.
@@ -846,6 +920,7 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
             WM_DESTROY if is_general => {
                 set_picture(page, WINDOW_PICTURE, None);
                 set_picture(page, CLICK_PICTURE, None);
+                set_picture(page, PRIVACY_PICTURE, None);
                 1
             }
             WM_NOTIFY => {

@@ -1,11 +1,15 @@
 //! Windows' own Quick access list: reading what is pinned to it, pinning and unpinning, and
 //! hearing when it changes. Nothing is stored by the app, so its panel and Explorer's
-//! always hold the same links.
+//! always hold the same links. Also reads what else is on Explorer's Home page: the folders
+//! used often and the recent files.
 //!
 //! Windows has no documented calls for this. The links are read as the items of two shell
 //! folders, and pinned with the commands behind Explorer's own right-click menu.
 
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
@@ -13,34 +17,46 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows_sys::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
 
-use crate::com::{Com, get, get_text, method, wide_path};
-use crate::fs_model;
+use crate::com::{Com, create, get, get_text, method, wide_path};
+use crate::fs_model::{self, Entry, HiddenItems};
 use crate::jump_list;
+use crate::options::Privacy;
 use crate::recycle;
+use crate::search;
 
 /// The pinned and often used folders. Can hold a pinned Desktop that Explorer doesn't show,
 /// so it is only used to look up, pin and unpin.
 const FOLDERS: PCWSTR = w!("shell:::{3936E9E4-D92C-4EEE-A85A-BC16D5EA0819}");
 /// Quick access as Explorer shows it, with the pinned folders in their order.
-/// Also holds recent files, and those pinned as Favorites, which Explorer's panel leaves out.
+/// Also holds the rest of Explorer's Home page: folders used often, recent files, the latest
+/// first, and files pinned as Favorites.
 const HOME: PCWSTR = w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
 
 pub const IID_ISHELLITEM2: GUID = GUID::from_u128(0x7e9fb0d3_919f_4307_ab2e_9b1860310c93);
 const IID_IENUMSHELLITEMS: GUID = GUID::from_u128(0x70629033_e363_4a28_a567_0db78006e6d7);
+const IID_IAPPLICATIONDESTINATIONS: GUID = GUID::from_u128(0x12337d35_94c6_48a0_bce7_6a9c69d4d600);
 /// System.Home.IsPinned
 const IS_PINNED: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x30c8eef4_a832_41e2_ab32_e3c3ca28fd29),
     pid: 4,
 };
+const DATE_ACCESSED: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+    pid: 16,
+};
+/// System.Home.Grouping of a recent file. The folders have 1.
+const RECENT: i32 = 3;
 pub const SFGAO_STREAM: u32 = 0x0040_0000;
 pub const SFGAO_FOLDER: u32 = 0x2000_0000;
 
-/// A folder or drive pinned to Quick access.
+/// A folder or drive in Quick access.
 #[derive(Clone, PartialEq)]
 pub struct QuickLink {
     /// As the shell shows it, which for "Documents" and such may not be the folder's name.
@@ -48,6 +64,12 @@ pub struct QuickLink {
     pub path: PathBuf,
     /// In the system image list.
     pub icon: i32,
+    /// Or else there because it is used often.
+    pub pinned: bool,
+    /// Where it is, in Explorer's words: "Stored locally", say.
+    pub location: String,
+    /// When the folder was last used, as a FILETIME. 0 if it isn't known, or not yet.
+    pub accessed: u64,
 }
 
 /// An IShellItem2.
@@ -88,6 +110,51 @@ impl Item {
         }
     }
 
+    /// Its group on Explorer's Home page.
+    fn group(&self) -> Option<i32> {
+        let key = property_key(w!("System.Home.Grouping"))?;
+        let mut group = 0;
+        unsafe {
+            // IShellItem2::GetInt32
+            let get: unsafe extern "system" fn(
+                *mut c_void,
+                *const PROPERTYKEY,
+                *mut i32,
+            ) -> HRESULT = method(self.0.0, 16);
+            (get(self.0.0, &key, &mut group) >= 0).then_some(group)
+        }
+    }
+
+    /// When it was last used, as a FILETIME, or 0.
+    fn accessed(&self) -> u64 {
+        let mut time = FILETIME::default();
+        unsafe {
+            // IShellItem2::GetFileTime
+            let get: unsafe extern "system" fn(
+                *mut c_void,
+                *const PROPERTYKEY,
+                *mut FILETIME,
+            ) -> HRESULT = method(self.0.0, 15);
+            if get(self.0.0, &DATE_ACCESSED, &mut time) < 0 {
+                return 0;
+            }
+        }
+        u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
+    }
+
+    fn location(&self) -> Option<String> {
+        let key = property_key(w!("System.Home.ItemFolderPathDisplay"))?;
+        unsafe {
+            // IShellItem2::GetString
+            let get: unsafe extern "system" fn(
+                *mut c_void,
+                *const PROPERTYKEY,
+                *mut PWSTR,
+            ) -> HRESULT = method(self.0.0, 17);
+            get_text(|text| get(self.0.0, &key, text))
+        }
+    }
+
     fn with_id_list<T>(&self, f: impl FnOnce(*mut ITEMIDLIST) -> T) -> Option<T> {
         let mut pidl: *mut ITEMIDLIST = null_mut();
         unsafe {
@@ -99,37 +166,38 @@ impl Item {
             Some(result)
         }
     }
-
-    fn icon(&self, path: &str) -> i32 {
-        let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
-        let mut look_up = |name: PCWSTR, attributes, flags| {
-            unsafe {
-                SHGetFileInfoW(
-                    name,
-                    attributes,
-                    &mut info,
-                    size_of::<SHFILEINFOW>() as u32,
-                    flags | SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
-                )
-            };
-        };
-        // Asking a network folder for its own icon can hang the window while the computer it
-        // is on can't be reached.
-        if path.starts_with("\\\\") {
-            look_up(
-                w!("folder"),
-                FILE_ATTRIBUTE_DIRECTORY,
-                SHGFI_USEFILEATTRIBUTES,
-            );
-        } else {
-            self.with_id_list(|pidl| look_up(pidl as PCWSTR, 0, SHGFI_PIDL));
-        }
-        info.iIcon
-    }
 }
 
-/// Goes through what is pinned in one of the two shell folders, until `f` returns false.
-fn for_each_pinned(folder: PCWSTR, mut f: impl FnMut(&Item) -> bool) {
+/// A folder's icon in the system image list, whose numbers are only good in this process.
+fn folder_icon(path: &Path) -> i32 {
+    let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    // Asking a network folder for its own icon can hang while the computer it is on can't be
+    // reached.
+    let (name, attributes, flags) = if path.as_os_str().as_encoded_bytes().starts_with(b"\\\\") {
+        let any = wide_path(Path::new("folder"));
+        (any, FILE_ATTRIBUTE_DIRECTORY, SHGFI_USEFILEATTRIBUTES)
+    } else {
+        (wide_path(path), 0, 0)
+    };
+    unsafe {
+        SHGetFileInfoW(
+            name.as_ptr(),
+            attributes,
+            &mut info,
+            size_of::<SHFILEINFOW>() as u32,
+            flags | SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
+        )
+    };
+    info.iIcon
+}
+
+fn property_key(name: PCWSTR) -> Option<PROPERTYKEY> {
+    let mut key = PROPERTYKEY::default();
+    (unsafe { PSGetPropertyKeyFromName(name, &mut key) } >= 0).then_some(key)
+}
+
+/// Goes through what is in one of the two shell folders, until `f` returns false.
+fn for_each_item(folder: PCWSTR, mut f: impl FnMut(&Item) -> bool) {
     unsafe {
         let Ok(parent) =
             get(|out| SHCreateItemFromParsingName(folder, null_mut(), &IID_ISHELLITEM2, out))
@@ -171,44 +239,129 @@ fn for_each_pinned(folder: PCWSTR, mut f: impl FnMut(&Item) -> bool) {
             let Ok(item) = Com(found).query(&IID_ISHELLITEM2).map(Item) else {
                 continue;
             };
-            if item.is_pinned() && !f(&item) {
+            if !f(&item) {
                 break;
             }
         }
     }
 }
 
-/// The folders pinned to Quick access, in Explorer's order. Leaves out what isn't on a disk
-/// or network, such as a phone.
-fn read() -> Vec<QuickLink> {
-    let mut links = Vec::new();
-    for_each_pinned(HOME, |item| {
-        if item.is_dir()
-            && let Some(path) = item.text(SIGDN_FILESYSPATH)
-        {
-            links.push(QuickLink {
+/// The same, for only what is pinned.
+fn for_each_pinned(folder: PCWSTR, mut f: impl FnMut(&Item) -> bool) {
+    for_each_item(folder, |item| !item.is_pinned() || f(item));
+}
+
+/// The links, and the paths of the recent files with when each was used.
+type Lists = (Vec<QuickLink>, Vec<(String, u64)>);
+
+/// The folders in Quick access, the pinned ones first, in Explorer's order, and the paths of the
+/// recent files with when each was used. Leaves out what isn't on a disk or network, such as a
+/// phone. The links have no icons or dates yet.
+fn read() -> Lists {
+    let (mut links, mut often) = (Vec::new(), Vec::new());
+    let mut recent: Vec<(String, u64)> = Vec::new();
+    for_each_item(HOME, |item| {
+        let Some(path) = item.text(SIGDN_FILESYSPATH) else {
+            return true;
+        };
+        if item.is_dir() {
+            let pinned = item.is_pinned();
+            let list = if pinned { &mut links } else { &mut often };
+            list.push(QuickLink {
+                pinned,
+                location: item.location().unwrap_or_default(),
                 name: item
                     .text(SIGDN_NORMALDISPLAY)
                     .unwrap_or_else(|| path.clone()),
-                icon: item.icon(&path),
+                icon: 0,
+                accessed: 0,
                 path: PathBuf::from(path),
             });
+        } else if item.group() == Some(RECENT) && !recent.iter().any(|(other, _)| *other == path) {
+            recent.push((path, item.accessed()));
         }
         true
     });
-    links
+    links.append(&mut often);
+    (links, recent)
 }
 
-/// How many readings have been started, and what the last of them found, until it is taken.
-static READING: Mutex<(u32, Option<Vec<QuickLink>>)> = Mutex::new((0, None));
+/// The argument that makes the app read the lists instead of opening a window.
+pub const ARG: &str = "--quick-access";
+
+/// The work of the process that is started to read the lists. It writes a line for each link and
+/// recent file, and then an empty one. If it is given a line after that, it puts the pinned links
+/// on the taskbar's list.
+pub fn run() -> ! {
+    unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+    let (mut links, recent) = read();
+    let mut lines = String::new();
+    for link in &links {
+        let (pinned, path) = (u8::from(link.pinned), link.path.display());
+        lines += &format!("{pinned}\t{path}\t{}\t{}\n", link.name, link.location);
+    }
+    for (path, accessed) in &recent {
+        lines += &format!("{accessed}\t{path}\n");
+    }
+    lines.push('\n');
+    let written = std::io::stdout().write_all(lines.as_bytes());
+    let mut go = String::new();
+    if written.is_ok() && std::io::stdin().read_line(&mut go).is_ok() && !go.is_empty() {
+        links.retain(|link| link.pinned);
+        jump_list::update(&links);
+    }
+    std::process::exit(0)
+}
+
+/// Starts the process above and takes in what it writes. Returns its input and itself too.
+fn read_in_process() -> Option<(OwnedHandle, File, Lists)> {
+    let (process, input, output) = search::start_process(&[ARG])?;
+    let (mut links, mut recent) = (Vec::new(), Vec::new());
+    for line in BufReader::new(output).lines() {
+        let line = line.ok()?;
+        let parts: Vec<&str> = line.split('\t').collect();
+        match parts[..] {
+            [pinned, path, name, location] => links.push(QuickLink {
+                name: name.to_owned(),
+                path: PathBuf::from(path),
+                icon: folder_icon(Path::new(path)),
+                pinned: pinned == "1",
+                location: location.to_owned(),
+                accessed: 0,
+            }),
+            [accessed, path] => recent.push((path.to_owned(), accessed.parse().ok()?)),
+            _ => return Some((process, input, (links, recent))),
+        }
+    }
+    // It ended before the empty line.
+    None
+}
+
+/// What was read and not yet taken. The recent files are ready later than the links.
+#[derive(Default)]
+pub struct Found {
+    pub links: Option<Vec<QuickLink>>,
+    /// The latest first, named by their full paths, as search results are.
+    pub recent: Option<Vec<Entry>>,
+}
+
+/// How many readings have been started, and what the last of them found.
+static READING: Mutex<(u32, Found)> = Mutex::new((
+    0,
+    Found {
+        links: None,
+        recent: None,
+    },
+));
 
 /// Held by the thread that is changing the taskbar's list.
 static UPDATING_JUMP_LIST: Mutex<()> = Mutex::new(());
 
-/// Reads the links on a thread of its own, as Windows takes over a tenth of a second to give
-/// them, and sends `message` to `window` when `take_links` has them. The thread then puts them
-/// on the taskbar's list too.
-pub fn start_reading(window: HWND, message: u32) {
+/// Reads the links and recent files on a thread of its own, as Windows takes over a tenth of a
+/// second to give them, and sends `message` to `window` each time `take` has some of it. The
+/// pinned links are then put on the taskbar's list too. The parts of Windows this needs take a
+/// lot of memory, over a megabyte, and stay loaded, so a process of its own does it (see `run`). `privacy` says what to leave out.
+pub fn start_reading(window: HWND, message: u32, privacy: Privacy) {
     let number = {
         let mut reading = READING.lock().unwrap();
         reading.0 += 1;
@@ -217,28 +370,71 @@ pub fn start_reading(window: HWND, message: u32) {
     // Window handles can be used from any thread, but the type doesn't say so.
     let window = window as usize;
     std::thread::spawn(move || {
+        // For the icons.
         unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
-        let links = read();
-        // If another reading was started since, this one may be out of date.
-        let mut reading = READING.lock().unwrap();
-        if reading.0 == number {
-            reading.1 = Some(links.clone());
-            unsafe { PostMessageW(window as HWND, message, 0, 0) };
+        let read = read_in_process();
+        let Some((process, mut input, (mut links, mut recent))) = read else {
+            unsafe { CoUninitialize() };
+            return;
+        };
+        links.retain(|link| link.pinned || privacy.frequent);
+        if !privacy.recent {
+            recent.clear();
         }
-        drop(reading);
+        // If another reading was started since, this one may be out of date.
+        let give = |put: &dyn Fn(&mut Found)| {
+            let mut reading = READING.lock().unwrap();
+            if reading.0 == number {
+                put(&mut reading.1);
+                unsafe { PostMessageW(window as HWND, message, 0, 0) };
+            }
+        };
+        give(&|found| found.links = Some(links.clone()));
+        // Those on a network can take long, and so can looking at the folders on the disk. The
+        // shell has no dates for these.
+        for link in &mut links {
+            link.accessed = fs_model::accessed(&link.path);
+        }
+        give(&|found| found.links = Some(links.clone()));
+        // Windows also lists files that have been deleted.
+        let files = recent.into_iter().filter_map(|(path, accessed)| {
+            let file = fs_model::read_found(Path::new(&path), HiddenItems::All)?;
+            // The disk's own date is often not kept up to date.
+            Some(Entry { accessed, ..file })
+        });
+        let files: Vec<Entry> = files.collect();
+        give(&|found| found.recent = Some(files.clone()));
         // One at a time, so that an older reading can't be the last to change the list.
         let updating = UPDATING_JUMP_LIST.lock().unwrap();
         let latest = READING.lock().unwrap().0 == number;
-        if latest {
-            jump_list::update(&links);
+        if latest && writeln!(input).is_ok() {
+            unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
         }
         drop(updating);
         unsafe { CoUninitialize() };
     });
 }
 
-pub fn take_links() -> Option<Vec<QuickLink>> {
-    READING.lock().unwrap().1.take()
+/// Gives links that were only just read the dates that the ones before had, until their own are
+/// known. Returns whether they are the same apart from that.
+pub fn keep_dates(links: &mut [QuickLink], old: &[QuickLink]) -> bool {
+    let mut same = links.len() == old.len();
+    for (index, link) in links.iter_mut().enumerate() {
+        let before = old.iter().find(|before| before.path == link.path);
+        if let Some(before) = before.filter(|_| link.accessed == 0) {
+            link.accessed = before.accessed;
+        }
+        let as_now = |before: &QuickLink| QuickLink {
+            accessed: link.accessed,
+            ..before.clone()
+        };
+        same &= old.get(index).map(as_now).as_ref() == Some(link);
+    }
+    same
+}
+
+pub fn take() -> Found {
+    std::mem::take(&mut READING.lock().unwrap().1)
 }
 
 /// Runs Explorer's "Pin to Quick access" command on a folder, which unpins one that is
@@ -338,9 +534,26 @@ pub fn watch(window: HWND, message: u32) -> u32 {
     }
 }
 
-/// Whether the message sent for `watch` is about Quick access. The same folder holds the
-/// recent files of every other program, which change much more often.
-pub fn is_change(wparam: WPARAM, lparam: LPARAM) -> bool {
+/// Clears Windows' lists of the files and folders used, which Explorer shows too. The pinned
+/// folders stay.
+pub fn clear_history() {
+    unsafe {
+        SHAddToRecentDocs(SHARD_PATHW as u32, null());
+        // Explorer's own list, which has how often each folder was used, isn't in that.
+        if let Ok(lists) = create(&ApplicationDestinations, &IID_IAPPLICATIONDESTINATIONS) {
+            let set_app: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT =
+                method(lists.0, 3);
+            let remove_all: unsafe extern "system" fn(*mut c_void) -> HRESULT = method(lists.0, 5);
+            if set_app(lists.0, w!("Microsoft.Windows.Explorer")) >= 0 {
+                remove_all(lists.0);
+            }
+        }
+    }
+}
+
+/// Whether the message sent for `watch` is about Quick access or, if `recent`, about the recent
+/// files. The same folder holds those of every other program, which change much more often.
+pub fn is_change(wparam: WPARAM, lparam: LPARAM, recent: bool) -> bool {
     unsafe {
         let mut pidls: *mut *mut ITEMIDLIST = null_mut();
         let mut event = 0;
@@ -357,7 +570,7 @@ pub fn is_change(wparam: WPARAM, lparam: LPARAM) -> bool {
                     let mut path = [0u16; MAX_PATH as usize];
                     !pidl.is_null()
                         && SHGetPathFromIDListW(pidl, path.as_mut_ptr()) != 0
-                        && fs_model::is_quick_access_file(&String::from_utf16_lossy(&path))
+                        && fs_model::is_quick_access_file(&String::from_utf16_lossy(&path), recent)
                 }));
         SHChangeNotification_Unlock(lock);
         ours

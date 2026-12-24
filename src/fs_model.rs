@@ -382,6 +382,12 @@ impl Columns {
         self.left_to_right().any(|c| c == column)
     }
 
+    /// The columns of the recent files on the Home page. They are always the same.
+    pub fn for_home() -> Columns {
+        use Column::*;
+        Columns::new([Name, Accessed, Folder])
+    }
+
     /// The columns to show for a search, or for a folder. Folder path is always there for a
     /// search, after Name unless it was dragged elsewhere, and never otherwise.
     pub fn for_search(self, searching: bool) -> Columns {
@@ -1079,6 +1085,12 @@ fn filetimes(meta: &fs::Metadata) -> [u64; 3] {
             .map(|d| d.as_nanos() as u64 / 100 + 116_444_736_000_000_000)
             .unwrap_or(0)
     })
+}
+
+/// When an item was last accessed, as a FILETIME, or 0.
+#[cfg(windows)]
+pub fn accessed(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |meta| filetimes(&meta)[2])
 }
 
 /// Makes the entry of an item from what the disk says of it, or None if it isn't to be listed.
@@ -1791,6 +1803,15 @@ pub fn is_drive_root(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', b'\\'] if letter.is_ascii_alphabetic())
 }
 
+/// What stands for the Home page where a folder's path is expected. No file can have this name.
+pub const HOME: &str = "shell:Home";
+/// What stands for "This PC" on the command line, as its path is empty.
+pub const THIS_PC: &str = "shell:MyComputerFolder";
+
+pub fn is_home(path: &Path) -> bool {
+    path.as_os_str() == HOME
+}
+
 /// Splits a path to the files of a Linux distribution (WSL), "\\\\wsl.localhost\\Ubuntu\\home",
 /// into the root that holds the distributions, "\\\\wsl.localhost", and the names under it.
 /// Windows has two names for the root. None for other paths.
@@ -1815,8 +1836,12 @@ pub fn is_linux_root(path: &Path) -> bool {
 }
 
 /// Where Up goes from a folder. From a drive that is "This PC", whose path is empty, and from a
-/// Linux distribution "Linux"; from those, or from a network share, there is nowhere to go.
+/// Linux distribution "Linux"; from those, from Home, or from a network share, there is nowhere to
+/// go.
 pub fn up_from(folder: &Path) -> Option<PathBuf> {
+    if is_home(folder) {
+        return None;
+    }
     if let Some((root, names)) = linux_path(folder)
         && names.len() < 2
     {
@@ -1937,12 +1962,20 @@ pub fn pin_choice(items: Vec<(PathBuf, bool)>, pinned: &[PathBuf]) -> Option<Pin
     })
 }
 
-/// Whether a path is of the file Windows keeps the pinned folders in. Its name is a hash,
-/// the same on every computer. The path may be followed by nulls.
-pub fn is_quick_access_file(path: &str) -> bool {
+/// Whether a path is of the file Windows keeps the pinned folders in or, if `recent`, the one it
+/// keeps the recent files in. Their names are hashes, the same on every computer. The path may
+/// be followed by nulls.
+pub fn is_quick_access_file(path: &str, recent: bool) -> bool {
     let path = path.split('\0').next().unwrap_or_default();
     let name = path.rsplit('\\').next().unwrap_or_default();
     name.eq_ignore_ascii_case("f01b4d95cf55d32a.automaticDestinations-ms")
+        || recent && name.eq_ignore_ascii_case("5f7b5f1e01b83767.automaticDestinations-ms")
+}
+
+/// How many rows it takes to lay out `count` tiles in a space, at least one to a row.
+pub fn tile_rows(count: usize, tile: i32, space: i32) -> i32 {
+    let across = (space / tile.max(1)).max(1);
+    (count as i32 + across - 1) / across
 }
 
 #[cfg(test)]
@@ -2273,6 +2306,7 @@ mod tests {
         }
         assert_eq!(up_from(Path::new("C:\\")), Some(PathBuf::new()));
         assert_eq!(up_from(Path::new("")), None);
+        assert_eq!(up_from(Path::new(HOME)), None);
         let folder = Path::new("C:\\").join("Work");
         assert_eq!(up_from(&folder.join("Plans")), Some(folder));
     }
@@ -2371,12 +2405,25 @@ mod tests {
     fn the_quick_access_file_is_known_by_name() {
         let folder = "C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Windows\\Recent";
         let ours = "F01B4D95CF55D32A.automaticDestinations-ms";
-        assert!(is_quick_access_file(&format!("{folder}\\{ours}")));
-        assert!(is_quick_access_file(&format!("{folder}\\{ours}\0\0")));
-        assert!(!is_quick_access_file(&format!(
-            "{folder}\\9b9cdc69c1c24e2b.automaticDestinations-ms"
-        )));
-        assert!(!is_quick_access_file(""));
+        assert!(is_quick_access_file(&format!("{folder}\\{ours}"), false));
+        assert!(is_quick_access_file(
+            &format!("{folder}\\{ours}\0\0"),
+            false
+        ));
+        let recent = format!("{folder}\\5f7b5f1e01b83767.automaticDestinations-ms");
+        assert!(is_quick_access_file(&recent, true));
+        assert!(!is_quick_access_file(&recent, false));
+        let other = format!("{folder}\\9b9cdc69c1c24e2b.automaticDestinations-ms");
+        assert!(!is_quick_access_file(&other, true));
+        assert!(!is_quick_access_file("", true));
+    }
+
+    #[test]
+    fn tiles_fill_their_rows() {
+        assert_eq!(tile_rows(6, 280, 600), 3);
+        assert_eq!(tile_rows(7, 280, 600), 4);
+        assert_eq!(tile_rows(6, 280, 100), 6);
+        assert_eq!(tile_rows(0, 280, 600), 0);
     }
 
     #[test]
