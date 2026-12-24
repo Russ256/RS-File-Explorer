@@ -19,7 +19,7 @@ On Windows, use the MSVC toolchain (its Windows SDK supplies the resource compil
 
 ### Working from Linux
 
-On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **skip `win.rs`, `dnd.rs`, `filter.rs`, `options.rs`, `pictures.rs` and `quick.rs`**, which are `#[cfg(windows)]`. The unit tests do run, but passing them says nothing about the UI code. Always check that against a Windows target too:
+On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **skip `win.rs`, `dnd.rs`, `filter.rs`, `groups.rs`, `new_menu.rs`, `open_with.rs`, `options.rs`, `pictures.rs` and `quick.rs`**, which are `#[cfg(windows)]`. The unit tests do run, but passing them says nothing about the UI code. Always check that against a Windows target too:
 
 ```
 rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu
@@ -27,9 +27,11 @@ cargo clippy --target x86_64-pc-windows-msvc            # needs no Windows linke
 cargo build --release --target x86_64-pc-windows-gnu    # needs gcc-mingw-w64-x86-64; makes a runnable .exe
 ```
 
+There are no UI tests in the repository, and no workflow that checks pushes or pull requests. `.github/workflows/release.yml` is run by hand to publish a release (see `README.md`); it stamps the version typed in, so `Cargo.toml`'s isn't raised for a release.
+
 ### UI tests
 
-The "Windows UI" workflow (`.github/workflows/windows-ui.yml`) builds every pull request on a real Windows Server 2025 desktop, runs the unit tests, and runs `tests/ui/smoke.ps1`, which uses the app with the mouse and keyboard, checks the disk and the list after each step, and takes pictures. When a change can be seen or used, add steps for it to that script (`Click-Item`, `Send-Keys`, `Check`, `Save-Screen`) and look at the pictures. A click on the name of an item that is already selected starts a rename.
+The "Windows UI" workflow (`.github/workflows/windows-ui.yml`) builds every pull request on a real Windows Server 2025 desktop and runs `tests/ui/smoke.ps1`, which uses the app with the mouse and keyboard, checks the disk and the list after each step, and takes pictures. When a change can be seen or used, add steps for it to that script (`Click-Item`, `Send-Keys`, `Check`, `Save-Screen`) and look at the pictures. A click on the name of an item that is already selected starts a rename.
 
 The pictures are the run's `shots` artifact. A cloud session can't download artifacts, so they are in the job's log too, as `SHOT <name> <base64 PNG>` lines: `gh api repos/Russ256/RS-File-Explorer/actions/jobs/<job id>/logs`.
 
@@ -47,7 +49,10 @@ A session that was given a generated branch name, such as `claude/project-thread
 - `win.rs` is the whole window: the `App` struct, `run()` (window setup and the message loop), `App::handle` (window messages) and `App::on_notify` (notifications from the tree, list, Quick access panel and toolbars).
 - `dnd.rs` does OLE drag and drop. `windows-sys` has no COM interfaces, so it calls them by vtable index and builds its own `IDropTarget` vtable. It passes events to `win.rs` through a callback.
 - `filter.rs` is the list of tick boxes, with an optional calendar for dates (`Options::calendar`), that drops down from a column heading. It keeps no state, and posts what is ticked to `win.rs`.
+- `groups.rs` gives the virtual list groups with headings, as Explorer does, through two undocumented interfaces of the list control: `IListView`, called by vtable index, and `IOwnerDataCallback`, which it implements.
 - `quick.rs` reads and changes Windows' own Quick access list, through undocumented shell folders and commands, by vtable index as in `dnd.rs`. The app stores no links itself.
+- `new_menu.rs` is the New menu, on the toolbar and the right-click menu. It hosts the shell extension that Explorer uses for it, by vtable index as in `dnd.rs`, and `App::handle` passes it the menu's messages while a menu it is on is open. The extension makes the item and tells the `Site` it was given, and `WM_NEW_ITEM` then shows the item and starts naming it.
+- `open_with.rs` puts "Open with" on the right-click menu of files. It hosts the shell extension that Explorer uses for it, by vtable index as in `dnd.rs`; `App::handle` passes it the menu's messages while the menu is open. For types where the extension has no submenu but Windows 11's menu does (`.log`), it makes one from the apps Windows recommends.
 - `pictures.rs` makes the thumbnails and big icons on a thread of its own. `Pictures::draw` asks for one that isn't ready, and `WM_PICTURES_READY` says when to draw it.
 - `icons.rs` draws icons for the menus of the View and See more buttons, with View's ticks and dots in front of them (Windows hides its own behind an icon), from lines and boxes, without any Windows code. `MenuIcons` in `win.rs` puts them on the menus, and makes See more's other icons from the icon font.
 - `options.rs` is the Options dialog and its registry storage. The dialog's layout is a resource in `build.rs`, along with the icon and manifest; control ids must match in both files.
@@ -62,6 +67,7 @@ Shell file operations, menus, message boxes and drags run message loops of their
 
 - The list is virtual (owner data): `App::entries` is the data, and `App::cell` writes text for visible cells on demand. Selection is kept by the control *by index*, so anything that reorders entries must remap it.
 - `App::entries` holds only what the column filters let through; the rest of the folder is in `App::filtered_out`. Give a new reading of the folder to `prepare_entries`, which splits it, and don't take `entries` for everything in the folder. The grouping rules are in `fs_model` (`Grouping`, `Filters`).
+- When grouped (`App::group_by`, per window), `entries` is in the order of the groups, and `sort_entries` keeps it so. Whatever replaces `entries` must give `Groups::show` the new `group_runs`, before setting the item count. The control has no groups in its list view, so there `App::arrange_columns` lays them out in columns (`fs_model::GroupColumns`) with the control in its small icons view, and must be called again after setting the item count. Ask `App::item_rect` and `Groups::ensure_visible` for an item's place, not the control's older messages.
 - Which columns the list has is an option (`Options::columns`). A column's index in the control follows `Column::ALL`, not where it is seen (dragging headings only changes the control's order array), so turn an index into a `fs_model::Column` with `Columns::at`.
 - The list has eight views (`fs_model::View`, set up by `App::show_view`). The list control keeps the layout, but draws no icons in the views with pictures: its image list there (`blank_icons`) is only a size, and `paint_picture` draws them. In the tiles view the "icon" is the whole tile, and the content view is the details view with one wide column; `paint_item` draws all of an item in both. The columns in the control match `Options::columns` only in the details view. `App::view` is per window, so it isn't in `Options`.
 - The tree's one root is "This PC", which holds the drives. Its path is empty, so an empty `App::current` means that it is being shown. The list then holds the drives, as entries named by their roots (`C:\`), which can't be renamed, cut, copied or deleted (`can_delete`).

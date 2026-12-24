@@ -14,8 +14,10 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
@@ -36,8 +38,8 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F2, VK_F4,
-    VK_F5, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_F2, VK_F4, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -46,9 +48,13 @@ use windows_sys::core::{GUID, PCWSTR, w};
 use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
-    self, Column, Columns, DropAction, Entry, Filters, Group, Grouping, History, PinChoice, View,
+    self, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group, GroupColumns, GroupRun,
+    Grouping, History, PinChoice, View,
 };
+use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
+use crate::new_menu::NewMenu;
+use crate::open_with::OpenWith;
 use crate::options::{self, Options};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, QuickLink};
@@ -119,6 +125,9 @@ const CMD_VIEW: i32 = 117;
 const CMD_SEPARATOR: i32 = 118;
 const CMD_MORE_SEPARATOR: i32 = 119;
 const CMD_MORE: i32 = 120;
+const CMD_NEW: i32 = 121;
+/// The gap after New.
+const CMD_NEW_SEPARATOR: i32 = 122;
 /// Height of the bar holding the buttons and address box, and width of one button, at 100%.
 const BAR_HEIGHT: f32 = 30.0;
 const BUTTON_WIDTH: f32 = 34.0;
@@ -138,6 +147,20 @@ const OPENING_SIZE: (f32, f32) = (1100.0, 700.0);
 const TILE_WIDTH: f32 = 250.0;
 const TILE_HEIGHT: f32 = 62.0;
 const CONTENT_HEIGHT: f32 = 50.0;
+/// Space for the arrow before a group's label.
+const GROUP_ARROW_SPACE: f32 = 21.0;
+/// How far in the items under a group's heading are, except in the details view.
+const GROUP_INDENT: f32 = 14.0;
+const GROUP_ARROW: f32 = 10.5;
+/// In the list view, where groups are in columns: how far down the items start, how far in
+/// each column they are, and how far from the left and top of its group a heading's text has
+/// its space.
+const COLUMNS_TOP: f32 = 30.0;
+const COLUMN_INDENT: f32 = 30.0;
+const COLUMN_HEADING_LEFT: f32 = 6.0;
+const COLUMN_HEADING_TOP: f32 = 3.0;
+/// The dark blue of Explorer's group headings.
+const GROUP_COLOR: COLORREF = 0x0087_321E;
 /// Space around the parts of an item in those two views.
 const ITEM_PAD: f32 = 8.0;
 /// Width of the dates and sizes at the end of a row in the content view, and the width of
@@ -167,7 +190,10 @@ const WM_QUICK_READ: u32 = WM_APP + 11;
 /// Posted to ourselves when the content view's rows aren't as wide as the list. (Number 12
 /// is in pictures.rs.)
 const WM_FIT_CONTENT: u32 = WM_APP + 13;
+/// Posted to ourselves when something was made from the New menu (see `App::new_item`).
+const WM_NEW_ITEM: u32 = WM_APP + 14;
 
+// The right-click menu's commands. "Open with" has its own, from 1000 up, and New from 2000.
 const MENU_OPEN: i32 = 1;
 const MENU_PROPERTIES: i32 = 2;
 const MENU_DELETE: i32 = 3;
@@ -204,6 +230,9 @@ enum UndoAction {
     Move { moves: Vec<(PathBuf, PathBuf)> },
     /// A rename: (old path, new path).
     Rename { from: PathBuf, to: PathBuf },
+    /// Something made from the New menu and, once that is undone, the time (FILETIME) just
+    /// before it went to the Recycle Bin.
+    Create { path: PathBuf, deleted: u64 },
 }
 
 impl UndoAction {
@@ -213,6 +242,7 @@ impl UndoAction {
             UndoAction::Copy { .. } => w!("&Undo Copy\tCtrl+Z"),
             UndoAction::Move { .. } => w!("&Undo Move\tCtrl+Z"),
             UndoAction::Rename { .. } => w!("&Undo Rename\tCtrl+Z"),
+            UndoAction::Create { .. } => w!("&Undo New\tCtrl+Z"),
         }
     }
 }
@@ -264,6 +294,17 @@ struct CrumbBox {
     part: CrumbPart,
 }
 
+/// Where a group's heading was clicked.
+#[derive(Clone, Copy)]
+enum HeadingClick {
+    /// Where all there is to do was done, so the list isn't told: on the arrow, as it would
+    /// select the group, or on a heading in the list view, which it doesn't know of.
+    Done,
+    /// Elsewhere. The list is told that it was at this distance from the left, on the label,
+    /// as it still has an arrow of its own at the right, which isn't drawn.
+    Label(i32),
+}
+
 /// What is drawn for an item in the tiles and content views, and where.
 struct ItemParts {
     bounds: RECT,
@@ -283,6 +324,8 @@ struct Fonts {
     icon: HFONT,
     arrow: HFONT,
     pin: HFONT,
+    /// And at that of the arrows before the groups.
+    group_arrow: HFONT,
 }
 
 impl Fonts {
@@ -312,13 +355,14 @@ impl Fonts {
                 arrow: create_icon_font(DROP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
                 // Bold, or the pin's needle comes out thinner than Explorer's.
                 pin: create_icon_font(PIN_SIZE * scale, FW_BOLD, ANTIALIASED_QUALITY),
+                group_arrow: create_icon_font(GROUP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
             }
         }
     }
 
     /// Deletes the fonts, once nothing uses them.
     fn delete(self) {
-        for font in [self.text, self.icon, self.arrow, self.pin] {
+        for font in [self.text, self.icon, self.arrow, self.pin, self.group_arrow] {
             unsafe { DeleteObject(font) };
         }
     }
@@ -398,6 +442,11 @@ struct App {
     file_icons: RefCell<HashMap<String, i32>>,
     /// The column the contents pane is sorted by, and whether it is ascending.
     sort: Cell<(Column, bool)>,
+    /// The column it is grouped by, if any, and whether the groups are in ascending order.
+    group_by: Cell<Option<(Column, bool)>>,
+    groups: Groups,
+    /// Set while the mouse button is held down after a click on a group's heading.
+    heading_click: Cell<Option<HeadingClick>>,
     /// The Back/Forward/Up/Refresh buttons.
     toolbar: HWND,
     options: Cell<Options>,
@@ -434,6 +483,12 @@ struct App {
     /// Items dragged out of this window, checked again shortly after the drag in case the
     /// app they were dropped on moves them in the background.
     dragged_out: RefCell<Vec<PathBuf>>,
+    /// "Open with" on the right-click menu, while that is open: it is sent the menu's messages.
+    open_with: RefCell<Option<Rc<OpenWith>>>,
+    /// The New menu, while it or the right-click menu is open: it is sent the menu's messages.
+    new_menu: RefCell<Option<Rc<NewMenu>>>,
+    /// What was last made from it, until the window shows it, and whether to ask for its name.
+    new_item: RefCell<Option<(PathBuf, bool)>>,
     /// The shell's change notifications for the folder being shown and the one holding it
     /// (0 if there are none).
     watches: Cell<[u32; 2]>,
@@ -1622,6 +1677,7 @@ impl App {
         let selected = in_folder && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0;
         let can_paste = in_folder && unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0;
         for (command, enabled) in [
+            (CMD_NEW, in_folder),
             (CMD_CUT, selected),
             (CMD_COPY, selected),
             (CMD_PASTE, can_paste),
@@ -1690,9 +1746,9 @@ impl App {
         rc
     }
 
-    /// Draws what is on the Sort or View button, over the background the toolbar gives it: an
-    /// icon, the word and an arrow, as in Explorer. A toolbar draws all its text in one font, and
-    /// these need three.
+    /// Draws what is on the New, Sort or View button, over the background the toolbar gives it:
+    /// an icon, the word and an arrow, as in Explorer. A toolbar draws all its text in one font,
+    /// and these need three.
     fn paint_drop_button(&self, draw: &NMCUSTOMDRAW, glyph: PCWSTR, text: PCWSTR) {
         let color = if draw.uItemState & CDIS_DISABLED != 0 {
             COLOR_GRAYTEXT
@@ -1729,7 +1785,7 @@ impl App {
 
     /// The Sort button's menu: every column, shown or not, and the two directions, with a
     /// dot by the ones in use. As in Explorer, only the first columns are on the menu itself,
-    /// and the others are under More.
+    /// and the others are under More. Group by has the same choices for the groups.
     fn sort_menu(&self) {
         // Finishes a name being typed, as sorting moves the items.
         unsafe { SetFocus(self.list) };
@@ -1739,6 +1795,12 @@ impl App {
         const FIRST: usize = 3;
         const ASCENDING: usize = COLUMNS + 1;
         const DESCENDING: usize = COLUMNS + 2;
+        // For grouping, the columns come after this, by number.
+        const GROUP: usize = 100;
+        const GROUP_NONE: usize = GROUP + COLUMNS;
+        const GROUP_ASCENDING: usize = GROUP + COLUMNS + 1;
+        const GROUP_DESCENDING: usize = GROUP + COLUMNS + 2;
+        let group_by = self.group_by.get();
         let picked = unsafe {
             let menu = CreatePopupMenu();
             let more = CreatePopupMenu();
@@ -1767,12 +1829,57 @@ impl App {
                 direction as u32,
                 MF_BYCOMMAND,
             );
+            let groups = CreatePopupMenu();
+            for column in Column::ALL {
+                let id = GROUP + column as usize;
+                AppendMenuW(groups, MF_STRING, id, wide(column.title()).as_ptr());
+            }
+            AppendMenuW(groups, MF_STRING, GROUP_NONE, w!("(&None)"));
+            let used = group_by.map_or(GROUP_NONE, |(column, _)| GROUP + column as usize);
+            let (first, last) = (GROUP as u32, GROUP_NONE as u32);
+            CheckMenuRadioItem(groups, first, last, used as u32, MF_BYCOMMAND);
+            AppendMenuW(groups, MF_SEPARATOR, 0, null());
+            let grey = if group_by.is_none() { MF_GRAYED } else { 0 };
+            AppendMenuW(groups, MF_STRING | grey, GROUP_ASCENDING, w!("&Ascending"));
+            AppendMenuW(
+                groups,
+                MF_STRING | grey,
+                GROUP_DESCENDING,
+                w!("&Descending"),
+            );
+            if let Some((_, ascending)) = group_by {
+                let direction = if ascending {
+                    GROUP_ASCENDING
+                } else {
+                    GROUP_DESCENDING
+                };
+                CheckMenuRadioItem(
+                    groups,
+                    GROUP_ASCENDING as u32,
+                    GROUP_DESCENDING as u32,
+                    direction as u32,
+                    MF_BYCOMMAND,
+                );
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_POPUP, groups as usize, w!("&Group by"));
             self.drop_menu(CMD_SORT, menu)
         };
         match picked {
             0 => {}
             ASCENDING => self.sort_by(by, true),
             DESCENDING => self.sort_by(by, false),
+            GROUP_NONE => self.set_group_by(None),
+            GROUP_ASCENDING | GROUP_DESCENDING => {
+                let ascending = picked == GROUP_ASCENDING;
+                self.set_group_by(group_by.map(|(column, _)| (column, ascending)));
+            }
+            GROUP.. => {
+                let column = Column::ALL[picked - GROUP];
+                if group_by.is_none_or(|(used, _)| used != column) {
+                    self.set_group_by(Some((column, !column.starts_descending())));
+                }
+            }
             // The column it is already sorted by keeps its direction.
             _ => {
                 let column = Column::ALL[picked - 1];
@@ -1783,9 +1890,95 @@ impl App {
         }
     }
 
+    /// The New button's menu. It is Windows' own, and so runs what is picked from it.
+    fn show_new_menu(&self) {
+        // Finishes a name being typed.
+        unsafe { SetFocus(self.list) };
+        let Some(new_menu) = self.new_menu_for(Target::CurrentFolder) else {
+            return;
+        };
+        unsafe {
+            // It comes as a submenu.
+            let menu = CreatePopupMenu();
+            let submenu = new_menu.add_to(menu, 0);
+            if !submenu.is_null() {
+                *self.new_menu.borrow_mut() = Some(new_menu.clone());
+                let command = self.track_under(CMD_NEW, submenu);
+                new_menu.run(self.main, command);
+                self.new_menu.take();
+            }
+            DestroyMenu(menu);
+        }
+    }
+
+    /// Windows' New menu, if the target is somewhere to make things: a folder being shown.
+    fn new_menu_for(&self, target: Target) -> Option<Rc<NewMenu>> {
+        let Target::CurrentFolder = target else {
+            return None;
+        };
+        NewMenu::new(&self.target_path(target)?, on_new_item).map(Rc::new)
+    }
+
+    /// Ctrl+Shift+N: makes a folder in the one being shown.
+    fn new_folder(&self) {
+        if let Some(new_menu) = self.new_menu_for(Target::CurrentFolder) {
+            new_menu.make_folder(self.main);
+        }
+    }
+
+    /// Shows what was just made from the New menu, and starts naming it.
+    fn show_new_item(&self) {
+        let Some((path, edit)) = self.new_item.take() else {
+            return;
+        };
+        if !path.exists() {
+            return;
+        }
+        // A shortcut isn't to be named here, as Windows' wizard goes on to do that, or removes
+        // it if cancelled. So there is no telling what Undo would have to take away.
+        if edit {
+            self.history.borrow_mut().did(UndoAction::Create {
+                path: path.clone(),
+                deleted: 0,
+            });
+        }
+        let folder = self.current.borrow().clone();
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        if !recycle::same_path(&folder, parent) {
+            return;
+        }
+        let Ok(entries) = self.read_folder(&folder, false) else {
+            return;
+        };
+        self.sync_branch(&folder, &entries);
+        self.replace_entries(self.prepare_entries(entries));
+        let name = name.to_string_lossy();
+        let mut index = self.select_entry(&name);
+        if index.is_none() && !self.filters.borrow().is_empty() {
+            // The filters leave it out, but it has to be seen to be named.
+            self.clear_filters();
+            self.apply_filters();
+            index = self.select_entry(&name);
+        }
+        if let Some(index) = index
+            && edit
+        {
+            self.start_rename(Target::Item(index as i32));
+        }
+    }
+
     /// Shows a menu under one of the toolbar's buttons, and destroys it. Returns the command
     /// picked, or 0 if none was.
     fn drop_menu(&self, under: i32, menu: HMENU) -> usize {
+        let command = self.track_under(under, menu);
+        unsafe { DestroyMenu(menu) };
+        command
+    }
+
+    /// `drop_menu`, without destroying the menu.
+    fn track_under(&self, under: i32, menu: HMENU) -> usize {
         let mut button = self.command_rect(under);
         unsafe {
             MapWindowPoints(
@@ -1807,7 +2000,6 @@ impl App {
                 null(),
             );
             send(tooltips, TTM_ACTIVATE, 1, 0);
-            DestroyMenu(menu);
             // A click on the button while its menu is open closes the menu, and would then
             // get to the button and open it again.
             let mut msg: MSG = std::mem::zeroed();
@@ -2220,6 +2412,9 @@ impl App {
         };
         let entries = self.prepare_entries(entries);
         let count = entries.len();
+        let runs = self.group_runs(&entries);
+        // Groups collapsed in another folder don't matter to this one.
+        let same_folder = recycle::same_path(&self.current.borrow(), &path);
         // Replacing the list frees the previous folder's entries.
         *self.entries.borrow_mut() = entries;
         self.file_icons.borrow_mut().clear();
@@ -2235,10 +2430,10 @@ impl App {
             &none as *const _ as isize,
         );
         self.fit_names();
-        send(self.list, LVM_SETITEMCOUNT, count, 0);
-        if count > 0 {
-            send(self.list, LVM_ENSUREVISIBLE, 0, 0);
-        }
+        self.groups.show(runs, same_folder);
+        self.groups.set_count(count, 0);
+        self.arrange_columns(true);
+        self.scroll_to_top();
         unsafe { InvalidateRect(self.list, null(), 1) };
         *self.crumbs.borrow_mut() = build_crumbs(&self.current.borrow());
         *self.address_error.borrow_mut() = error;
@@ -2391,7 +2586,14 @@ impl App {
         let focused = next(-1, LVNI_FOCUSED);
         // Where a Shift+click selects from.
         let mark = send(self.list, LVM_GETSELECTIONMARK, 0, 0);
-        let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0);
+        let in_rows = matches!(self.view.get(), View::Details | View::Content);
+        let old_count = self.entries.borrow().len();
+        let top = if in_rows && old_count > 0 {
+            self.first_in_sight(old_count)
+        } else {
+            0
+        };
+        let top_place = self.item_rect(top as i32, LVIR_BOUNDS).top;
 
         let new_place = fs_model::new_positions(&self.entries.borrow(), &entries);
         let moved = |index: isize| {
@@ -2410,14 +2612,16 @@ impl App {
             }
         }
         let count = entries.len();
+        let runs = self.group_runs(&entries);
         *self.entries.borrow_mut() = entries;
         self.fit_names();
-        send(
-            self.list,
-            LVM_SETITEMCOUNT,
-            count,
-            (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize,
-        );
+        // The control can work out how far it can scroll in any of what follows.
+        self.groups.lift(true);
+        send(self.list, WM_SETREDRAW, 0, 0);
+        self.groups.show(runs, true);
+        self.groups
+            .set_count(count, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+        self.arrange_columns(true);
 
         // The list keeps its selection by position, so it is only wrong if items moved.
         let states = selected
@@ -2447,15 +2651,15 @@ impl App {
 
         // Keep the same item at the top, unless the list was scrolled all the way up. The
         // views that aren't in rows stay scrolled where they were.
-        if top > 0 && matches!(self.view.get(), View::Details | View::Content) {
-            let wanted = moved(top).map_or(top, |i| i as isize);
-            let now = send(self.list, LVM_GETTOPINDEX, 0, 0);
-            let mut row: RECT = unsafe { std::mem::zeroed() };
-            row.left = LVIR_BOUNDS as i32;
-            send(self.list, LVM_GETITEMRECT, 0, &mut row as *mut _ as isize);
-            let distance = (wanted - now) * (row.bottom - row.top) as isize;
-            send(self.list, LVM_SCROLL, 0, distance);
+        if top > 0 && count > 0 {
+            let wanted = moved(top as isize).unwrap_or(top).min(count - 1);
+            if !self.groups.is_hidden(wanted) {
+                let distance = self.item_rect(wanted as i32, LVIR_BOUNDS).top - top_place;
+                send(self.list, LVM_SCROLL, 0, distance as isize);
+            }
         }
+        send(self.list, WM_SETREDRAW, 1, 0);
+        self.groups.lift(false);
         unsafe { InvalidateRect(self.list, null(), 1) };
         self.update_status();
     }
@@ -3105,12 +3309,34 @@ impl App {
         }
     }
 
-    fn sort_entries(&self, entries: &mut [Entry]) {
+    /// Puts items in the order to show them in: by group, if they are grouped, and sorted
+    /// within each.
+    fn sort_entries(&self, entries: &mut Vec<Entry>) {
         let (by, ascending) = self.sort.get();
         let kinds = self.kinds.borrow();
         fs_model::sort_entries(entries, by, ascending, |e| {
             kinds[e.kind as usize].type_name.as_str()
         });
+        if let Some((column, ascending)) = self.grouped_by(entries) {
+            self.grouping(&kinds)
+                .sort_groups(entries, column, ascending);
+        }
+    }
+
+    /// How to group these items. Drives aren't grouped, as they have none of the columns.
+    fn grouped_by(&self, entries: &[Entry]) -> Option<(Column, bool)> {
+        let drives = entries
+            .first()
+            .is_some_and(|entry| fs_model::is_drive_root(&entry.name));
+        self.group_by.get().filter(|_| !drives)
+    }
+
+    /// The groups that items sorted by `sort_entries` are in. None if they aren't grouped.
+    fn group_runs(&self, entries: &[Entry]) -> Vec<GroupRun> {
+        self.grouped_by(entries).map_or(Vec::new(), |(column, _)| {
+            let kinds = self.kinds.borrow();
+            self.grouping(&kinds).runs(entries, column)
+        })
     }
 
     /// A click on a column header: sort by that column, or flip the order if it already is.
@@ -3129,11 +3355,29 @@ impl App {
     }
 
     fn sort_by(&self, by: Column, ascending: bool) {
-        if self.sort.replace((by, ascending)) == (by, ascending) {
-            return;
+        if self.sort.replace((by, ascending)) != (by, ascending) {
+            self.order_changed();
         }
-        let mut entries = std::mem::take(&mut *self.entries.borrow_mut());
+    }
+
+    /// Groups the contents by a column, in ascending or descending order, or not at all.
+    fn set_group_by(&self, group_by: Option<(Column, bool)>) {
+        let old = self.group_by.replace(group_by);
+        if old != group_by {
+            if self.view.get() == View::List && old.is_some() != group_by.is_some() {
+                self.show_view();
+            }
+            self.order_changed();
+            self.scroll_to_top();
+        }
+    }
+
+    /// Puts the items in order again after the sorting or grouping changed.
+    fn order_changed(&self) {
+        let mut entries = self.entries.borrow().clone();
         self.sort_entries(&mut entries);
+        let count = entries.len();
+        let runs = self.group_runs(&entries);
         *self.entries.borrow_mut() = entries;
         self.update_headings();
 
@@ -3145,6 +3389,11 @@ impl App {
             usize::MAX,
             &none as *const _ as isize,
         );
+        if self.groups.any() || !runs.is_empty() {
+            self.groups.show(runs, true);
+            self.groups.set_count(count, LVSICF_NOSCROLL);
+            self.arrange_columns(true);
+        }
         unsafe { InvalidateRect(self.list, null(), 1) };
     }
 
@@ -3215,9 +3464,7 @@ impl App {
         let mut all = self.entries.borrow().clone();
         all.append(&mut self.filtered_out.borrow_mut());
         let entries = self.filter_entries(all);
-        if !self.entries.borrow().is_empty() {
-            send(self.list, LVM_ENSUREVISIBLE, 0, 0);
-        }
+        self.scroll_to_top();
         self.replace_entries(entries);
         self.update_headings();
     }
@@ -3405,19 +3652,39 @@ impl App {
             keep = next(LVNI_SELECTED);
         }
         let count = self.entries.borrow().len();
-        if keep < 0 && count > 0 {
+        let hidden = keep >= 0 && self.groups.is_hidden(keep as usize);
+        if (keep < 0 || hidden) && count > 0 {
             keep = self.first_in_sight(count) as isize;
         }
         change();
         if keep >= 0 {
             // Scrolling back up to it from the end leaves it at the top.
-            send(self.list, LVM_ENSUREVISIBLE, count - 1, 0);
-            send(self.list, LVM_ENSUREVISIBLE, keep as usize, 0);
+            self.groups.ensure_visible(count - 1);
+            self.groups.ensure_visible(keep as usize);
+            if keep == 0 {
+                // Its group's heading too.
+                self.scroll_to_top();
+            }
+        }
+    }
+
+    /// Scrolls the list all the way up, to the first group's heading if it has groups.
+    fn scroll_to_top(&self) {
+        if self.entries.borrow().is_empty() {
+            return;
+        }
+        self.groups.ensure_visible(0);
+        if self.groups.shown() {
+            send(self.list, WM_VSCROLL, SB_TOP as usize, 0);
         }
     }
 
     /// The first item that isn't scrolled out of sight, of `count`.
     fn first_in_sight(&self, count: usize) -> usize {
+        if self.groups.in_columns() {
+            let first = (0..count).find(|&i| self.item_rect(i as i32, LVIR_BOUNDS).right > 0);
+            return first.unwrap_or(0);
+        }
         if self.view.get() == View::List {
             return send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
         }
@@ -3431,13 +3698,20 @@ impl App {
         } else {
             0
         };
+        let above = |index: i32| self.item_rect(index, LVIR_ICON).bottom <= top;
+        if self.groups.shown() {
+            // Items in collapsed groups aren't anywhere.
+            let open = self.groups.open_items(count);
+            let first = open.partition_point(|&index| above(index as i32));
+            return open.get(first).or(open.last()).copied().unwrap_or(0);
+        }
         let (mut low, mut high) = (0, count - 1);
         while low < high {
             let middle = (low + high) / 2;
-            if self.item_rect(middle as i32, LVIR_ICON).bottom > top {
-                high = middle;
-            } else {
+            if above(middle as i32) {
                 low = middle + 1;
+            } else {
+                high = middle;
             }
         }
         low
@@ -3460,11 +3734,15 @@ impl App {
             View::Content => (0, blank_icons),
             _ => (blank_icons, self.row_icons.get()),
         };
+        let columns = view == View::List && self.group_by.get().is_some();
+        let columns = self.groups.use_columns(columns);
         let mode = match view {
             View::ExtraLargeIcons | View::LargeIcons | View::MediumIcons | View::Tiles => {
                 LV_VIEW_ICON
             }
             View::SmallIcons => LV_VIEW_SMALLICON,
+            // The control has no groups in its own list view.
+            View::List if columns => LV_VIEW_SMALLICON,
             View::List => LV_VIEW_LIST,
             View::Details | View::Content => LV_VIEW_DETAILS,
         };
@@ -3477,6 +3755,8 @@ impl App {
             } else {
                 style & !no_headings
             };
+            // Which groups in columns turn off.
+            let style = style | LVS_AUTOARRANGE as isize;
             SetWindowLongPtrW(self.list, GWL_STYLE, style);
         }
         send(self.list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, large);
@@ -3497,6 +3777,7 @@ impl App {
             no_labels as isize,
         );
         send(self.list, LVM_SETVIEW, mode as usize, 0);
+        self.groups.set_indent(self.px(GROUP_INDENT));
         let spacing = match (view, size) {
             (View::Tiles, _) => Some((
                 self.px(TILE_WIDTH) + self.px(4.0),
@@ -3517,6 +3798,12 @@ impl App {
         }
         self.name_width.set(0);
         self.fit_names();
+        if view == View::SmallIcons {
+            // Otherwise it can leave an item where it was before the widths were set.
+            let count = self.entries.borrow().len();
+            self.groups.set_count(count, LVSICF_NOSCROLL);
+        }
+        self.arrange_columns(true);
         send(self.list, WM_SETREDRAW, 1, 0);
         // The scroll bars and headings may have come or gone too.
         let everything = RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN;
@@ -3568,6 +3855,123 @@ impl App {
         (width != rc.right).then_some(rc.right)
     }
 
+    /// In the list view, puts each group in columns of its own, side by side, as Explorer does.
+    /// If the items aren't new (`moved`), only when that changes anything.
+    fn arrange_columns(&self, moved: bool) {
+        if !self.groups.in_columns() {
+            return;
+        }
+        let entries = self.entries.borrow().len();
+        let mut runs = self.group_runs(&self.entries.borrow());
+        // The drives aren't in groups.
+        let headings = !runs.is_empty();
+        if !headings {
+            runs.push(GroupRun {
+                label: String::new(),
+                start: 0,
+                count: entries,
+            });
+        }
+        let widths: Vec<i32> = runs
+            .iter()
+            .map(|run| {
+                let text = text_width(self.fonts.get().text, wide(&run.label).as_ptr());
+                text + self.px(COLUMN_HEADING_LEFT + ITEM_PAD)
+            })
+            .collect();
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        let scroll_bar = unsafe {
+            GetClientRect(self.list, &mut client);
+            GetSystemMetricsForDpi(SM_CYHSCROLL, dpi(self.scale.get()))
+        };
+        let style = unsafe { GetWindowLongPtrW(self.list, GWL_STYLE) };
+        // So that it doesn't depend on whether there is one now.
+        if style & WS_HSCROLL as isize != 0 {
+            client.bottom += scroll_bar;
+        }
+        let sizes = ColumnSizes {
+            item: self.name_width.get(),
+            row: self.list_row(),
+            indent: if headings { self.px(COLUMN_INDENT) } else { 0 },
+            column_gap: self.px(10.0),
+            group_gap: self.px(1.0),
+            left: if headings { self.px(GROUP_INDENT) } else { 0 },
+            top: if headings { self.px(COLUMNS_TOP) } else { 0 },
+            width: client.right,
+            height: client.bottom,
+            scroll_bar,
+        };
+        let columns = GroupColumns::new(&runs, &widths, sizes);
+        self.groups.arrange(columns, entries, moved);
+    }
+
+    /// Draws the headings of groups in columns. They have no arrows, as in Explorer.
+    fn paint_column_headings(&self, dc: HDC) {
+        let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        unsafe {
+            let saved = SaveDC(dc);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, group_color());
+            SelectObject(dc, self.fonts.get().text);
+            for (label, mut place) in self.groups.column_headings() {
+                if RectVisible(dc, &place) != 0 {
+                    place.left += self.px(COLUMN_HEADING_LEFT);
+                    place.top += self.px(COLUMN_HEADING_TOP);
+                    DrawTextW(dc, wide(&label).as_ptr(), -1, &mut place, format);
+                }
+            }
+            RestoreDC(dc, saved);
+        }
+    }
+
+    /// Selects a run of items and nothing else, or also what was selected if `add`.
+    fn select_run(&self, items: Range<usize>, add: bool) {
+        if !add {
+            self.select_none();
+        }
+        for index in items {
+            self.mark_selected(index, true);
+        }
+    }
+
+    /// Moves through groups in columns with the keyboard. The control goes by where items are,
+    /// and would stop at the bottom of a column. Returns whether the key was one for this.
+    fn move_in_columns(&self, key: u16) -> bool {
+        let count = self.entries.borrow().len();
+        let held = |key: u16| unsafe { GetKeyState(key.into()) < 0 };
+        if !self.groups.in_columns() || count == 0 || held(VK_MENU) {
+            return false;
+        }
+        let focused = send(
+            self.list,
+            LVM_GETNEXTITEM,
+            usize::MAX,
+            LVNI_FOCUSED as isize,
+        );
+        let focused = usize::try_from(focused).ok();
+        let to = match key {
+            VK_UP => focused.map_or(0, |index| index.saturating_sub(1)),
+            VK_DOWN => focused.map_or(0, |index| (index + 1).min(count - 1)),
+            VK_HOME => 0,
+            VK_END => count - 1,
+            _ => return false,
+        };
+        if held(VK_SHIFT) {
+            let mark = send(self.list, LVM_GETSELECTIONMARK, 0, 0);
+            let from = usize::try_from(mark).map_or(to, |mark| mark.min(count - 1));
+            self.select_run(from.min(to)..from.max(to) + 1, held(VK_CONTROL));
+        } else if !held(VK_CONTROL) {
+            self.select_run(to..to + 1, false);
+            send(self.list, LVM_SETSELECTIONMARK, 0, to as isize);
+        }
+        let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+        item.state = LVIS_FOCUSED;
+        item.stateMask = LVIS_FOCUSED;
+        send(self.list, LVM_SETITEMSTATE, to, &item as *const _ as isize);
+        self.groups.ensure_visible(to);
+        true
+    }
+
     /// In the list and small icons views, makes the columns wide enough for the longest
     /// name, which a virtual list can't work out for itself.
     fn fit_names(&self) {
@@ -3588,12 +3992,14 @@ impl App {
             .map(|entry| text_width(self.fonts.get().text, wide(&self.label(entry)).as_ptr()))
             .max()
             .unwrap_or_default();
-        let width = widest.min(self.px(NAME_LIMIT)) + self.px(40.0);
+        // The icon and some space. Groups in columns are closer together, as in Explorer.
+        let rest = if self.groups.in_columns() { 24.0 } else { 40.0 };
+        let width = widest.min(self.px(NAME_LIMIT)) + self.px(rest);
         if self.name_width.replace(width) == width {
             return;
         }
         send(self.list, LVM_SETCOLUMNWIDTH, 0, width as isize);
-        if self.view.get() == View::SmallIcons {
+        if self.view.get() == View::SmallIcons || self.groups.in_columns() {
             // That only set how wide the items are. This sets how far apart, but only when
             // it comes second. It leaves their height alone.
             let spacing = self.list_row() << 16 | width;
@@ -3614,11 +4020,7 @@ impl App {
 
     /// Part of an item's place in the list (one of the `LVIR_` values).
     fn item_rect(&self, index: i32, part: u32) -> RECT {
-        let mut rc: RECT = unsafe { std::mem::zeroed() };
-        rc.left = part as i32;
-        let rect = &mut rc as *mut _ as isize;
-        send(self.list, LVM_GETITEMRECT, index as usize, rect);
-        rc
+        self.groups.item_rect(index, part)
     }
 
     /// Lays out an item in the tiles or content view.
@@ -3626,7 +4028,11 @@ impl App {
         let content = self.view.get() == View::Content;
         let part = if content { LVIR_BOUNDS } else { LVIR_ICON };
         let mut bounds = self.item_rect(index, part);
-        if !content {
+        if content {
+            if self.groups.shown() {
+                bounds.left += self.px(GROUP_INDENT);
+            }
+        } else {
             // The list puts the tiles right beside each other.
             bounds.right -= self.px(4.0);
         }
@@ -3779,6 +4185,67 @@ impl App {
         }
     }
 
+    /// Draws a group's heading as Explorer does, with the arrow that collapses it on the left.
+    /// The list would put that on the right, after a line.
+    fn paint_group_heading(&self, draw: &NMLVCUSTOMDRAW) {
+        let id = draw.nmcd.dwItemSpec;
+        let Some(label) = self.groups.label(id) else {
+            return;
+        };
+        let rect = self.groups.heading_rect(id);
+        let dc = draw.nmcd.hdc;
+        let arrow = if self.groups.is_collapsed(id) {
+            w!("\u{E76C}")
+        } else {
+            w!("\u{E70D}")
+        };
+        let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+        unsafe {
+            let saved = SaveDC(dc);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+            let mut place = rect;
+            place.right = place.left + self.px(GROUP_ARROW_SPACE);
+            SelectObject(dc, self.fonts.get().group_arrow);
+            DrawTextW(dc, arrow, -1, &mut place, format | DT_CENTER);
+            place.left = place.right;
+            place.right = rect.right - self.px(ITEM_PAD);
+            SetTextColor(dc, group_color());
+            SelectObject(dc, self.fonts.get().text);
+            let format = format | DT_LEFT | DT_END_ELLIPSIS;
+            DrawTextW(dc, wide(&label).as_ptr(), -1, &mut place, format);
+            RestoreDC(dc, saved);
+        }
+    }
+
+    /// The left button was pressed at a place in the list. If that is on a group's heading,
+    /// notes what to do when it is let go (see `heading_click`), and the arrow collapses or
+    /// opens the group.
+    fn press_heading(&self, x: i32, y: i32) {
+        self.heading_click.set(None);
+        if let Some(items) = self.groups.under_column_heading(x, y) {
+            self.heading_click.set(Some(HeadingClick::Done));
+            unsafe { SetFocus(self.list) };
+            let add = unsafe { GetKeyState(VK_CONTROL.into()) < 0 };
+            self.select_run(items, add);
+            return;
+        }
+        if !self.groups.shown() || self.view.get() == View::List {
+            return;
+        }
+        let Some(id) = self.groups.heading_at(y) else {
+            return;
+        };
+        let label = self.groups.heading_rect(id).left + self.px(GROUP_ARROW_SPACE);
+        if x < label {
+            self.heading_click.set(Some(HeadingClick::Done));
+            unsafe { SetFocus(self.list) };
+            self.groups.toggle(id);
+        } else {
+            self.heading_click.set(Some(HeadingClick::Label(label + 1)));
+        }
+    }
+
     /// Draws an item's picture in the middle of `place`, in the views that have them. Until
     /// it is ready, that is the icon of the item's type.
     fn paint_picture(&self, dc: HDC, index: i32, place: RECT) {
@@ -3893,6 +4360,11 @@ impl App {
             } else {
                 kind.icon
             };
+        }
+        // In the details view this sets items in under their group's heading, by the width of
+        // an icon. The other views do it by `Groups::set_indent`, or `item_parts`.
+        if item.mask & LVIF_INDENT != 0 && self.view.get() == View::Details {
+            item.iIndent = self.groups.shown() as i32;
         }
         // The list asks for the cut state (see LVM_SETCALLBACKMASK): fade the icons of cut
         // and hidden items.
@@ -4208,7 +4680,7 @@ impl App {
         unsafe { SHFileOperationW(&mut op) };
     }
 
-    /// Ctrl+Z: undoes the most recent delete, copy, move or rename.
+    /// Ctrl+Z: undoes the most recent delete, copy, move, rename or new item.
     fn undo(&self) {
         let Some(action) = self.history.borrow_mut().take_done() else {
             return;
@@ -4250,6 +4722,13 @@ impl App {
                 moves.retain(|(was, now)| was.exists() && !now.exists());
                 (!moves.is_empty()).then_some(UndoAction::Move { moves })
             }
+            UndoAction::Create { path, .. } => match self.recycle_again(vec![path.clone()]) {
+                Some(UndoAction::Delete { since, .. }) => Some(UndoAction::Create {
+                    path,
+                    deleted: since,
+                }),
+                _ => None,
+            },
         };
         if let Some(action) = undone {
             self.history.borrow_mut().undid(action);
@@ -4264,23 +4743,10 @@ impl App {
         };
         let can_repeat = |(from, to): &(PathBuf, PathBuf)| from.exists() && !to.exists();
         let done = match action {
-            UndoAction::Delete { mut paths, .. } => {
-                paths.retain(|p| p.exists());
-                if paths.is_empty() {
-                    return;
-                }
-                let action = self.recycle(&paths);
-                let current = self.current.borrow().clone();
-                let gone = |p: &PathBuf| !p.exists() && current.starts_with(p);
-                if paths.iter().any(gone) {
-                    self.leave_missing_folder(&current);
-                }
-                let folders = paths
-                    .iter()
-                    .filter_map(|p| p.parent())
-                    .map(Path::to_path_buf);
-                self.folders_changed(folders.collect(), &[]);
-                action
+            UndoAction::Delete { paths, .. } => self.recycle_again(paths),
+            UndoAction::Create { path, deleted } => {
+                let restored = self.restore_deleted(std::slice::from_ref(&path), deleted);
+                (!restored.is_empty()).then_some(UndoAction::Create { path, deleted })
             }
             UndoAction::Rename { from, to } => self
                 .rename_back(&from, &to)
@@ -4297,6 +4763,27 @@ impl App {
         if let Some(action) = done {
             self.history.borrow_mut().redid(action);
         }
+    }
+
+    /// Sends items that are still there to the Recycle Bin for Undo or Redo, wherever they are,
+    /// and updates the panes.
+    fn recycle_again(&self, mut paths: Vec<PathBuf>) -> Option<UndoAction> {
+        paths.retain(|p| p.exists());
+        if paths.is_empty() {
+            return None;
+        }
+        let action = self.recycle(&paths);
+        let current = self.current.borrow().clone();
+        let gone = |p: &PathBuf| !p.exists() && current.starts_with(p);
+        if paths.iter().any(gone) {
+            self.leave_missing_folder(&current);
+        }
+        let folders = paths
+            .iter()
+            .filter_map(|p| p.parent())
+            .map(Path::to_path_buf);
+        self.folders_changed(folders.collect(), &[]);
+        action
     }
 
     /// Renames an item for Undo or Redo, unless it is gone or the name has been taken. Returns
@@ -4446,23 +4933,28 @@ impl App {
         notify_changed(to.parent().unwrap_or(to));
 
         // Select the renamed item in the list, if it's in the folder being shown.
-        let index = self
-            .entries
-            .borrow()
-            .iter()
-            .position(|e| Some(e.name.as_str()) == to.file_name().and_then(|n| n.to_str()));
-        if let Some(index) = index {
-            let mut item: LVITEMW = unsafe { std::mem::zeroed() };
-            item.state = LVIS_SELECTED | LVIS_FOCUSED;
-            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-            send(
-                self.list,
-                LVM_SETITEMSTATE,
-                index,
-                &item as *const _ as isize,
-            );
-            send(self.list, LVM_ENSUREVISIBLE, index, 0);
+        if let Some(name) = to.file_name().and_then(|n| n.to_str()) {
+            self.select_entry(name);
         }
+    }
+
+    /// Selects only the item with this name, if the list shows it, and scrolls to it. Returns
+    /// its index.
+    fn select_entry(&self, name: &str) -> Option<usize> {
+        let index = self.entries.borrow().iter().position(|e| e.name == name)?;
+        let state = LVIS_SELECTED | LVIS_FOCUSED;
+        for (index, state) in [(usize::MAX, 0), (index, state)] {
+            let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+            item.state = state;
+            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            let item = &item as *const _ as isize;
+            send(self.list, LVM_SETITEMSTATE, index, item);
+        }
+        if self.groups.is_hidden(index) {
+            self.groups.toggle_for(index);
+        }
+        self.groups.ensure_visible(index);
+        Some(index)
     }
 
     // ---- Copy, cut and paste ----
@@ -4858,13 +5350,7 @@ impl App {
                     send(self.tree, TVM_GETITEMRECT, 1, &mut rc as *mut _ as isize);
                 }
                 Target::Item(index) => {
-                    rc.left = LVIR_BOUNDS as i32;
-                    send(
-                        self.list,
-                        LVM_GETITEMRECT,
-                        index as usize,
-                        &mut rc as *mut _ as isize,
-                    );
+                    rc = self.item_rect(index, LVIR_BOUNDS);
                 }
                 Target::Quick(_) => {
                     unsafe { *(&mut rc as *mut RECT as *mut HTREEITEM) = quick_item };
@@ -4889,6 +5375,10 @@ impl App {
         }
         let pin_choice = self.pin_choice(target);
         let is_folder = self.folder_of(target).is_some();
+        let open_with = self.open_with_for(target).map(Rc::new);
+        *self.open_with.borrow_mut() = open_with.clone();
+        let new_menu = self.new_menu_for(target);
+        *self.new_menu.borrow_mut() = new_menu.clone();
         let command = unsafe {
             let menu = CreatePopupMenu();
             let add_terminal = || {
@@ -4898,6 +5388,9 @@ impl App {
             if !matches!(target, Target::CurrentFolder) {
                 AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, w!("&Open"));
                 SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
+                if let Some(open_with) = &open_with {
+                    open_with.add_to(menu, 1);
+                }
                 if is_this_pc || is_folder {
                     AppendMenuW(
                         menu,
@@ -4954,6 +5447,10 @@ impl App {
                 AppendMenuW(menu, MF_STRING, MENU_UNDO as usize, last.menu_text());
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
+            if let Some(new_menu) = &new_menu {
+                new_menu.add_to(menu, GetMenuItemCount(menu) as u32);
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
             AppendMenuW(menu, MF_STRING, MENU_PROPERTIES as usize, w!("P&roperties"));
             let command = TrackPopupMenu(
                 menu,
@@ -4964,6 +5461,14 @@ impl App {
                 self.main,
                 null(),
             );
+            if let Some(open_with) = &open_with {
+                open_with.run(self.main, command);
+            }
+            self.open_with.take();
+            if let Some(new_menu) = &new_menu {
+                new_menu.run(self.main, command.max(0) as usize);
+            }
+            self.new_menu.take();
             DestroyMenu(menu);
             command
         };
@@ -4999,6 +5504,19 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// "Open with" for the selected file. As in Explorer, there is none for a folder, or when
+    /// several items are selected.
+    fn open_with_for(&self, target: Target) -> Option<OpenWith> {
+        let Target::Item(_) = target else {
+            return None;
+        };
+        let several = send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 1;
+        if several || self.folder_of(target).is_some() {
+            return None;
+        }
+        OpenWith::new(self.target_path(target)?, self.px(16.0))
     }
 
     // ---- Drag and drop ----
@@ -5420,7 +5938,8 @@ impl App {
                 Some(0)
             }
             (ID_LIST, NM_CUSTOMDRAW) => {
-                let draw = unsafe { &(*(hdr as *const NMLVCUSTOMDRAW)).nmcd };
+                let list_draw = unsafe { &*(hdr as *const NMLVCUSTOMDRAW) };
+                let draw = &list_draw.nmcd;
                 let view = self.view.get();
                 let index = draw.dwItemSpec as i32;
                 if draw.dwDrawStage == CDDS_PREPAINT
@@ -5431,7 +5950,21 @@ impl App {
                     // list is in the middle of drawing.
                     unsafe { PostMessageW(self.main, WM_FIT_CONTENT, 0, 0) };
                 }
+                if list_draw.dwItemType == LVCDI_GROUP {
+                    // A group's heading. The number is the group's.
+                    let before = matches!(draw.dwDrawStage, CDDS_PREPAINT | CDDS_ITEMPREPAINT);
+                    if before {
+                        self.paint_group_heading(list_draw);
+                        return Some(CDRF_SKIPDEFAULT as isize);
+                    }
+                    return Some(CDRF_DODEFAULT as isize);
+                }
                 Some(match draw.dwDrawStage {
+                    CDDS_PREPAINT if self.groups.in_columns() => CDRF_NOTIFYPOSTPAINT,
+                    CDDS_POSTPAINT if self.groups.in_columns() => {
+                        self.paint_column_headings(draw.hdc);
+                        CDRF_DODEFAULT
+                    }
                     CDDS_PREPAINT if view.picture_size().is_some() => CDRF_NOTIFYITEMDRAW,
                     CDDS_ITEMPREPAINT if matches!(view, View::Tiles | View::Content) => {
                         self.paint_item(draw);
@@ -5449,6 +5982,7 @@ impl App {
                 match unsafe { (*(hdr as *const NMTOOLBARW)).iItem } {
                     CMD_VIEW => self.view_menu(),
                     CMD_MORE => self.more_menu(),
+                    CMD_NEW => self.show_new_menu(),
                     _ => self.sort_menu(),
                 }
                 Some(TBDDRET_DEFAULT as isize)
@@ -5456,6 +5990,7 @@ impl App {
             (_, NM_CUSTOMDRAW) if unsafe { (*hdr).hwndFrom } == self.command_bar => {
                 let draw = unsafe { &(*(hdr as *const NMTBCUSTOMDRAW)).nmcd };
                 let button = match draw.dwItemSpec as i32 {
+                    CMD_NEW => Some((w!("\u{ECC8}"), NEW_TEXT)),
                     CMD_SORT => Some((w!("\u{E8CB}"), SORT_TEXT)),
                     CMD_VIEW => Some((w!("\u{E8FD}"), VIEW_TEXT)),
                     _ => None,
@@ -5578,6 +6113,16 @@ impl App {
                 let place = unsafe { *(lparam as *const RECT) };
                 self.rescale((wparam & 0xFFFF) as f32 / 96.0, place);
             }
+            WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR => {
+                let open_with = self.open_with.borrow().clone();
+                let handled = open_with.and_then(|menu| menu.handle(msg, wparam, lparam));
+                if handled.is_some() {
+                    return handled;
+                }
+                let new_menu = self.new_menu.borrow().clone();
+                return new_menu?.handle(msg, wparam, lparam);
+            }
+            WM_NEW_ITEM => self.show_new_item(),
             WM_UPDATE_STATUS => self.update_status(),
             WM_COLUMNS_DRAGGED => self.columns_dragged(),
             WM_FIT_CONTENT => self.fit_content(),
@@ -5761,6 +6306,32 @@ unsafe extern "system" fn list_proc(
                 _ => {}
             }
         }
+        let mut lparam = lparam;
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP) {
+            let click = APP.with(|cell| {
+                let app = cell.get()?;
+                if msg == WM_LBUTTONUP {
+                    return app.heading_click.take();
+                }
+                app.press_heading(lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+                app.heading_click.get()
+            });
+            match click {
+                Some(HeadingClick::Done) => return 0,
+                Some(HeadingClick::Label(x)) => {
+                    lparam = (lparam & !0xFFFF) | x as u16 as isize;
+                }
+                None => {}
+            }
+        }
+        if msg == WM_KEYDOWN
+            && APP.with(|cell| {
+                let app = cell.get();
+                app.is_some_and(|app| app.move_in_columns(wparam as u16))
+            })
+        {
+            return 0;
+        }
         // The rows are as wide as the list in the content view, so it never needs to scroll
         // sideways, but it may think so for a moment while its size changes.
         if msg == WM_NCCALCSIZE {
@@ -5771,10 +6342,43 @@ unsafe extern "system" fn list_proc(
                 SetWindowLongPtrW(list, GWL_STYLE, style & !(WS_HSCROLL as isize));
             }
         }
+        let lift = |start| APP.with(|cell| cell.get().map(|app| app.groups.lift(start)));
+        let scrolled = APP.with(|cell| {
+            let groups = &cell.get()?.groups;
+            (msg == WM_WINDOWPOSCHANGED && groups.in_columns()).then(|| groups.scrolled())
+        });
+        // Those in which the control can work out how far it can scroll.
+        let lifted = matches!(
+            msg,
+            WM_SIZE | WM_WINDOWPOSCHANGED | WM_SETREDRAW | LVM_SCROLL
+        );
+        if lifted {
+            lift(true);
+        }
+        // It can draw in the middle of those, and has to draw the items where they are.
+        let lifts = APP.with(|cell| {
+            let app = cell.get()?;
+            (msg == WM_PAINT).then(|| app.groups.set_lifts(0))
+        });
         let result = DefSubclassProc(list, msg, wparam, lparam);
+        if let Some(lifts) = lifts {
+            APP.with(|cell| cell.get().map(|app| app.groups.set_lifts(lifts)));
+        }
+        if lifted {
+            lift(false);
+        }
+        // The control can scroll to the end when it gets narrower.
+        if let Some(left) = scrolled {
+            APP.with(|cell| cell.get().map(|app| app.groups.scroll_across(left)));
+        }
         // Also sent when a scroll bar comes or goes.
         if msg == WM_SIZE {
-            APP.with(|cell| cell.get().map(App::fit_content));
+            APP.with(|cell| {
+                if let Some(app) = cell.get() {
+                    app.fit_content();
+                    app.arrange_columns(false);
+                }
+            });
         }
         result
     }
@@ -6032,6 +6636,16 @@ fn drop_effect(action: DropAction) -> DROPEFFECT {
         DropAction::Copy => DROPEFFECT_COPY,
         DropAction::Move => DROPEFFECT_MOVE,
     }
+}
+
+/// Something was made from the New menu, which is still busy: show it once that is done.
+fn on_new_item(path: PathBuf, edit: bool) {
+    APP.with(|cell| {
+        if let Some(app) = cell.get() {
+            *app.new_item.borrow_mut() = Some((path, edit));
+            unsafe { PostMessageW(app.main, WM_NEW_ITEM, 0, 0) };
+        }
+    });
 }
 
 /// OLE's calls about drags over the tree and list, passed to the app.
@@ -6320,12 +6934,14 @@ fn size_buttons(toolbar: HWND, width: f32, scale: f32) {
     send(toolbar, TB_SETBUTTONSIZE, 0, (button_h << 16) | button_w);
 }
 
-/// The words on the Sort and View buttons.
+/// The words on the New, Sort and View buttons.
+const NEW_TEXT: PCWSTR = w!("New");
 const SORT_TEXT: PCWSTR = w!("Sort");
 const VIEW_TEXT: PCWSTR = w!("View");
 
-/// Adds the Sort, View and See more buttons to the toolbar, with separators. `paint_drop_button`
-/// draws what is on the first two, and `size_drop_buttons` has to be called after this.
+/// Adds the New button at the start of the toolbar, and the Sort, View and See more buttons at
+/// its end, with separators. `paint_drop_button` draws what is on the first three, and
+/// `size_drop_buttons` has to be called after this.
 fn add_drop_buttons(toolbar: HWND) {
     let separator = |command| {
         let mut separator: TBBUTTON = unsafe { std::mem::zeroed() };
@@ -6357,10 +6973,17 @@ fn add_drop_buttons(toolbar: HWND) {
         buttons.len(),
         buttons.as_ptr() as isize,
     );
+    for (place, button) in [drop_button(CMD_NEW), separator(CMD_NEW_SEPARATOR)]
+        .iter()
+        .enumerate()
+    {
+        let button = button as *const _ as isize;
+        send(toolbar, TB_INSERTBUTTONW, place, button);
+    }
 }
 
-/// Gives the separators and the Sort and View buttons their widths, which differ from the other
-/// buttons'. `size_buttons` has to come before this.
+/// Gives the separators and the New, Sort and View buttons their widths, which differ from the
+/// other buttons'. `size_buttons` has to come before this.
 fn size_drop_buttons(toolbar: HWND, font: HFONT, scale: f32) {
     let px = |v: f32| (v * scale).round() as i32;
     let drop_width = |text| {
@@ -6372,6 +6995,8 @@ fn size_drop_buttons(toolbar: HWND, font: HFONT, scale: f32) {
             + px(DROP_ARROW)
     };
     for (command, width) in [
+        (CMD_NEW, drop_width(NEW_TEXT)),
+        (CMD_NEW_SEPARATOR, px(12.0)),
         (CMD_SEPARATOR, px(12.0)),
         (CMD_SORT, drop_width(SORT_TEXT)),
         (CMD_VIEW, drop_width(VIEW_TEXT)),
@@ -6558,6 +7183,18 @@ impl Drop for MenuIcons {
     fn drop(&mut self) {
         for &bitmap in &self.bitmaps {
             unsafe { DeleteObject(bitmap) };
+        }
+    }
+}
+
+/// The colour of group headings: Explorer's, unless other colours are in use, as with a
+/// contrast theme.
+fn group_color() -> COLORREF {
+    unsafe {
+        if GetSysColor(COLOR_WINDOW) == 0x00FF_FFFF {
+            GROUP_COLOR
+        } else {
+            GetSysColor(COLOR_WINDOWTEXT)
         }
     }
 }
@@ -6792,6 +7429,9 @@ pub fn run() {
             kind_by_ext: RefCell::new(HashMap::new()),
             file_icons: RefCell::new(HashMap::new()),
             sort: Cell::new((Column::Name, true)),
+            group_by: Cell::new(None),
+            groups: Groups::new(list),
+            heading_click: Cell::new(None),
             toolbar,
             command_bar,
             options: Cell::new(options),
@@ -6813,6 +7453,9 @@ pub fn run() {
             drop_hover: Cell::new((0, None)),
             drop_scrolled: Cell::new(None),
             dragged_out: RefCell::new(Vec::new()),
+            open_with: RefCell::new(None),
+            new_menu: RefCell::new(None),
+            new_item: RefCell::new(None),
             watches: Cell::new([0; 2]),
             update_waiting: Cell::new(false),
             contents_changed: Cell::new(false),
@@ -6919,7 +7562,8 @@ pub fn run() {
                     continue;
                 }
             }
-            // Ctrl+Z (undo), Ctrl+Y (redo), Ctrl+A (select all), and Ctrl+C, Ctrl+X, Ctrl+V in the tree and list.
+            // Ctrl+Z (undo), Ctrl+Y (redo), Ctrl+A (select all), Ctrl+Shift+N (new folder), and
+            // Ctrl+C, Ctrl+X, Ctrl+V in the tree and list.
             if msg.message == WM_KEYDOWN && GetKeyState(VK_CONTROL as i32) < 0 {
                 let handled = APP.with(|cell| {
                     let app = cell.get()?;
@@ -6939,6 +7583,13 @@ pub fn run() {
                         }
                         b'A' if msg.wParam < 0x100 => {
                             app.select_all();
+                            Some(())
+                        }
+                        b'N' if msg.wParam < 0x100
+                            && GetKeyState(VK_SHIFT as i32) < 0
+                            && !app.items_in_use() =>
+                        {
+                            app.new_folder();
                             Some(())
                         }
                         // Explorer's shortcuts for its views.
