@@ -1010,16 +1010,38 @@ fn attributes(_meta: &fs::Metadata) -> u32 {
     0
 }
 
+/// Which hidden items to list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HiddenItems {
+    None,
+    /// All but Windows' own "protected operating system files", which are marked both hidden
+    /// and system: desktop.ini, the Recycle Bin's folder, the page file.
+    Ordinary,
+    All,
+}
+
+impl HiddenItems {
+    /// From File Explorer's two settings. As there, the second only matters with the first.
+    pub fn from_settings(show_hidden: bool, hide_protected: bool) -> HiddenItems {
+        match (show_hidden, hide_protected) {
+            (false, _) => HiddenItems::None,
+            (true, true) => HiddenItems::Ordinary,
+            (true, false) => HiddenItems::All,
+        }
+    }
+}
+
 /// Whether an item with these Windows file attributes is hidden, and whether to list it.
-/// Items marked both hidden and system (desktop.ini, the Recycle Bin's folder, the page
-/// file) are Windows' own "protected operating system files", which Explorer leaves out
-/// even when it shows hidden items.
-fn visibility(attributes: u32, show_hidden: bool) -> (bool, bool) {
+fn visibility(attributes: u32, hidden_items: HiddenItems) -> (bool, bool) {
     const HIDDEN: u32 = 0x2;
     const SYSTEM: u32 = 0x4;
     let hidden = attributes & HIDDEN != 0;
-    let protected = hidden && attributes & SYSTEM != 0;
-    (hidden, !hidden || (show_hidden && !protected))
+    let listed = match hidden_items {
+        HiddenItems::None => !hidden,
+        HiddenItems::Ordinary => !hidden || attributes & SYSTEM == 0,
+        HiddenItems::All => true,
+    };
+    (hidden, listed)
 }
 
 /// When an item was modified, created and last accessed, as FILETIMEs (0 if unknown).
@@ -1049,12 +1071,12 @@ fn read_entry(
     name: String,
     mut meta: fs::Metadata,
     path: impl FnOnce() -> PathBuf,
-    show_hidden: bool,
+    hidden_items: HiddenItems,
 ) -> Option<Entry> {
     // A link's own attributes count, not its target's: Windows hides the old folder
     // names it keeps as links, such as "Documents and Settings", but not their targets.
     let attributes = attributes(&meta);
-    let (hidden, visible) = visibility(attributes, show_hidden);
+    let (hidden, visible) = visibility(attributes, hidden_items);
     if !visible {
         return None;
     }
@@ -1078,10 +1100,10 @@ fn read_entry(
 
 /// Reads an item that a search found, from its full path. None if it is gone or isn't to be
 /// listed.
-pub fn read_found(path: &Path, show_hidden: bool) -> Option<Entry> {
+pub fn read_found(path: &Path, hidden_items: HiddenItems) -> Option<Entry> {
     let meta = fs::symlink_metadata(path).ok()?;
     let name = path.to_string_lossy().into_owned();
-    read_entry(name, meta, || path.to_path_buf(), show_hidden)
+    read_entry(name, meta, || path.to_path_buf(), hidden_items)
 }
 
 /// What is in a folder, by lowercase name.
@@ -1109,7 +1131,7 @@ pub fn reread_found(
     shown: Vec<Entry>,
     gone: Vec<Entry>,
     changed: &[PathBuf],
-    show_hidden: bool,
+    hidden_items: HiddenItems,
 ) -> (Vec<Entry>, Vec<Entry>) {
     let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
     // The changed folders, by lowercase path, and what is in them once that was needed.
@@ -1138,11 +1160,11 @@ pub fn reread_found(
             let meta = names.get(name.as_ref())?;
             if item == key && !look {
                 let name = entry.name.clone();
-                return read_entry(name, meta.clone(), || path.to_path_buf(), show_hidden);
+                return read_entry(name, meta.clone(), || path.to_path_buf(), hidden_items);
             }
         }
         if look || (inside && !was_shown) {
-            read_found(path, show_hidden)
+            read_found(path, hidden_items)
         } else {
             was_shown.then(|| entry.clone())
         }
@@ -1158,13 +1180,13 @@ pub fn reread_found(
     (found, lost)
 }
 
-/// Reads a folder. Hidden items are left out unless `show_hidden`.
+/// Reads a folder. Hidden items are left out unless `hidden_items` says otherwise.
 /// Folders come first, then everything is sorted by name, ignoring case.
 /// With `folders_only`, files are left out (used by the tree).
 pub fn read_folder(
     path: &Path,
     folders_only: bool,
-    show_hidden: bool,
+    hidden_items: HiddenItems,
 ) -> std::io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in fs::read_dir(path)?.filter_map(Result::ok) {
@@ -1173,7 +1195,7 @@ pub fn read_folder(
             continue;
         };
         let name = item.file_name().to_string_lossy().into_owned();
-        let entry = read_entry(name, meta, || item.path(), show_hidden);
+        let entry = read_entry(name, meta, || item.path(), hidden_items);
         entries.extend(entry.filter(|entry| entry.is_dir || !folders_only));
     }
     sort_entries(&mut entries, Column::Name, true, &|_| "");
@@ -1249,6 +1271,27 @@ pub fn name_stem_len(name: &str, is_dir: bool) -> usize {
     match name.rfind('.') {
         Some(dot) if dot > 0 && !is_dir => name[..dot].encode_utf16().count(),
         _ => name.encode_utf16().count(),
+    }
+}
+
+/// The name of a file as it is shown when its extension is hidden.
+pub fn without_extension(entry: &Entry) -> &str {
+    let name = entry.file_name();
+    match entry.extension_as_named().len() {
+        0 => name,
+        extension => &name[..name.len() - extension - 1],
+    }
+}
+
+/// The new name for a file whose extension is hidden, from what was typed in place of the
+/// rest: the file keeps its extension, as in Explorer.
+pub fn with_hidden_extension(typed: &str, entry: &Entry) -> String {
+    let typed = typed.trim_matches(' ');
+    match entry.extension_as_named() {
+        // Nothing was typed, which `validate_name` is to say.
+        _ if typed.is_empty() => String::new(),
+        "" => typed.to_owned(),
+        extension => format!("{typed}.{extension}"),
     }
 }
 
@@ -1875,11 +1918,14 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         let file = folder.join("a.txt");
         fs::write(&file, "four").unwrap();
-        let found = read_found(&file, false).unwrap();
+        let found = read_found(&file, HiddenItems::None).unwrap();
         assert_eq!(Path::new(&found.name), file);
         assert_eq!((found.is_dir, found.size), (false, 4));
-        assert!(read_found(&folder, false).unwrap().is_dir);
-        assert_eq!(read_found(&folder.join("gone.txt"), false), None);
+        assert!(read_found(&folder, HiddenItems::None).unwrap().is_dir);
+        assert_eq!(
+            read_found(&folder.join("gone.txt"), HiddenItems::None),
+            None
+        );
         fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -1891,11 +1937,11 @@ mod tests {
         let (top, deep) = (root.join("Top.txt"), inner.join("Deep.txt"));
         fs::write(&top, "1").unwrap();
         fs::write(&deep, "1").unwrap();
-        let read = |path: &PathBuf| read_found(path, false).unwrap();
+        let read = |path: &PathBuf| read_found(path, HiddenItems::None).unwrap();
         let shown = vec![read(&top), read(&deep)];
         let sizes = |entries: &[Entry]| entries.iter().map(|e| e.size).collect::<Vec<_>>();
         let reread = |shown: &[Entry], gone: &[Entry], changed: &[PathBuf]| {
-            reread_found(shown.to_vec(), gone.to_vec(), changed, false)
+            reread_found(shown.to_vec(), gone.to_vec(), changed, HiddenItems::None)
         };
 
         // Only what is in the changed folder itself is looked at.
@@ -2391,7 +2437,7 @@ mod tests {
         fs::write(dir.join("A_file.TXT"), "hi").unwrap();
         fs::write(dir.join("c_file"), "").unwrap();
 
-        let all = read_folder(&dir, false, false).unwrap();
+        let all = read_folder(&dir, false, HiddenItems::None).unwrap();
         let names: Vec<_> = all.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["b_folder", "A_file.TXT", "c_file"]);
         assert!(all[0].is_dir);
@@ -2400,7 +2446,7 @@ mod tests {
         assert_eq!(all[2].extension(), "");
         assert!(all[1].modified > 116_444_736_000_000_000);
 
-        let folders = read_folder(&dir, true, false).unwrap();
+        let folders = read_folder(&dir, true, HiddenItems::None).unwrap();
         assert_eq!(folders.len(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -2410,14 +2456,42 @@ mod tests {
         const NORMAL: u32 = 0x20;
         const HIDDEN: u32 = 0x2;
         const SYSTEM: u32 = 0x4;
-        // (hidden, listed), with the option off and then on.
-        assert_eq!(visibility(NORMAL, false), (false, true));
-        assert_eq!(visibility(NORMAL, true), (false, true));
-        assert_eq!(visibility(HIDDEN, false), (true, false));
-        assert_eq!(visibility(HIDDEN, true), (true, true));
-        // System files are ordinary unless they are hidden too; those are never listed.
-        assert_eq!(visibility(SYSTEM, false), (false, true));
-        assert_eq!(visibility(HIDDEN | SYSTEM, true), (true, false));
+        use HiddenItems::*;
+        // Listed with none, the ordinary and all of the hidden items.
+        for (attributes, hidden, listed) in [
+            (NORMAL, false, [true, true, true]),
+            (HIDDEN, true, [false, true, true]),
+            // System files are ordinary unless they are hidden too.
+            (SYSTEM, false, [true, true, true]),
+            (HIDDEN | SYSTEM, true, [false, false, true]),
+        ] {
+            let found = [None, Ordinary, All].map(|items| visibility(attributes, items));
+            assert_eq!(found, listed.map(|listed| (hidden, listed)));
+        }
+        // Protected files stay hidden while hidden ones are.
+        assert_eq!(HiddenItems::from_settings(false, false), None);
+        assert_eq!(HiddenItems::from_settings(true, true), Ordinary);
+        assert_eq!(HiddenItems::from_settings(true, false), All);
+    }
+
+    #[test]
+    fn hidden_extensions_are_kept_in_a_rename() {
+        let shown = |name| without_extension(&entry(name, false, 0, 0)).to_owned();
+        assert_eq!(shown("one.txt"), "one");
+        assert_eq!(shown("archive.tar.GZ"), "archive.tar");
+        assert_eq!(shown("README"), "README");
+        assert_eq!(shown(".gitignore"), ".gitignore");
+        // A search result has its whole path.
+        assert_eq!(shown("C:\\a.b\\one.txt"), "one");
+        assert_eq!(without_extension(&entry("v1.2", true, 0, 0)), "v1.2");
+
+        let named = |typed, old| with_hidden_extension(typed, &entry(old, false, 0, 0));
+        assert_eq!(named("two", "one.TXT"), "two.TXT");
+        assert_eq!(named(" two ", "one.txt"), "two.txt");
+        assert_eq!(named("two.md", "one.txt"), "two.md.txt");
+        assert_eq!(named("two", "README"), "two");
+        // Not a file called ".txt".
+        assert!(validate_name(&named(" ", "one.txt")).is_err());
     }
 
     #[test]

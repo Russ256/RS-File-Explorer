@@ -1,35 +1,74 @@
-//! The settings kept in the registry, and the Options dialog that changes some of them.
+//! The settings kept in the registry, and the Folder Options dialog that changes some of them.
 
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_BINARY, REG_DWORD, REG_QWORD, REG_ROUTINE_FLAGS, REG_VALUE_TYPE,
-    RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, REG_BINARY, REG_DWORD, REG_NOTIFY_CHANGE_LAST_SET,
+    REG_OPTION_NON_VOLATILE, REG_QWORD, REG_ROUTINE_FLAGS, REG_VALUE_TYPE, RRF_RT_REG_BINARY,
+    RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RegCreateKeyExW, RegGetValueW, RegNotifyChangeKeyValue,
+    RegSetKeyValueW,
 };
-use windows_sys::Win32::UI::Controls::{
-    BST_CHECKED, BST_UNCHECKED, CheckDlgButton, IsDlgButtonChecked,
-};
+use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::fs_model::{Columns, SearchOptions, View, Widths};
+use crate::fs_model::{Columns, HiddenItems, SearchOptions, View, Widths};
 
 // These match the dialog's layout in build.rs.
-const DIALOG: PCWSTR = 2 as PCWSTR;
-const CHECK_SHOW_HIDDEN: i32 = 101;
-const CHECK_CALENDAR: i32 = 102;
-const CHECK_QUICK_ACCESS: i32 = 103;
-const CHECK_LINK_IN_TREE: i32 = 104;
+const GENERAL: PCWSTR = 2 as PCWSTR;
+const VIEW_TAB: PCWSTR = 3 as PCWSTR;
+const LIST: i32 = 100;
+const SAME_WINDOW: i32 = 110;
+const OWN_WINDOW: i32 = 111;
+/// The picture beside those two, and the icons of shell32.dll that Explorer has there: one window
+/// for the first, and several for the second.
+const PICTURE: i32 = 112;
+const ONE_WINDOW_ICON: PCWSTR = 184 as PCWSTR;
+const WINDOWS_ICON: PCWSTR = 185 as PCWSTR;
+/// The place in `Options::ticks` of the choice between those two. The rest are on the View tab.
+const OWN_WINDOW_BIT: isize = 12;
+/// Where a dialog has room for a number of ours, which windows-sys doesn't say.
+const DWLP_USER: i32 = 2 * size_of::<isize>() as i32;
+
+/// The list on the View tab, laid out like Advanced settings in Explorer's Folder Options, whose
+/// words the shared ones have. Each has its place in `Options::ticks`, or None for a heading.
+const LISTED: [(Option<isize>, PCWSTR); 14] = [
+    (None, w!("Files and folders, shared with File Explorer")),
+    (Some(4), w!("Always show icons, never thumbnails")),
+    (Some(6), w!("Decrease space between items (compact view)")),
+    (Some(7), w!("Display the full path in the title bar")),
+    (Some(3), w!("Hide empty drives")),
+    (Some(2), w!("Hide extensions for known file types")),
+    (
+        Some(1),
+        w!("Hide protected operating system files (Recommended)"),
+    ),
+    (
+        Some(5),
+        w!("Show encrypted or compressed NTFS files in color"),
+    ),
+    (Some(0), w!("Show hidden files, folders, and drives")),
+    (Some(8), w!("Show status bar")),
+    (None, w!("Only in this app")),
+    (
+        Some(9),
+        w!("Show a calendar in the filters of date columns"),
+    ),
+    (Some(11), w!("Show a clicked link's folder in the tree too")),
+    (Some(10), w!("Show the Quick access panel")),
+];
 
 const KEY: PCWSTR = w!("Software\\RS File Explorer");
-const SHOW_HIDDEN: PCWSTR = w!("ShowHidden");
 const CALENDAR: PCWSTR = w!("FilterCalendar");
 const QUICK_ACCESS: PCWSTR = w!("QuickAccess");
 const LINK_IN_TREE: PCWSTR = w!("QuickAccessInTree");
+const OPEN_IN_OWN_WINDOW: PCWSTR = w!("OpenInOwnWindow");
 const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
-const COMPACT: PCWSTR = w!("CompactView");
 const COLUMNS: PCWSTR = w!("ColumnOrder");
 const WIDTHS: PCWSTR = w!("ColumnWidths");
 const VIEW: PCWSTR = w!("View");
@@ -42,8 +81,8 @@ const DEFAULT_SPLITTER: u32 = 300;
 /// The settings every window of the app shares.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Options {
-    /// Show hidden files and folders.
-    pub show_hidden: bool,
+    /// Those shared with File Explorer.
+    pub explorer: ExplorerSettings,
     /// Show a calendar in the filters of date columns.
     pub calendar: bool,
     /// Show the panel of Quick access links above the tree. On unless turned off.
@@ -51,12 +90,12 @@ pub struct Options {
     /// When a Quick access link is clicked, open the tree to its folder and highlight it
     /// there too. On unless turned off.
     pub link_in_tree: bool,
+    /// Open a folder from the contents pane in a window of its own. Off unless turned on.
+    /// Explorer has this too, but the two are separate.
+    pub own_window: bool,
     /// Show the pane on the left, with the Quick access links and the tree. On unless turned
     /// off, which is done from the View menu.
     pub navigation_pane: bool,
-    /// Less space between the items in both panes, as in Explorer's compact view. Off unless
-    /// turned on, which is done from the View menu.
-    pub compact: bool,
     /// The columns of the contents pane, picked from the menu on its headings and
     /// reordered by dragging them.
     pub columns: Columns,
@@ -70,32 +109,30 @@ impl Options {
         // A DWORD is read into the low half, which on Windows comes first.
         let number = |name| read(name, RRF_RT_REG_DWORD | RRF_RT_REG_QWORD).map(u64::from_le_bytes);
         Options {
-            show_hidden: number(SHOW_HIDDEN).is_some_and(|value| value != 0),
+            explorer: ExplorerSettings::load(),
             calendar: number(CALENDAR).is_some_and(|value| value != 0),
             quick_access: number(QUICK_ACCESS).is_none_or(|value| value != 0),
             link_in_tree: number(LINK_IN_TREE).is_none_or(|value| value != 0),
+            own_window: number(OPEN_IN_OWN_WINDOW).is_some_and(|value| value != 0),
             navigation_pane: number(NAVIGATION_PANE).is_none_or(|value| value != 0),
-            compact: number(COMPACT).is_some_and(|value| value != 0),
             columns: number(COLUMNS).map_or(Columns::default(), Columns::from_bits),
             widths: read(WIDTHS, RRF_RT_REG_BINARY).map_or(Widths::default(), Widths::from_bytes),
         }
     }
 
-    /// Saves the options and tells every window of the app to load them.
-    /// Returns false if they couldn't be saved.
+    /// Saves the app's own options and tells every window of the app to load them.
+    /// Returns false if they couldn't be saved. See `ExplorerSettings::save` for the others.
     pub fn save(self) -> bool {
-        let show_hidden = u32::from(self.show_hidden).to_le_bytes();
         let calendar = u32::from(self.calendar).to_le_bytes();
         let quick_access = u32::from(self.quick_access).to_le_bytes();
         let link_in_tree = u32::from(self.link_in_tree).to_le_bytes();
+        let own_window = u32::from(self.own_window).to_le_bytes();
         let navigation_pane = u32::from(self.navigation_pane).to_le_bytes();
-        let compact = u32::from(self.compact).to_le_bytes();
-        let saved = write(SHOW_HIDDEN, REG_DWORD, &show_hidden)
-            && write(CALENDAR, REG_DWORD, &calendar)
+        let saved = write(CALENDAR, REG_DWORD, &calendar)
             && write(QUICK_ACCESS, REG_DWORD, &quick_access)
             && write(LINK_IN_TREE, REG_DWORD, &link_in_tree)
+            && write(OPEN_IN_OWN_WINDOW, REG_DWORD, &own_window)
             && write(NAVIGATION_PANE, REG_DWORD, &navigation_pane)
-            && write(COMPACT, REG_DWORD, &compact)
             && write(COLUMNS, REG_QWORD, &self.columns.bits().to_le_bytes())
             && write(WIDTHS, REG_BINARY, &self.widths.to_bytes());
         if saved {
@@ -103,6 +140,157 @@ impl Options {
         }
         saved
     }
+
+    /// The same options, but with what was picked on a tab of the dialog, as
+    /// `WM_OPTIONS_PICKED` gives it.
+    pub fn with_picked(mut self, bits: isize, on_tab: isize) -> Options {
+        for (on, bit) in self.ticks().into_iter().zip(0..) {
+            if on_tab >> bit & 1 != 0 {
+                *on = bits >> bit & 1 != 0;
+            }
+        }
+        self
+    }
+
+    /// What can be picked in the dialog, in the order that `LISTED` counts in.
+    fn ticks(&mut self) -> [&mut bool; 13] {
+        let [a, b, c, d, e, f, g, h, i] = self.explorer.all();
+        let own = [
+            &mut self.calendar,
+            &mut self.quick_access,
+            &mut self.link_in_tree,
+            &mut self.own_window,
+        ];
+        let [j, k, l, m] = own;
+        [a, b, c, d, e, f, g, h, i, j, k, l, m]
+    }
+}
+
+/// The settings that are File Explorer's own, on the Advanced settings list of its Folder
+/// Options. A change made there applies here too, and the other way round.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct ExplorerSettings {
+    pub show_hidden: bool,
+    /// Leave out Windows' own files, such as desktop.ini, even when showing hidden ones.
+    pub hide_protected: bool,
+    /// Leave out the extensions of file types that Windows knows.
+    pub hide_extensions: bool,
+    /// Leave out card readers and the like with nothing in them.
+    pub hide_empty_drives: bool,
+    /// Show icons in place of thumbnails.
+    pub icons_only: bool,
+    /// Show the names of encrypted and compressed files in color.
+    pub color: bool,
+    /// Less space between the items in both panes. Also on the View menu, as in Explorer.
+    pub compact: bool,
+    /// Show the folder's whole path in the title bar.
+    pub full_path: bool,
+    pub status_bar: bool,
+}
+
+impl ExplorerSettings {
+    fn load() -> ExplorerSettings {
+        let mut settings = ExplorerSettings::default();
+        for (value, setting) in settings.all().into_iter().zip(&EXPLORER_SETTINGS) {
+            *value = setting.is_on();
+        }
+        settings
+    }
+
+    /// In the order of `EXPLORER_SETTINGS`.
+    fn all(&mut self) -> [&mut bool; 9] {
+        [
+            &mut self.show_hidden,
+            &mut self.hide_protected,
+            &mut self.hide_extensions,
+            &mut self.hide_empty_drives,
+            &mut self.icons_only,
+            &mut self.color,
+            &mut self.compact,
+            &mut self.full_path,
+            &mut self.status_bar,
+        ]
+    }
+
+    /// Saves those that differ from `old`, and has the open Explorer windows use them. The
+    /// others are left alone, as Explorer may have changed them meanwhile. The app's windows
+    /// notice by themselves (see `watch_explorer`). Returns false if any couldn't be saved.
+    pub fn save(mut self, mut old: ExplorerSettings) -> bool {
+        if self == old {
+            return true;
+        }
+        let mut saved = true;
+        let values = self.all().into_iter().zip(old.all());
+        for ((new, old), setting) in values.zip(&EXPLORER_SETTINGS) {
+            if new != old {
+                saved &= setting.set(*new);
+            }
+        }
+        // What Refresh on its menu sent when it had one. It reads the settings again for it.
+        const REFRESH: WPARAM = 41504;
+        let mut window = null_mut();
+        loop {
+            window = unsafe { FindWindowExW(null_mut(), window, w!("CabinetWClass"), null()) };
+            if window.is_null() {
+                return saved;
+            }
+            unsafe { PostMessageW(window, WM_COMMAND, REFRESH, 0) };
+        }
+    }
+
+    pub fn hidden_items(&self) -> HiddenItems {
+        HiddenItems::from_settings(self.show_hidden, self.hide_protected)
+    }
+}
+
+/// Starts a thread that sends `window` the `changed_message` when Explorer's settings change,
+/// whoever changes them.
+pub fn watch_explorer(window: HWND) {
+    let window = window as usize;
+    std::thread::spawn(move || unsafe {
+        let mut keys: Vec<HKEY> = Vec::new();
+        let mut events: Vec<HANDLE> = Vec::new();
+        let watch = |key, event| {
+            RegNotifyChangeKeyValue(key, 0, REG_NOTIFY_CHANGE_LAST_SET, event, 1) == ERROR_SUCCESS
+        };
+        for name in [ADVANCED, CABINET] {
+            // Made if it isn't there, as it may not be until Folder Options is first used.
+            let mut key: HKEY = null_mut();
+            let opened = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                name,
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_NOTIFY,
+                null(),
+                &mut key,
+                null_mut(),
+            );
+            if opened != ERROR_SUCCESS {
+                continue;
+            }
+            let event = CreateEventW(null(), 0, 0, null());
+            if watch(key, event) {
+                keys.push(key);
+                events.push(event);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+        // They may have changed since the window read them.
+        PostMessageW(window as HWND, changed_message(), 0, 0);
+        loop {
+            let which = WaitForMultipleObjects(events.len() as u32, events.as_ptr(), 0, INFINITE);
+            let which = which.wrapping_sub(WAIT_OBJECT_0) as usize;
+            // Watched again before they are read, so that no change is missed.
+            if which >= keys.len() || !watch(keys[which], events[which]) {
+                return;
+            }
+            PostMessageW(window as HWND, changed_message(), 0, 0);
+        }
+    });
 }
 
 /// The view last picked in any window, which new windows start with. It isn't one of the
@@ -130,9 +318,7 @@ pub fn save_search(options: SearchOptions) {
     write(SEARCH, REG_DWORD, &options.to_bits().to_le_bytes());
 }
 
-/// One of Windows' own search settings, which Explorer's Search options and Folder Options also
-/// change. The part of Windows that searches reads them itself, at the start of each search. They
-/// are for folders that aren't indexed.
+/// One of Windows' own settings, which Explorer uses and changes too.
 pub struct WindowsSetting {
     key: PCWSTR,
     name: PCWSTR,
@@ -141,6 +327,40 @@ pub struct WindowsSetting {
     /// When it was never changed.
     default: bool,
 }
+
+const ADVANCED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+const CABINET: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CabinetState");
+
+const fn setting(
+    key: PCWSTR,
+    name: PCWSTR,
+    (on, off): (u32, u32),
+    default: bool,
+) -> WindowsSetting {
+    WindowsSetting {
+        key,
+        name,
+        on,
+        off,
+        default,
+    }
+}
+
+/// In the order of `ExplorerSettings::all`.
+const EXPLORER_SETTINGS: [WindowsSetting; 9] = [
+    setting(ADVANCED, w!("Hidden"), (1, 2), false),
+    setting(ADVANCED, w!("ShowSuperHidden"), (0, 1), true),
+    setting(ADVANCED, w!("HideFileExt"), (1, 0), true),
+    setting(ADVANCED, w!("HideDrivesWithNoMedia"), (1, 0), true),
+    setting(ADVANCED, w!("IconsOnly"), (1, 0), false),
+    setting(ADVANCED, w!("ShowEncryptCompressedColor"), (1, 0), false),
+    setting(ADVANCED, w!("UseCompactMode"), (1, 0), false),
+    setting(CABINET, w!("FullPath"), (1, 0), false),
+    setting(ADVANCED, w!("ShowStatusBar"), (1, 0), true),
+];
+
+// The search settings are also on Explorer's Search options. The part of Windows that searches
+// reads them itself, at the start of each search. They are for folders that aren't indexed.
 
 /// Also look inside files.
 pub const FILE_CONTENTS: WindowsSetting = WindowsSetting {
@@ -235,79 +455,215 @@ pub fn changed_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("RsFileExplorerOptionsChanged")) }
 }
 
-const SHOW_HIDDEN_BIT: isize = 1;
-const CALENDAR_BIT: isize = 2;
-const OK_BIT: isize = 4;
-const QUICK_ACCESS_BIT: isize = 8;
-const LINK_IN_TREE_BIT: isize = 16;
+/// Sent to the window that shows the dialog when OK or Apply is clicked, for each tab with
+/// something changed. `wparam` has a bit for each option that is on, and `lparam` one for each
+/// that the tab has (see `Options::with_picked`).
+pub const WM_OPTIONS_PICKED: u32 = WM_APP + 15;
 
-/// Shows the Options dialog over `owner`. Returns what was picked, or None if cancelled.
-pub fn show_dialog(owner: HWND, options: Options) -> Option<Options> {
-    // The dialog is given, and ends with, a bit for each box that is ticked. OK adds another,
-    // as it ends with 0 if cancelled.
-    let result = unsafe {
-        DialogBoxParamW(
-            GetModuleHandleW(null()),
-            DIALOG,
-            owner,
-            Some(dialog_proc),
-            options.show_hidden as LPARAM * SHOW_HIDDEN_BIT
-                + options.calendar as LPARAM * CALENDAR_BIT
-                + options.quick_access as LPARAM * QUICK_ACCESS_BIT
-                + options.link_in_tree as LPARAM * LINK_IN_TREE_BIT,
-        )
+/// Shows the Folder Options dialog over `owner`, until it is closed.
+pub fn show_dialog(owner: HWND, mut options: Options) {
+    let ticked = options.ticks().into_iter().zip(0..);
+    let bits: isize = ticked.map(|(on, bit)| isize::from(*on) << bit).sum();
+    let app = unsafe { GetModuleHandleW(null()) };
+    let mut pages = [GENERAL, VIEW_TAB].map(|template| PROPSHEETPAGEW {
+        dwSize: size_of::<PROPSHEETPAGEW>() as u32,
+        hInstance: app,
+        Anonymous1: PROPSHEETPAGEW_0 {
+            pszTemplate: template,
+        },
+        pfnDlgProc: Some(page_proc),
+        lParam: bits,
+        ..Default::default()
+    });
+    let mut sheet = PROPSHEETHEADERW_V2 {
+        dwSize: size_of::<PROPSHEETHEADERW_V2>() as u32,
+        dwFlags: PSH_PROPSHEETPAGE | PSH_NOCONTEXTHELP,
+        hwndParent: owner,
+        hInstance: app,
+        pszCaption: w!("Folder Options"),
+        nPages: pages.len() as u32,
+        Anonymous3: PROPSHEETHEADERW_V2_2 {
+            ppsp: pages.as_mut_ptr(),
+        },
+        ..Default::default()
     };
-    (result > 0).then_some(Options {
-        show_hidden: result & SHOW_HIDDEN_BIT != 0,
-        calendar: result & CALENDAR_BIT != 0,
-        quick_access: result & QUICK_ACCESS_BIT != 0,
-        link_in_tree: result & LINK_IN_TREE_BIT != 0,
-        ..options
-    })
+    unsafe { PropertySheetW(&mut sheet) };
 }
 
-unsafe extern "system" fn dialog_proc(
-    dialog: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> isize {
+/// The bits of the options that are on, on one tab, and of those that the tab has.
+fn read_page(page: HWND) -> (isize, isize) {
+    const OWN: isize = 1 << OWN_WINDOW_BIT;
     unsafe {
+        let list = GetDlgItem(page, LIST);
+        if list.is_null() {
+            let own = IsDlgButtonChecked(page, OWN_WINDOW) == BST_CHECKED;
+            (isize::from(own) << OWN_WINDOW_BIT, OWN)
+        } else {
+            (read_list(list), OWN - 1)
+        }
+    }
+}
+
+/// Ticks an item of the View tab's list, or takes its tick away.
+fn set_tick(list: HWND, item: HTREEITEM, on: bool) {
+    // The pictures of the boxes are counted from 1.
+    set_box(list, item, 1 + u32::from(on));
+}
+
+/// Gives an item one of the pictures of a box, or none for 0.
+fn set_box(list: HWND, item: HTREEITEM, picture: u32) {
+    let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+    tv.mask = TVIF_STATE;
+    tv.hItem = item;
+    tv.stateMask = TVIS_STATEIMAGEMASK;
+    tv.state = picture << 12;
+    unsafe { SendMessageW(list, TVM_SETITEMW, 0, &tv as *const _ as isize) };
+}
+
+fn is_ticked(list: HWND, item: HTREEITEM) -> bool {
+    let mask = TVIS_STATEIMAGEMASK as isize;
+    let state = unsafe { SendMessageW(list, TVM_GETITEMSTATE, item as usize, mask) };
+    state & mask == 2 << 12
+}
+
+fn fill_list(list: HWND, bits: isize) {
+    unsafe {
+        // The boxes don't work if the list is made with this style.
+        let style = GetWindowLongPtrW(list, GWL_STYLE) | TVS_CHECKBOXES as isize;
+        SetWindowLongPtrW(list, GWL_STYLE, style);
+        let mut heading = 0;
+        for (bit, text) in LISTED {
+            let mut insert: TVINSERTSTRUCTW = std::mem::zeroed();
+            insert.hParent = if bit.is_some() { heading } else { TVI_ROOT };
+            insert.hInsertAfter = TVI_LAST;
+            insert.Anonymous.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_STATE;
+            insert.Anonymous.item.pszText = text as *mut u16;
+            insert.Anonymous.item.lParam = bit.unwrap_or(-1);
+            insert.Anonymous.item.state = TVIS_EXPANDED;
+            insert.Anonymous.item.stateMask = TVIS_EXPANDED;
+            let item = SendMessageW(list, TVM_INSERTITEMW, 0, &insert as *const _ as isize);
+            match bit {
+                Some(bit) => set_tick(list, item, bits >> bit & 1 != 0),
+                None => {
+                    set_box(list, item, 0);
+                    heading = item;
+                }
+            }
+        }
+    }
+}
+
+/// The bits of the items that are ticked.
+fn read_list(list: HWND) -> isize {
+    let next =
+        |which: u32, item| unsafe { SendMessageW(list, TVM_GETNEXTITEM, which as usize, item) };
+    let mut bits = 0;
+    let mut item = next(TVGN_ROOT, 0);
+    // As nothing is closed, the next one in sight is the next in the list.
+    for (bit, _) in LISTED {
+        if let Some(bit) = bit {
+            bits |= isize::from(is_ticked(list, item)) << bit;
+        }
+        item = next(TVGN_NEXTVISIBLE, item);
+    }
+    bits
+}
+
+/// Sets the picture beside the choice of window on the General tab, or takes it away.
+fn show_picture(page: HWND, own_window: Option<bool>) {
+    unsafe {
+        let icon = own_window.map_or(null_mut(), |own| {
+            let name = if own { WINDOWS_ICON } else { ONE_WINDOW_ICON };
+            let size = GetSystemMetricsForDpi(SM_CXICON, GetDpiForWindow(page));
+            let shell = GetModuleHandleW(w!("shell32.dll"));
+            LoadImageW(shell, name, IMAGE_ICON, size, size, 0)
+        });
+        let set = (STM_SETIMAGE, IMAGE_ICON as usize, icon as isize);
+        let old = SendDlgItemMessageW(page, PICTURE, set.0, set.1, set.2);
+        if old != 0 {
+            DestroyIcon(old as HICON);
+        }
+    }
+}
+
+/// Posted to a tab when a tick may have changed, for when the list is done with the click or key.
+const WM_TICKED: u32 = WM_APP;
+
+/// Handles the messages of both tabs. Each keeps the bits of what the window was last given.
+unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    unsafe {
+        let list = GetDlgItem(page, LIST);
+        let sheet = GetParent(page);
         match msg {
             WM_INITDIALOG => {
-                for (check, bit) in [
-                    (CHECK_SHOW_HIDDEN, SHOW_HIDDEN_BIT),
-                    (CHECK_CALENDAR, CALENDAR_BIT),
-                    (CHECK_QUICK_ACCESS, QUICK_ACCESS_BIT),
-                    (CHECK_LINK_IN_TREE, LINK_IN_TREE_BIT),
-                ] {
-                    let state = if lparam & bit != 0 {
-                        BST_CHECKED
-                    } else {
-                        BST_UNCHECKED
-                    };
-                    CheckDlgButton(dialog, check, state);
+                let bits = (*(lparam as *const PROPSHEETPAGEW)).lParam;
+                if list.is_null() {
+                    let own = bits >> OWN_WINDOW_BIT & 1 != 0;
+                    let picked = if own { OWN_WINDOW } else { SAME_WINDOW };
+                    CheckRadioButton(page, SAME_WINDOW, OWN_WINDOW, picked);
+                    show_picture(page, Some(own));
+                } else {
+                    fill_list(list, bits);
                 }
+                SetWindowLongPtrW(page, DWLP_USER, read_page(page).0);
                 1
             }
-            WM_COMMAND => match (wparam & 0xFFFF) as i32 {
-                IDOK => {
-                    let ticked =
-                        |check| (IsDlgButtonChecked(dialog, check) == BST_CHECKED) as isize;
-                    let hidden = ticked(CHECK_SHOW_HIDDEN) * SHOW_HIDDEN_BIT;
-                    let calendar = ticked(CHECK_CALENDAR) * CALENDAR_BIT;
-                    let quick_access = ticked(CHECK_QUICK_ACCESS) * QUICK_ACCESS_BIT;
-                    let link_in_tree = ticked(CHECK_LINK_IN_TREE) * LINK_IN_TREE_BIT;
-                    let window = quick_access | link_in_tree;
-                    EndDialog(dialog, OK_BIT | hidden | calendar | window);
-                    1
+            // Makes Apply available if there is something to apply.
+            WM_TICKED | WM_COMMAND => {
+                let bits = read_page(page).0;
+                if list.is_null() {
+                    show_picture(page, Some(bits != 0));
                 }
-                IDCANCEL => {
-                    EndDialog(dialog, 0);
-                    1
-                }
-                _ => 0,
-            },
+                let changed = bits != GetWindowLongPtrW(page, DWLP_USER);
+                let message = if changed { PSM_CHANGED } else { PSM_UNCHANGED };
+                SendMessageW(sheet, message, page as usize, 0);
+                1
+            }
+            WM_DESTROY if list.is_null() => {
+                show_picture(page, None);
+                1
+            }
+            WM_NOTIFY => {
+                let refuse = match (*(lparam as *const NMHDR)).code {
+                    // OK or Apply was clicked.
+                    PSN_APPLY => {
+                        let (bits, on_tab) = read_page(page);
+                        if SetWindowLongPtrW(page, DWLP_USER, bits) != bits {
+                            let window = GetWindow(sheet, GW_OWNER);
+                            SendMessageW(window, WM_OPTIONS_PICKED, bits as usize, on_tab);
+                        }
+                        false
+                    }
+                    // A click on the text ticks it too, as in Explorer. The list itself only
+                    // sees to the boxes and the space bar.
+                    NM_CLICK | NM_DBLCLK if wparam == LIST as usize => {
+                        let mut hit: TVHITTESTINFO = std::mem::zeroed();
+                        GetCursorPos(&mut hit.pt);
+                        ScreenToClient(list, &mut hit.pt);
+                        let hit_ref = &mut hit as *mut _ as isize;
+                        let item = SendMessageW(list, TVM_HITTEST, 0, hit_ref);
+                        if item != 0 && hit.flags & TVHT_ONITEMLABEL != 0 {
+                            set_tick(list, item, !is_ticked(list, item));
+                        }
+                        PostMessageW(page, WM_TICKED, 0, 0);
+                        false
+                    }
+                    TVN_KEYDOWN => {
+                        PostMessageW(page, WM_TICKED, 0, 0);
+                        false
+                    }
+                    // The headings can't be closed,
+                    TVN_ITEMEXPANDINGW => true,
+                    // or ticked.
+                    TVN_ITEMCHANGINGW => {
+                        let change = &*(lparam as *const NMTVITEMCHANGE);
+                        change.lParam < 0 && change.uStateNew & TVIS_STATEIMAGEMASK != 0
+                    }
+                    _ => return 0,
+                };
+                SetWindowLongPtrW(page, DWLP_MSGRESULT as i32, refuse as isize);
+                1
+            }
             _ => 0,
         }
     }

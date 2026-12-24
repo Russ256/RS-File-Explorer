@@ -19,7 +19,8 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows_sys::Win32::UI::Shell::{
-    SHCreateItemFromParsingName, SIIGBF, SIIGBF_RESIZETOFIT, SIIGBF_SCALEUP,
+    SHCreateItemFromParsingName, SHGetSetSettings, SIIGBF, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    SIIGBF_SCALEUP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows_sys::core::{GUID, HRESULT};
@@ -68,6 +69,7 @@ struct Request {
     name: String,
     path: PathBuf,
     is_dir: bool,
+    icon_only: bool,
     /// Whether to ask the shell for `SAFE_SIZE`.
     may_be_transparent: bool,
     size: i32,
@@ -102,6 +104,8 @@ pub struct Pictures {
     /// With when each was last drawn, on a clock that counts drawings.
     made: RefCell<HashMap<String, (Option<Picture>, u64)>>,
     clock: Cell<u64>,
+    /// Whether to show icons only, never thumbnails.
+    icons_only: Cell<bool>,
     /// None until the first picture is asked for, when the thread is started.
     shared: RefCell<Option<Arc<Shared>>>,
 }
@@ -112,7 +116,19 @@ impl Pictures {
             window,
             made: RefCell::default(),
             clock: Cell::new(0),
+            icons_only: Cell::new(false),
             shared: RefCell::default(),
+        }
+    }
+
+    /// Sets whether to show icons only, never thumbnails.
+    pub fn set_icons_only(&self, icons_only: bool) {
+        if self.icons_only.replace(icons_only) != icons_only {
+            // Windows' code in this process remembers File Explorer's settings, and makes no
+            // thumbnails until it reads them again. This only asks it to: giving it the new
+            // value would also write the others that it remembers, which may be out of date.
+            unsafe { SHGetSetSettings(null_mut(), 0, 1) };
+            self.clear();
         }
     }
 
@@ -171,6 +187,7 @@ impl Pictures {
             None => Request {
                 name: name.clone(),
                 is_dir: entry.is_dir,
+                icon_only: self.icons_only.get(),
                 may_be_transparent: entry.is_dir
                     || MAY_BE_TRANSPARENT.contains(&entry.extension().as_str()),
                 path: folder.join(name),
@@ -296,6 +313,10 @@ fn make_picture(request: &Request) -> Option<Picture> {
             SIIGBF_SCALEUP
         } else {
             SIIGBF_RESIZETOFIT
+        } | if request.icon_only {
+            SIIGBF_ICONONLY
+        } else {
+            0
         };
         let made = get_image(factory.0, square, how, &mut bitmap);
         if made < 0 || bitmap.is_null() {
