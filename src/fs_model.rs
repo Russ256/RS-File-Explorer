@@ -1037,6 +1037,13 @@ impl HiddenItems {
     }
 }
 
+/// The ticks to show for settings when other values take the place of those they started from.
+/// Those that were changed stay as picked. Each setting is a bit.
+pub fn switch_ticks(picked: isize, from: isize, to: isize) -> isize {
+    let changed = picked ^ from;
+    (to & !changed) | (picked & changed)
+}
+
 /// Whether an item with these Windows file attributes is hidden, and whether to list it.
 fn visibility(attributes: u32, hidden_items: HiddenItems) -> (bool, bool) {
     const HIDDEN: u32 = 0x2;
@@ -1088,7 +1095,13 @@ fn read_entry(
     }
     if meta.file_type().is_symlink() {
         // Follow links and junctions so a link to a folder behaves like a folder.
-        meta = fs::metadata(path()).ok()?;
+        let path = path();
+        match fs::metadata(&path) {
+            Ok(target) => meta = target,
+            // Windows can't follow every link that Linux can. The link is still there.
+            Err(_) if linux_path(&path).is_some() => {}
+            Err(_) => return None,
+        }
     }
     let [modified, created, accessed] = filetimes(&meta);
     Some(Entry {
@@ -1381,7 +1394,8 @@ pub enum DropAction {
 /// (Ctrl+Shift makes shortcuts in Explorer, which this app doesn't, so it is refused.)
 pub fn drop_action(sources: &[PathBuf], folder: &Path, ctrl: bool, shift: bool) -> DropAction {
     let folder = normalise(folder);
-    if sources.is_empty() || folder.is_empty() || (ctrl && shift) {
+    let holds_files = !folder.is_empty() && !is_linux_root(Path::new(&folder));
+    if sources.is_empty() || !holds_files || (ctrl && shift) {
         return DropAction::None;
     }
     let sources: Vec<String> = sources.iter().map(|s| normalise(s)).collect();
@@ -1456,7 +1470,8 @@ pub fn parse_typed_path(text: &str, current: &Path) -> Option<PathBuf> {
         // \\server\share: both parts belong to the root.
         let parts: Vec<&str> = unc.splitn(3, '\\').collect();
         if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
-            return None;
+            // Linux's distributions can be listed, unlike the shares of other servers.
+            return linux_path(Path::new(&text)).map(|(root, _)| root);
         }
         (
             format!("\\\\{}\\{}\\", parts[0], parts[1]),
@@ -1475,11 +1490,12 @@ pub fn parse_typed_path(text: &str, current: &Path) -> Option<PathBuf> {
         }
         let rel = if let Some(rest) = text.strip_prefix('\\') {
             // "\Windows" is from the root of the current drive.
-            let root_len = parse_typed_path(&base, Path::new(""))?
-                .to_string_lossy()
-                .find('\\')
-                .map_or(0, |i| i + 1);
-            return parse_typed_path(&format!("{}{}", &base[..root_len], rest), current);
+            // On a network share or in Linux it is from the root of that, so "/home" works.
+            let root = volume(&base);
+            if root.is_empty() {
+                return None;
+            }
+            return parse_typed_path(&format!("{root}\\{rest}"), current);
         } else {
             text
         };
@@ -1742,11 +1758,40 @@ pub fn is_home(path: &Path) -> bool {
     path.as_os_str() == HOME
 }
 
-/// Where Up goes from a folder. From a drive that is "This PC", whose path is empty; from
-/// there, from Home, or from a network share, there is nowhere to go.
+/// Splits a path to the files of a Linux distribution (WSL), "\\\\wsl.localhost\\Ubuntu\\home",
+/// into the root that holds the distributions, "\\\\wsl.localhost", and the names under it.
+/// Windows has two names for the root. None for other paths.
+///
+/// Rust doesn't take the root alone for a network path, and so not for the parent of the others.
+pub fn linux_path(path: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let mut parts = text.strip_prefix("\\\\")?.split('\\');
+    let server = parts.next()?;
+    let is_linux = ["wsl.localhost", "wsl$"]
+        .iter()
+        .any(|name| server.eq_ignore_ascii_case(name));
+    is_linux.then(|| {
+        let names = parts.filter(|name| !name.is_empty()).map(str::to_owned);
+        (PathBuf::from(format!("\\\\{server}")), names.collect())
+    })
+}
+
+/// Whether a path is the root that holds the Linux distributions.
+pub fn is_linux_root(path: &Path) -> bool {
+    linux_path(path).is_some_and(|(_, names)| names.is_empty())
+}
+
+/// Where Up goes from a folder. From a drive that is "This PC", whose path is empty, and from a
+/// Linux distribution "Linux"; from those, from Home, or from a network share, there is nowhere to
+/// go.
 pub fn up_from(folder: &Path) -> Option<PathBuf> {
     if is_home(folder) {
         return None;
+    }
+    if let Some((root, names)) = linux_path(folder)
+        && names.len() < 2
+    {
+        return (!names.is_empty()).then_some(root);
     }
     if is_drive_root(&folder.to_string_lossy()) {
         return Some(PathBuf::new());
@@ -2166,6 +2211,73 @@ mod tests {
     }
 
     #[test]
+    fn linux_paths_are_told_from_other_network_paths() {
+        let split = |path: &str| {
+            linux_path(Path::new(path)).map(|(root, names)| {
+                let root = root.to_string_lossy().into_owned();
+                (root, names.join(">"))
+            })
+        };
+        let is = |root: &str, names: &str| Some((root.to_owned(), names.to_owned()));
+        assert_eq!(split("\\\\wsl.localhost"), is("\\\\wsl.localhost", ""));
+        assert_eq!(split("\\\\WSL$\\Ubuntu\\"), is("\\\\WSL$", "Ubuntu"));
+        assert_eq!(
+            split("\\\\wsl.localhost\\Ubuntu\\home\\me"),
+            is("\\\\wsl.localhost", "Ubuntu>home>me")
+        );
+        for path in [
+            "",
+            "C:\\wsl$",
+            "\\\\wsl.localhost2\\Ubuntu",
+            "\\\\server\\wsl$",
+        ] {
+            assert_eq!(split(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn up_from_a_linux_distribution_is_linux() {
+        let root = PathBuf::from("\\\\wsl.localhost");
+        for path in ["\\\\wsl.localhost\\Ubuntu", "\\\\wsl.localhost\\Ubuntu\\"] {
+            assert_eq!(up_from(Path::new(path)), Some(root.clone()));
+        }
+        assert_eq!(up_from(&root), None);
+    }
+
+    #[test]
+    fn nothing_can_be_dropped_beside_the_linux_distributions() {
+        let files = [PathBuf::from("C:\\a.txt")];
+        let drop = |folder: &str| drop_action(&files, Path::new(folder), false, false);
+        assert_eq!(drop("\\\\wsl.localhost"), DropAction::None);
+        assert_eq!(drop("\\\\wsl.localhost\\Ubuntu"), DropAction::Copy);
+    }
+
+    #[test]
+    fn typed_paths_work_in_linux() {
+        let typed = |text: &str, current: &str| {
+            parse_typed_path(text, Path::new(current)).map(|p| p.to_string_lossy().into_owned())
+        };
+        let home = "\\\\wsl.localhost\\Ubuntu\\home";
+        let is = |path: &str| Some(path.to_owned());
+        assert_eq!(typed("\\\\wsl.localhost\\", ""), is("\\\\wsl.localhost"));
+        assert_eq!(typed("//wsl$", "C:\\"), is("\\\\wsl$"));
+        assert_eq!(
+            typed("/etc/apt", home),
+            is("\\\\wsl.localhost\\Ubuntu\\etc\\apt")
+        );
+        assert_eq!(typed("me", home), is("\\\\wsl.localhost\\Ubuntu\\home\\me"));
+        assert_eq!(
+            typed("Ubuntu", "\\\\wsl.localhost"),
+            is("\\\\wsl.localhost\\Ubuntu\\")
+        );
+        assert_eq!(typed("\\\\server", ""), None);
+        assert_eq!(
+            typed("\\b", "\\\\server\\share\\a"),
+            is("\\\\server\\share\\b")
+        );
+    }
+
+    #[test]
     fn pinning_is_offered_until_every_folder_is_pinned() {
         let folder = |p: &str| (PathBuf::from(p), true);
         let file = |p: &str| (PathBuf::from(p), false);
@@ -2532,6 +2644,15 @@ mod tests {
         assert_eq!(named("two", "README"), "two");
         // Not a file called ".txt".
         assert!(validate_name(&named(" ", "one.txt")).is_err());
+    }
+
+    #[test]
+    fn switching_settings_keeps_what_was_picked() {
+        // Nothing picked: the other values as they are.
+        assert_eq!(switch_ticks(0b0011, 0b0011, 0b0101), 0b0101);
+        // The first turned off and the last turned on, whatever the other values are.
+        assert_eq!(switch_ticks(0b1010, 0b0011, 0b0101), 0b1100);
+        assert_eq!(switch_ticks(0b1010, 0b0011, 0b1100), 0b1100);
     }
 
     #[test]

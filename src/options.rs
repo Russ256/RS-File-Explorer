@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::fs_model::{Columns, HiddenItems, SearchOptions, View, Widths};
+use crate::fs_model::{Columns, HiddenItems, SearchOptions, View, Widths, switch_ticks};
 
 // These match the dialog's layout in build.rs.
 const GENERAL: PCWSTR = 2 as PCWSTR;
@@ -33,7 +33,7 @@ const UNDERLINE_POINTED: i32 = 123;
 /// The list of what to open the app to, and what is on it: the first for on.
 const START: i32 = 130;
 const START_CHOICES: [PCWSTR; 2] = [w!("Home"), w!("This PC")];
-const START_HOME_BIT: isize = 15;
+const START_HOME_BIT: isize = 16;
 /// The pictures beside the choices of window and of click, and the icons of shell32.dll that
 /// Explorer has there: one window or several, and a hand or an arrow.
 const WINDOW_PICTURE: i32 = 112;
@@ -47,17 +47,22 @@ const ARROW_ICON: PCWSTR = 187 as PCWSTR;
 const CHOICES: [(isize, i32, i32); 3] = [
     (OWN_WINDOW_BIT, OWN_WINDOW, SAME_WINDOW),
     (SINGLE_CLICK_BIT, SINGLE_CLICK, DOUBLE_CLICK),
-    (14, UNDERLINE_AS_BROWSER, UNDERLINE_POINTED),
+    (15, UNDERLINE_AS_BROWSER, UNDERLINE_POINTED),
 ];
-const OWN_WINDOW_BIT: isize = 12;
-const SINGLE_CLICK_BIT: isize = 13;
+const SHARE_BIT: isize = 12;
+const OWN_WINDOW_BIT: isize = 13;
+const SINGLE_CLICK_BIT: isize = 14;
 /// Where a dialog has room for a number of ours, which windows-sys doesn't say.
 const DWLP_USER: i32 = 2 * size_of::<isize>() as i32;
 
 /// The list on the View tab, laid out like Advanced settings in Explorer's Folder Options, whose
 /// words the shared ones have. Each has its place in `Options::ticks`, or None for a heading.
-const LISTED: [(Option<isize>, PCWSTR); 14] = [
-    (None, w!("Files and folders, shared with File Explorer")),
+const LISTED: [(Option<isize>, PCWSTR); 15] = [
+    (None, w!("Files and folders")),
+    (
+        Some(SHARE_BIT),
+        w!("Share these settings with File Explorer"),
+    ),
     (Some(4), w!("Always show icons, never thumbnails")),
     (Some(6), w!("Decrease space between items (compact view)")),
     (Some(7), w!("Display the full path in the title bar")),
@@ -83,6 +88,7 @@ const LISTED: [(Option<isize>, PCWSTR); 14] = [
 ];
 
 const KEY: PCWSTR = w!("Software\\RS File Explorer");
+const SHARE: PCWSTR = w!("ShareWithExplorer");
 const CALENDAR: PCWSTR = w!("FilterCalendar");
 const QUICK_ACCESS: PCWSTR = w!("QuickAccess");
 const LINK_IN_TREE: PCWSTR = w!("QuickAccessInTree");
@@ -103,8 +109,11 @@ const DEFAULT_SPLITTER: u32 = 300;
 /// The settings every window of the app shares.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Options {
-    /// Those shared with File Explorer.
+    /// Those that File Explorer has too, and shares with the app unless `share` is off.
     pub explorer: ExplorerSettings,
+    /// Use File Explorer's own values of the settings above, and change them there too. On
+    /// unless turned off; the app then keeps values of its own.
+    pub share: bool,
     /// Show a calendar in the filters of date columns.
     pub calendar: bool,
     /// Show the panel of Quick access links above the tree. On unless turned off.
@@ -139,8 +148,10 @@ impl Options {
     pub fn load() -> Options {
         // A DWORD is read into the low half, which on Windows comes first.
         let number = |name| read(name, RRF_RT_REG_DWORD | RRF_RT_REG_QWORD).map(u64::from_le_bytes);
+        let share = number(SHARE).is_none_or(|value| value != 0);
         Options {
-            explorer: ExplorerSettings::load(),
+            explorer: ExplorerSettings::load(share),
+            share,
             calendar: number(CALENDAR).is_some_and(|value| value != 0),
             quick_access: number(QUICK_ACCESS).is_none_or(|value| value != 0),
             link_in_tree: number(LINK_IN_TREE).is_none_or(|value| value != 0),
@@ -155,8 +166,9 @@ impl Options {
     }
 
     /// Saves the app's own options and tells every window of the app to load them.
-    /// Returns false if they couldn't be saved. See `ExplorerSettings::save` for the others.
-    pub fn save(self) -> bool {
+    /// Returns false if they couldn't be saved. See `save_shared` for the others.
+    pub fn save(mut self) -> bool {
+        let share = u32::from(self.share).to_le_bytes();
         let calendar = u32::from(self.calendar).to_le_bytes();
         let quick_access = u32::from(self.quick_access).to_le_bytes();
         let link_in_tree = u32::from(self.link_in_tree).to_le_bytes();
@@ -165,7 +177,10 @@ impl Options {
         let underline = u32::from(self.underline_as_browser).to_le_bytes();
         let start_at_home = u32::from(self.start_at_home).to_le_bytes();
         let navigation_pane = u32::from(self.navigation_pane).to_le_bytes();
-        let saved = write(CALENDAR, REG_DWORD, &calendar)
+        // The settings first, so that a window that sees `SHARE` off finds them.
+        let saved = (self.share || self.explorer.save_own())
+            && write(SHARE, REG_DWORD, &share)
+            && write(CALENDAR, REG_DWORD, &calendar)
             && write(QUICK_ACCESS, REG_DWORD, &quick_access)
             && write(LINK_IN_TREE, REG_DWORD, &link_in_tree)
             && write(OPEN_IN_OWN_WINDOW, REG_DWORD, &own_window)
@@ -181,6 +196,20 @@ impl Options {
         saved
     }
 
+    /// Saves what was changed from `old` of the settings shared with File Explorer, if they are
+    /// shared. Returns false if any couldn't be saved.
+    pub fn save_shared(self, old: Options) -> bool {
+        if !self.share {
+            return true;
+        }
+        // If they weren't shared before, only Explorer's own values say what is different.
+        self.explorer.save(if old.share {
+            old.explorer
+        } else {
+            ExplorerSettings::load(true)
+        })
+    }
+
     /// The same options, but with what was picked on a tab of the dialog, as
     /// `WM_OPTIONS_PICKED` gives it.
     pub fn with_picked(mut self, bits: isize, on_tab: isize) -> Options {
@@ -193,19 +222,20 @@ impl Options {
     }
 
     /// What can be picked in the dialog, in the order that `LISTED` counts in.
-    fn ticks(&mut self) -> [&mut bool; 16] {
+    fn ticks(&mut self) -> [&mut bool; 17] {
         let [a, b, c, d, e, f, g, h, i] = self.explorer.all();
         let own = [
             &mut self.calendar,
             &mut self.quick_access,
             &mut self.link_in_tree,
+            &mut self.share,
             &mut self.own_window,
             &mut self.single_click,
             &mut self.underline_as_browser,
             &mut self.start_at_home,
         ];
-        let [j, k, l, m, n, o, p] = own;
-        [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p]
+        let [j, k, l, m, n, o, p, q] = own;
+        [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q]
     }
 }
 
@@ -242,7 +272,9 @@ impl Options {
 }
 
 /// The settings that are File Explorer's own, on the Advanced settings list of its Folder
-/// Options. A change made there applies here too, and the other way round.
+/// Options. While `Options::share` is on, a change made there applies here too, and the other way
+/// round. While it is off, the app has values of its own, in its own registry key but with
+/// Explorer's names and numbers.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct ExplorerSettings {
     pub show_hidden: bool,
@@ -264,12 +296,26 @@ pub struct ExplorerSettings {
 }
 
 impl ExplorerSettings {
-    fn load() -> ExplorerSettings {
+    /// Explorer's, or else the app's own. Those that the app has none of yet start as Explorer's.
+    fn load(shared: bool) -> ExplorerSettings {
         let mut settings = ExplorerSettings::default();
         for (value, setting) in settings.all().into_iter().zip(&EXPLORER_SETTINGS) {
-            *value = setting.is_on();
+            let own = if shared { None } else { setting.is_on_in(KEY) };
+            *value = own.unwrap_or_else(|| setting.is_on());
         }
         settings
+    }
+
+    /// Saves all of them as the app's own. Returns false if any couldn't be saved.
+    fn save_own(&mut self) -> bool {
+        let mut values = self.all().into_iter().zip(&EXPLORER_SETTINGS);
+        values.all(|(value, setting)| setting.set_in(KEY, *value))
+    }
+
+    /// As bits, in the order of `Options::ticks`.
+    fn bits(mut self) -> isize {
+        let values = self.all().into_iter().zip(0..);
+        values.map(|(on, bit)| isize::from(*on) << bit).sum()
     }
 
     /// In the order of `EXPLORER_SETTINGS`.
@@ -287,10 +333,10 @@ impl ExplorerSettings {
         ]
     }
 
-    /// Saves those that differ from `old`, and has the open Explorer windows use them. The
+    /// Saves those that differ from `old` as Explorer's, and has the open Explorer windows use them. The
     /// others are left alone, as Explorer may have changed them meanwhile. The app's windows
     /// notice by themselves (see `watch_explorer`). Returns false if any couldn't be saved.
-    pub fn save(mut self, mut old: ExplorerSettings) -> bool {
+    fn save(mut self, mut old: ExplorerSettings) -> bool {
         if self == old {
             return true;
         }
@@ -460,14 +506,23 @@ pub const SYSTEM_FILES: WindowsSetting = WindowsSetting {
 
 impl WindowsSetting {
     pub fn is_on(&self) -> bool {
-        read_from(self.key, self.name, RRF_RT_REG_DWORD)
-            .map_or(self.default, |value| u32::from_le_bytes(value) == self.on)
+        self.is_on_in(self.key).unwrap_or(self.default)
+    }
+
+    /// The same for what is in another key, if it is there.
+    fn is_on_in(&self, key: PCWSTR) -> Option<bool> {
+        read_from(key, self.name, RRF_RT_REG_DWORD)
+            .map(|value| u32::from_le_bytes(value) == self.on)
     }
 
     /// Returns false if it couldn't be changed.
     pub fn set(&self, on: bool) -> bool {
+        self.set_in(self.key, on)
+    }
+
+    fn set_in(&self, key: PCWSTR, on: bool) -> bool {
         let value = if on { self.on } else { self.off };
-        write_to(self.key, self.name, REG_DWORD, &value.to_le_bytes())
+        write_to(key, self.name, REG_DWORD, &value.to_le_bytes())
     }
 }
 
@@ -622,6 +677,7 @@ fn fill_list(list: HWND, bits: isize) {
         // The boxes don't work if the list is made with this style.
         let style = GetWindowLongPtrW(list, GWL_STYLE) | TVS_CHECKBOXES as isize;
         SetWindowLongPtrW(list, GWL_STYLE, style);
+        SetWindowLongPtrW(list, GWLP_USERDATA, bits >> SHARE_BIT & 1); // for show_shared
         let mut heading = 0;
         for (bit, text) in LISTED {
             let mut insert: TVINSERTSTRUCTW = std::mem::zeroed();
@@ -644,20 +700,44 @@ fn fill_list(list: HWND, bits: isize) {
     }
 }
 
+/// The items of the list that have a box, with their bits.
+fn list_items(list: HWND) -> impl Iterator<Item = (isize, HTREEITEM)> {
+    let next = move |which: u32, item| unsafe {
+        SendMessageW(list, TVM_GETNEXTITEM, which as usize, item)
+    };
+    let mut following = next(TVGN_ROOT, 0);
+    // As nothing is closed, the next one in sight is the next in the list.
+    LISTED.into_iter().filter_map(move |(bit, _)| {
+        let item = following;
+        following = next(TVGN_NEXTVISIBLE, item);
+        Some((bit?, item))
+    })
+}
+
 /// The bits of the items that are ticked.
 fn read_list(list: HWND) -> isize {
-    let next =
-        |which: u32, item| unsafe { SendMessageW(list, TVM_GETNEXTITEM, which as usize, item) };
-    let mut bits = 0;
-    let mut item = next(TVGN_ROOT, 0);
-    // As nothing is closed, the next one in sight is the next in the list.
-    for (bit, _) in LISTED {
-        if let Some(bit) = bit {
-            bits |= isize::from(is_ticked(list, item)) << bit;
-        }
-        item = next(TVGN_NEXTVISIBLE, item);
+    list_items(list)
+        .map(|(bit, item)| isize::from(is_ticked(list, item)) << bit)
+        .sum()
+}
+
+/// If the tick for sharing the settings with File Explorer has changed, shows the values that
+/// they then have: Explorer's or the app's own. Those changed in the dialog stay as picked.
+fn show_shared(list: HWND) {
+    let bits = read_list(list);
+    let share = bits >> SHARE_BIT & 1;
+    // The list remembers what the tick was.
+    if unsafe { SetWindowLongPtrW(list, GWLP_USERDATA, share) } == share {
+        return;
     }
-    bits
+    let [from, to] = [share == 0, share != 0].map(|shared| ExplorerSettings::load(shared).bits());
+    let settings = (1 << EXPLORER_SETTINGS.len()) - 1;
+    let picked = switch_ticks(bits & settings, from, to);
+    for (bit, item) in list_items(list) {
+        if settings >> bit & 1 != 0 {
+            set_tick(list, item, picked >> bit & 1 != 0);
+        }
+    }
 }
 
 /// Sets a picture on the General tab to an icon of shell32.dll, or takes it away.
@@ -723,6 +803,9 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
             }
             // Makes Apply available if there is something to apply.
             WM_TICKED | WM_COMMAND => {
+                if !list.is_null() {
+                    show_shared(list);
+                }
                 let bits = read_page(page).0;
                 if list.is_null() {
                     show_choices(page, bits);

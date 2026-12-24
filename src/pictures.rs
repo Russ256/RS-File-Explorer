@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows_sys::core::{GUID, HRESULT};
 
-use crate::com::{get, method, wide_path};
+use crate::com::{Com, check, create, get, method, wide_path};
 use crate::fs_model::{Entry, premultiply, shrink};
 use crate::win::bitmap_info;
 
@@ -33,6 +33,10 @@ use crate::win::bitmap_info;
 pub const WM_PICTURES_READY: u32 = WM_APP + 12;
 
 const IID_ISHELLITEMIMAGEFACTORY: GUID = GUID::from_u128(0xbcc18b79_ba16_442f_80c4_8a59c30c463b);
+
+const IID_ISHELLITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+const LOCAL_THUMBNAIL_CACHE: GUID = GUID::from_u128(0x50ef4544_ac9f_4a8e_b21b_8a26180db13f);
+const IID_ITHUMBNAILCACHE: GUID = GUID::from_u128(0xf676c15d_596a_4ce2_8234_33996f445db1);
 
 /// How much memory the pictures may take, in bytes. More than fills a large screen.
 const MEMORY_LIMIT: usize = 32 << 20;
@@ -70,6 +74,8 @@ struct Request {
     path: PathBuf,
     is_dir: bool,
     icon_only: bool,
+    /// Whether to get a thumbnail even if File Explorer is set to show icons only.
+    from_cache: bool,
     /// Whether to ask the shell for `SAFE_SIZE`.
     may_be_transparent: bool,
     size: i32,
@@ -106,6 +112,8 @@ pub struct Pictures {
     clock: Cell<u64>,
     /// Whether to show icons only, never thumbnails.
     icons_only: Cell<bool>,
+    /// Whether that is File Explorer's setting, which Windows follows by itself.
+    shared_setting: Cell<bool>,
     /// None until the first picture is asked for, when the thread is started.
     shared: RefCell<Option<Arc<Shared>>>,
 }
@@ -117,13 +125,16 @@ impl Pictures {
             made: RefCell::default(),
             clock: Cell::new(0),
             icons_only: Cell::new(false),
+            shared_setting: Cell::new(true),
             shared: RefCell::default(),
         }
     }
 
-    /// Sets whether to show icons only, never thumbnails.
-    pub fn set_icons_only(&self, icons_only: bool) {
-        if self.icons_only.replace(icons_only) != icons_only {
+    /// Sets whether to show icons only, never thumbnails, and whether that is File Explorer's
+    /// setting (`Options::share`).
+    pub fn set_icons_only(&self, icons_only: bool, shared: bool) {
+        let changed = self.icons_only.replace(icons_only) != icons_only;
+        if self.shared_setting.replace(shared) != shared || changed {
             // Windows' code in this process remembers File Explorer's settings, and makes no
             // thumbnails until it reads them again. This only asks it to: giving it the new
             // value would also write the others that it remembers, which may be out of date.
@@ -188,6 +199,7 @@ impl Pictures {
                 name: name.clone(),
                 is_dir: entry.is_dir,
                 icon_only: self.icons_only.get(),
+                from_cache: !self.icons_only.get() && !self.shared_setting.get(),
                 may_be_transparent: entry.is_dir
                     || MAY_BE_TRANSPARENT.contains(&entry.extension().as_str()),
                 path: folder.join(name),
@@ -303,6 +315,11 @@ fn make_picture(request: &Request) -> Option<Picture> {
         } else {
             request.size
         };
+        if request.from_cache
+            && let Ok(picture) = cached_thumbnail(&factory, asked, request.size)
+        {
+            return picture;
+        }
         let square = SIZE {
             cx: asked,
             cy: asked,
@@ -325,6 +342,44 @@ fn make_picture(request: &Request) -> Option<Picture> {
         let picture = finish(bitmap, request.size);
         DeleteObject(bitmap);
         picture
+    }
+}
+
+/// An item's thumbnail from Windows' thumbnail cache, which makes it if need be. Unlike the
+/// shell's pictures, it doesn't depend on File Explorer's setting. It is asked for at one size and
+/// shrunk to the other. Fails for an item without one.
+unsafe fn cached_thumbnail(item: &Com, asked: i32, size: i32) -> Result<Option<Picture>, HRESULT> {
+    unsafe {
+        let item = item.query(&IID_ISHELLITEM)?;
+        let cache = create(&LOCAL_THUMBNAIL_CACHE, &IID_ITHUMBNAILCACHE)?;
+        // IThumbnailCache::GetThumbnail
+        let get_thumbnail: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            *mut *mut c_void,
+            *mut u32,
+            *mut c_void,
+        ) -> HRESULT = method(cache.0, 3);
+        const WTS_EXTRACT: u32 = 0;
+        let thumbnail = get(|out| {
+            get_thumbnail(
+                cache.0,
+                item.0,
+                asked as u32,
+                WTS_EXTRACT,
+                out,
+                null_mut(),
+                null_mut(),
+            )
+        })?;
+        // ISharedBitmap::GetSharedBitmap. The bitmap stays the thumbnail's.
+        let get_bitmap: unsafe extern "system" fn(*mut c_void, *mut HBITMAP) -> HRESULT =
+            method(thumbnail.0, 3);
+        let mut bitmap: HBITMAP = null_mut();
+        check(get_bitmap(thumbnail.0, &mut bitmap))?;
+        Ok(finish(bitmap, size))
     }
 }
 

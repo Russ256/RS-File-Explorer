@@ -45,7 +45,7 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 /// TVS_SHOWSELALWAYS, those of the pictures are WS_CHILD, WS_VISIBLE and SS_ICON, and those of
 /// the drop-down list are WS_CHILD, WS_VISIBLE, WS_VSCROLL, WS_TABSTOP and CBS_DROPDOWNLIST.
 const OPTIONS_PAGES: &str = r#"
-2 DIALOGEX 0, 0, 240, 168
+2 DIALOGEX 0, 0, 240, 178
 STYLE 0x48C00048
 CAPTION "General"
 FONT 9, "Segoe UI", 400, 0, 1
@@ -63,13 +63,13 @@ BEGIN
     AUTORADIOBUTTON "Underline icon titles consistent with my &browser", 122, 54, 106, 172, 12, 0x00030000
     AUTORADIOBUTTON "Underline icon titles only when I &point at them", 123, 54, 121, 172, 12
 END
-3 DIALOGEX 0, 0, 240, 168
+3 DIALOGEX 0, 0, 240, 178
 STYLE 0x48C00048
 CAPTION "View"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
     LTEXT "&Advanced settings:", -1, 7, 7, 226, 10
-    CONTROL "", 100, "SysTreeView32", 0x50811020, 7, 19, 226, 142
+    CONTROL "", 100, "SysTreeView32", 0x50811020, 7, 19, 226, 152
 END
 "#;
 
