@@ -27,7 +27,13 @@ cargo clippy --target x86_64-pc-windows-msvc            # needs no Windows linke
 cargo build --release --target x86_64-pc-windows-gnu    # needs gcc-mingw-w64-x86-64; makes a runnable .exe
 ```
 
-There are no UI tests and no CI workflow in the repository.
+### UI tests
+
+The "Windows UI" workflow (`.github/workflows/windows-ui.yml`) builds every pull request on a real Windows Server 2025 desktop, runs the unit tests, and runs `tests/ui/smoke.ps1`, which uses the app with the mouse and keyboard, checks the disk and the list after each step, and takes pictures. When a change can be seen or used, add steps for it to that script (`Click-Item`, `Send-Keys`, `Check`, `Save-Screen`) and look at the pictures. A click on the name of an item that is already selected starts a rename.
+
+The pictures are the run's `shots` artifact. A cloud session can't download artifacts, so they are in the job's log too, as `SHOT <name> <base64 PNG>` lines: `gh api repos/Russ256/RS-File-Explorer/actions/jobs/<job id>/logs`.
+
+Runs use the Actions allowance of the owner's GitHub account, so check what you can locally first. The repository uses SHA-256 commit ids, which `actions/checkout` supports only from v6.0.3.
 
 ## Branches
 

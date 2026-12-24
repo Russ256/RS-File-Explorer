@@ -3,8 +3,9 @@
 name: Windows UI
 
 on:
-  push:
-    branches: [feature/windows-ui-tests]
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
 
 permissions:
   contents: read

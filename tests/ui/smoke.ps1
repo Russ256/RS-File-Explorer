@@ -1,5 +1,6 @@
 # Runs the app in a folder of its own, uses it as a person would, and checks
-# the disk and the window after each step. Needs a desktop and Windows PowerShell.
+# the disk and the window after each step. Needs a desktop and Windows PowerShell,
+# and takes over the mouse and keyboard while it runs.
 param(
     [Parameter(Mandatory)] [string] $Exe,
     [Parameter(Mandatory)] [string] $Shots,
@@ -160,7 +161,7 @@ try {
     Save-Screen '4-large-icons'
     Send-Keys '^+6'
 
-    Click-Item 'Alpha'
+    # Alpha is still selected, and another click on its name would rename it.
     Send-Keys '{ENTER}'
     Check 'open a folder' { Find-Item 'Inner' }
     Save-Screen '5-inner-folder'
