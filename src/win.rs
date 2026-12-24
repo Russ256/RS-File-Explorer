@@ -512,6 +512,8 @@ struct App {
     tile_size: Cell<HIMAGELIST>,
     /// The recent files, the latest first, named by their full paths as search results are.
     recent: RefCell<Vec<Entry>>,
+    /// Whether they have been read yet.
+    recent_read: Cell<bool>,
     /// Whether Quick access and Recent on the Home page are closed.
     home_closed: Cell<[bool; 2]>,
     /// The view to go back to from the Home page, which always has the details view.
@@ -3529,6 +3531,7 @@ impl App {
         }
         if let Some(recent) = found.recent {
             *self.recent.borrow_mut() = recent.clone();
+            self.recent_read.set(true);
             if self.at_home() {
                 self.replace_entries(self.prepare_entries(recent));
                 send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
@@ -3777,6 +3780,10 @@ impl App {
 
     /// Gives the contents pane the parts of the Home page, or of a folder again.
     fn set_up_page(&self, home: bool) {
+        // Emptied in the old view. A list that is scrolled down in a view with icons can stay so
+        // when it turns to details, with too few items to ever scroll back to them.
+        self.scroll_to_top();
+        self.show_entries(Vec::new(), false);
         self.view.set(if home {
             self.folder_view.replace(self.view.get());
             View::Details
@@ -7429,7 +7436,9 @@ impl App {
                         "The search was stopped before it found anything."
                     }
                     Some(search) if search.running.is_none() => "No items match your search.",
-                    None if self.at_home() => "Files you open will be listed here.",
+                    None if self.at_home() && self.recent_read.get() => {
+                        "Files you open will be listed here."
+                    }
                     _ => return Some(0),
                 };
                 nm.dwFlags = EMF_CENTERED;
@@ -9276,6 +9285,7 @@ pub fn run() {
             tiles,
             tile_size: Cell::new(0),
             recent: RefCell::new(Vec::new()),
+            recent_read: Cell::new(false),
             home_closed: Cell::new([false; 2]),
             folder_view: Cell::new(View::Details),
             quick_watch: Cell::new(0),

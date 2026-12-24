@@ -1429,7 +1429,11 @@ try {
     if (-not (Wait-For { -not (Test-Path "$folder\page.html") } 3)) { Send-Keys '{ENTER}' }
     Check 'delete a recent file' { -not (Test-Path "$folder\page.html") -and -not (Find-Item 'page.html') }
     Send-Keys '^z'
-    Check 'and undo that' { (Test-Path "$folder\page.html") -and (Find-Item 'page.html') }
+    # Windows itself takes a deleted file off the list, and doesn't put it back.
+    Check 'and undo that' { Test-Path "$folder\page.html" }
+    $listed = (New-Object -ComObject Shell.Application).NameSpace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items()
+    Write-Host "      Windows lists: $(@($listed | ForEach-Object Path) -join ', ')"
+    Start-Sleep 1
     Click-Item 'picture.png' -Right
     Check-MenuIcons 'a recent file'
     Click-Menu 'Open file location'
@@ -1437,9 +1441,16 @@ try {
         $app.Refresh()
         $app.MainWindowTitle -like '*rsfe-test-*' -and (Find-Item 'Alpha')
     }
+    Leave-Tile
     Send-Keys '^+2'
+    Send-Keys '{END}'
     Send-Keys '%{LEFT}'
     Check 'Home again' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }
+    Check 'with the recent files in sight' {
+        $row = Find-Item 'one.txt'
+        $x, $y = [Native]::HomeHeading($app.MainWindowHandle, $true)
+        $row.Top -gt $y -and $row.Top -lt $y + 200
+    }
     Click-Button 'View'
     Save-Screen '20-home-view-menu'
     Send-Keys '{ESC}'
