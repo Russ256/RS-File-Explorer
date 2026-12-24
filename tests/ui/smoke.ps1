@@ -660,7 +660,8 @@ try {
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$folder\to-script.lnk")
     $shortcut.TargetPath = "$folder\script.bat"
     $shortcut.Save()
-    Check 'the script and its shortcut are listed' { (Find-Item 'script.bat') -and (Find-Item 'to-script.lnk') }
+    # A shortcut's extension is never shown.
+    Check 'the script and its shortcut are listed' { (Find-Item 'script.bat') -and (Find-Item 'to-script') }
     foreach ($name in 'one.txt', 'Alpha') {
         Click-Item $name -Right
         Check "$name has no Run as administrator" {
@@ -671,7 +672,7 @@ try {
     Click-Item 'tool.exe' -Right
     Check 'a program has Run as administrator' { Find-MenuItem 'Run as administrator' }
     Send-Keys '{ESC}'
-    foreach ($name in 'script.bat', 'to-script.lnk') {
+    foreach ($name in 'script.bat', 'to-script') {
         Click-Item $name -Right
         Save-Screen "7-run-as-administrator-$name"
         Click-Menu 'Run as administrator'
@@ -682,7 +683,7 @@ try {
     }
     # The steps below count what is in the folder.
     Remove-Item "$folder\script.bat", "$folder\to-script.lnk"
-    Check 'the script and its shortcut are gone' { -not (Find-Item 'script.bat') -and -not (Find-Item 'to-script.lnk') }
+    Check 'the script and its shortcut are gone' { -not (Find-Item 'script.bat') -and -not (Find-Item 'to-script') }
 
     # The icons and shortcuts of the right-click menus.
     foreach ($name in 'one.txt', 'picture.png', 'tool.exe', 'Alpha') {
