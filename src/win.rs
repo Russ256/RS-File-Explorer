@@ -1202,9 +1202,15 @@ impl App {
         match typed.trim() {
             "" => self.close_search(),
             text => {
-                // As the results being shown, if there are any.
-                let subfolders = self.place().search.is_none_or(|last| last.subfolders);
-                let text = text.to_owned();
+                let saved = options::load_search();
+                let mut options = saved;
+                let last = self.place().search;
+                let text = options.apply(text, last.as_ref().map(|last| last.text.as_str()));
+                if options != saved {
+                    options::save_search(options);
+                }
+                // This PC itself has only drives.
+                let subfolders = options.subfolders || self.showing_drives();
                 self.start_search(Query { text, subfolders });
             }
         }
@@ -2426,11 +2432,12 @@ impl App {
     }
 
     /// The Search options button's menu, with dots by where the results are from and by the
-    /// filters in what was searched for. Picking another searches again.
+    /// filters in what was searched for. Picking another searches again, and is saved for later
+    /// searches.
     fn search_options_menu(&self) {
         const SUBFOLDERS: usize = 1;
         const FOLDER_ONLY: usize = 2;
-        // A hundred for each of `SEARCH_FILTERS`.
+        // A hundred for each of `SEARCH_FILTERS`: not using it, and then its choices.
         const FILTER: usize = 100;
         // Finishes a name being typed.
         unsafe { SetFocus(self.list) };
@@ -2462,11 +2469,15 @@ impl App {
             for (i, (filter, icon)) in SEARCH_FILTERS.iter().zip(icons).enumerate() {
                 let choices = CreatePopupMenu();
                 let first = FILTER * (i + 1);
-                for (id, (label, _)) in (first..).zip(filter.choices) {
+                let labels = filter.choices.iter().map(|(label, _)| *label);
+                for (id, label) in (first..).zip([filter.any].into_iter().chain(labels)) {
                     AppendMenuW(choices, MF_STRING, id, wide(label).as_ptr());
                 }
-                if let Some(chosen) = filter.chosen(&query.text) {
-                    let last = first + filter.choices.len() - 1;
+                // Something else can have been typed.
+                let unused = filter.remove(&query.text) == query.text;
+                let chosen = filter.chosen(&query.text).map(|choice| choice + 1);
+                if let Some(chosen) = chosen.or(unused.then_some(0)) {
+                    let last = first + filter.choices.len();
                     let chosen = first + chosen;
                     let [first, last, chosen] = [first, last, chosen].map(|id| id as u32);
                     CheckMenuRadioItem(choices, first, last, chosen, MF_BYCOMMAND);
@@ -2477,17 +2488,30 @@ impl App {
             }
             self.drop_menu(CMD_SEARCH_OPTIONS, menu)
         };
-        let new = match picked {
+        let mut options = options::load_search();
+        let mut new = query.clone();
+        match picked {
             0 => return,
-            SUBFOLDERS | FOLDER_ONLY => Query {
-                subfolders: picked == SUBFOLDERS,
-                ..query.clone()
-            },
-            _ => Query {
-                text: SEARCH_FILTERS[picked / FILTER - 1].choose(&query.text, picked % FILTER),
-                ..query.clone()
-            },
-        };
+            SUBFOLDERS | FOLDER_ONLY => {
+                new.subfolders = picked == SUBFOLDERS;
+                options.subfolders = new.subfolders;
+            }
+            _ => {
+                let (index, choice) = (picked / FILTER - 1, (picked % FILTER).checked_sub(1));
+                let filter = &SEARCH_FILTERS[index];
+                new.text = match choice {
+                    Some(choice) => filter.choose(&query.text, choice),
+                    None => filter.remove(&query.text),
+                };
+                options.choices[index] = choice.map(|choice| choice as u8);
+            }
+        }
+        options::save_search(options);
+        if new.text.is_empty() {
+            // The filter was all there was to search for.
+            self.close_search();
+            return;
+        }
         if new != query {
             self.start_search(new);
         }

@@ -1432,6 +1432,8 @@ pub fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
 /// into the text searched for, such as "size:tiny".
 pub struct SearchFilter {
     pub title: &'static str,
+    /// What the menu says for not using it.
+    pub any: &'static str,
     /// What comes before the value in the text.
     prefix: &'static str,
     /// What the menu says, and the value for that.
@@ -1441,6 +1443,7 @@ pub struct SearchFilter {
 pub const SEARCH_FILTERS: [SearchFilter; 3] = [
     SearchFilter {
         title: "&Date modified",
+        any: "Any date",
         prefix: "datemodified:",
         choices: &[
             ("Today", "today"),
@@ -1455,6 +1458,7 @@ pub const SEARCH_FILTERS: [SearchFilter; 3] = [
     },
     SearchFilter {
         title: "&Kind",
+        any: "Any kind",
         prefix: "kind:",
         choices: &[
             ("Calendar", "=calendar"),
@@ -1484,6 +1488,7 @@ pub const SEARCH_FILTERS: [SearchFilter; 3] = [
     },
     SearchFilter {
         title: "&Size",
+        any: "Any size",
         prefix: "size:",
         choices: &[
             ("Empty (0 KB)", "empty"),
@@ -1537,6 +1542,82 @@ impl SearchFilter {
             Some((place, _)) => format!("{}{filter}{}", &text[..place.start], &text[place.end..]),
             None => format!("{} {filter}", text.trim_end()),
         }
+    }
+
+    /// The text without the filter.
+    pub fn remove(&self, text: &str) -> String {
+        let Some((place, _)) = self.find(text) else {
+            return text.to_owned();
+        };
+        let (before, after) = (
+            text[..place.start].trim_end(),
+            text[place.end..].trim_start(),
+        );
+        let space = if before.is_empty() || after.is_empty() {
+            ""
+        } else {
+            " "
+        };
+        format!("{before}{space}{after}")
+    }
+}
+
+/// What was last picked from the Search options menu, which later searches start with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SearchOptions {
+    pub subfolders: bool,
+    /// Which choice of each of `SEARCH_FILTERS`, if any.
+    pub choices: [Option<u8>; SEARCH_FILTERS.len()],
+}
+
+impl SearchOptions {
+    /// As one number, for the registry: a byte for each filter, then one for the subfolders.
+    pub fn to_bits(self) -> u32 {
+        let [date, kind, size] = self
+            .choices
+            .map(|choice| choice.map_or(0, |choice| choice + 1));
+        u32::from_le_bytes([date, kind, size, u8::from(!self.subfolders)])
+    }
+
+    /// Leaves out what this version doesn't have.
+    pub fn from_bits(bits: u32) -> SearchOptions {
+        let [date, kind, size, folder_only] = bits.to_le_bytes();
+        let mut choices = [date, kind, size].map(|choice| choice.checked_sub(1));
+        for (choice, filter) in choices.iter_mut().zip(&SEARCH_FILTERS) {
+            *choice = choice.filter(|&choice| usize::from(choice) < filter.choices.len());
+        }
+        SearchOptions {
+            subfolders: folder_only == 0,
+            choices,
+        }
+    }
+
+    /// The text to search for when `typed` was typed: with the filters picked before, except
+    /// where it has one of its own. `last` is the text of the results being shown. If all that
+    /// was done to that was to delete filters, they are forgotten.
+    pub fn apply(&mut self, typed: &str, last: Option<&str>) -> String {
+        let bare = |text: &str| {
+            let text = SEARCH_FILTERS
+                .iter()
+                .fold(text.to_owned(), |text, filter| filter.remove(&text));
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let last = last.filter(|last| bare(last) == bare(typed));
+        let mut text = typed.to_owned();
+        for (filter, choice) in SEARCH_FILTERS.iter().zip(&mut self.choices) {
+            let Some(picked) = *choice else {
+                continue;
+            };
+            if filter.find(typed).is_some() {
+                continue;
+            }
+            if last.is_some_and(|last| filter.find(last).is_some()) {
+                *choice = None;
+            } else {
+                text = filter.choose(&text, picked.into());
+            }
+        }
+        text
     }
 }
 
@@ -1818,6 +1899,43 @@ mod tests {
                 assert_eq!(filter.chosen(&filter.choose("a", choice)), Some(choice));
             }
         }
+    }
+
+    #[test]
+    fn search_filters_come_out_of_the_text() {
+        let [date, kind, size] = &SEARCH_FILTERS;
+        let text = "a datemodified:last week size:tiny";
+        assert_eq!(date.remove(text), "a size:tiny");
+        assert_eq!(size.remove(text), "a datemodified:last week");
+        assert_eq!(kind.remove(text), text);
+        assert_eq!(kind.remove("kind:=folder b"), "b");
+        assert_eq!(kind.remove("kind:=folder"), "");
+    }
+
+    #[test]
+    fn search_options_are_kept_for_later_searches() {
+        let start = SearchOptions::from_bits(0);
+        assert_eq!((start.subfolders, start.choices), (true, [None; 3]));
+        let picked = SearchOptions {
+            subfolders: false,
+            choices: [None, Some(14), Some(1)],
+        };
+        assert_eq!(SearchOptions::from_bits(picked.to_bits()), picked);
+        assert_eq!(SearchOptions::from_bits(0xFF_FFFF), start);
+
+        let mut options = picked;
+        assert_eq!(options.apply("a", None), "a kind:=picture size:tiny");
+        // Another search, with a size of its own.
+        let last = Some("a kind:=picture size:tiny");
+        assert_eq!(
+            options.apply("b size:huge", last),
+            "b size:huge kind:=picture"
+        );
+        assert_eq!(options, picked);
+        // The same search, with one of them deleted.
+        assert_eq!(options.apply("a size:tiny", last), "a size:tiny");
+        assert_eq!(options.choices, [None, None, Some(1)]);
+        assert_eq!(options.apply("c", Some("a size:tiny")), "c size:tiny");
     }
 
     #[test]

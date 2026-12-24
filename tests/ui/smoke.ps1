@@ -419,9 +419,16 @@ try {
     }
     Save-Screen '10-search-current-folder'
     Check 'its temporary file is gone' { -not (Test-Path "$env:TEMP\rs-file-explorer-*.search-ms") }
+    Click-Button 'Close search'
+    Send-Keys '^f'
+    Send-Keys 'report{ENTER}'
+    Check 'the next search is of the current folder too' {
+        (Find-Item 'top report.txt') -and -not (Find-Item 'deep report.txt')
+    }
     Remove-Item "$folder\top report.txt"
-    Send-Keys '%{LEFT}'
-    Check 'Back searches all subfolders again' {
+    Click-Button 'Search options'
+    Click-Menu 'All subfolders'
+    Check 'All subfolders searches them again' {
         (Find-Item 'deep report.txt') -and -not (Find-Item 'top report.txt')
     }
     Click-Item 'deep report.txt'
@@ -509,6 +516,32 @@ try {
         $app.MainWindowTitle -like '*size:tiny datemodified:today - *' -and (Find-Item 'picture.png')
     }
     Save-Screen '13-search-filtered'
+    Click-Button 'Close search'
+    Send-Keys '^f'
+    Send-Keys '*t*{ENTER}'
+    Check 'the next search has the same filters' {
+        $app.Refresh()
+        $app.MainWindowTitle -like '*datemodified:today kind:=picture size:tiny - *' -and
+            (Find-Item 'picture.png') -and -not (Find-Item 'one.txt')
+    }
+    Click-Button 'Search options'
+    Click-Menu 'Size'
+    Save-Screen '13-search-sizes'
+    Click-Menu 'Any size'
+    Check 'Any size takes that filter away' {
+        $app.Refresh()
+        $app.MainWindowTitle -like '*datemodified:today kind:=picture - *'
+    }
+    Send-Keys '^f'
+    Send-Keys '*t*{ENTER}'
+    Check 'deleting the filters from the text does too' { (Find-Item 'one.txt') }
+    Click-Button 'Close search'
+    Send-Keys '^f'
+    Send-Keys '*o*{ENTER}'
+    Check 'and they stay away' {
+        $app.Refresh()
+        $app.MainWindowTitle -like '`*o`* - Search Results*' -and (Find-Item 'one.txt')
+    }
     Click-Button 'Close search'
     Check 'back from the filters' { Find-Item 'one.txt' }
 

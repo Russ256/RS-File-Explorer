@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::fs_model::{Columns, View, Widths};
+use crate::fs_model::{Columns, SearchOptions, View, Widths};
 
 // These match the dialog's layout in build.rs.
 const DIALOG: PCWSTR = 2 as PCWSTR;
@@ -33,6 +33,7 @@ const COMPACT: PCWSTR = w!("CompactView");
 const COLUMNS: PCWSTR = w!("ColumnOrder");
 const WIDTHS: PCWSTR = w!("ColumnWidths");
 const VIEW: PCWSTR = w!("View");
+const SEARCH: PCWSTR = w!("SearchOptions");
 const SPLITTER: PCWSTR = w!("SplitterPosition");
 
 /// How wide the navigation pane is until the user drags the splitter, at 100% scaling.
@@ -115,6 +116,18 @@ pub fn load_view() -> View {
 pub fn save_view(view: View) {
     // Not worth a message if it can't be saved: it still applies to this window.
     write(VIEW, REG_DWORD, &(view as u32).to_le_bytes());
+}
+
+/// What was last picked from Search options in any window. Read for each search, so the other
+/// windows use it too.
+pub fn load_search() -> SearchOptions {
+    let bits = read(SEARCH, RRF_RT_REG_DWORD).map_or(0, u32::from_le_bytes);
+    SearchOptions::from_bits(bits)
+}
+
+pub fn save_search(options: SearchOptions) {
+    // Not worth a message if it can't be saved: it still applies to this search.
+    write(SEARCH, REG_DWORD, &options.to_bits().to_le_bytes());
 }
 
 /// Where the splitter was last dragged to in any window, in pixels at this scale. Like the
