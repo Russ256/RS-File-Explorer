@@ -15,6 +15,8 @@ mod icons;
 #[cfg(windows)]
 mod new_menu;
 #[cfg(windows)]
+mod open_with;
+#[cfg(windows)]
 mod options;
 #[cfg(windows)]
 mod pictures;

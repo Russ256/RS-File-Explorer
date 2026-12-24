@@ -51,6 +51,7 @@ use crate::fs_model::{
 };
 use crate::icons::{self, Icon, Mark};
 use crate::new_menu::NewMenu;
+use crate::open_with::OpenWith;
 use crate::options::{self, Options};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, QuickLink};
@@ -175,7 +176,7 @@ const WM_FIT_CONTENT: u32 = WM_APP + 13;
 /// Posted to ourselves when something was made from the New menu (see `App::new_item`).
 const WM_NEW_ITEM: u32 = WM_APP + 14;
 
-// The right-click menu's commands. New has its own, from 2000 up.
+// The right-click menu's commands. "Open with" has its own, from 1000 up, and New from 2000.
 const MENU_OPEN: i32 = 1;
 const MENU_PROPERTIES: i32 = 2;
 const MENU_DELETE: i32 = 3;
@@ -446,6 +447,8 @@ struct App {
     /// Items dragged out of this window, checked again shortly after the drag in case the
     /// app they were dropped on moves them in the background.
     dragged_out: RefCell<Vec<PathBuf>>,
+    /// "Open with" on the right-click menu, while that is open: it is sent the menu's messages.
+    open_with: RefCell<Option<Rc<OpenWith>>>,
     /// The New menu, while it or the right-click menu is open: it is sent the menu's messages.
     new_menu: RefCell<Option<Rc<NewMenu>>>,
     /// What was last made from it, until the window shows it, and whether to ask for its name.
@@ -5008,6 +5011,8 @@ impl App {
         }
         let pin_choice = self.pin_choice(target);
         let is_folder = self.folder_of(target).is_some();
+        let open_with = self.open_with_for(target).map(Rc::new);
+        *self.open_with.borrow_mut() = open_with.clone();
         let new_menu = self.new_menu_for(target);
         *self.new_menu.borrow_mut() = new_menu.clone();
         let command = unsafe {
@@ -5019,6 +5024,9 @@ impl App {
             if !matches!(target, Target::CurrentFolder) {
                 AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, w!("&Open"));
                 SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
+                if let Some(open_with) = &open_with {
+                    open_with.add_to(menu, 1);
+                }
                 if is_this_pc || is_folder {
                     AppendMenuW(
                         menu,
@@ -5089,6 +5097,10 @@ impl App {
                 self.main,
                 null(),
             );
+            if let Some(open_with) = &open_with {
+                open_with.run(self.main, command);
+            }
+            self.open_with.take();
             if let Some(new_menu) = &new_menu {
                 new_menu.run(self.main, command.max(0) as usize);
             }
@@ -5128,6 +5140,19 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// "Open with" for the selected file. As in Explorer, there is none for a folder, or when
+    /// several items are selected.
+    fn open_with_for(&self, target: Target) -> Option<OpenWith> {
+        let Target::Item(_) = target else {
+            return None;
+        };
+        let several = send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 1;
+        if several || self.folder_of(target).is_some() {
+            return None;
+        }
+        OpenWith::new(self.target_path(target)?, self.px(16.0))
     }
 
     // ---- Drag and drop ----
@@ -5710,6 +5735,11 @@ impl App {
                 self.rescale((wparam & 0xFFFF) as f32 / 96.0, place);
             }
             WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR => {
+                let open_with = self.open_with.borrow().clone();
+                let handled = open_with.and_then(|menu| menu.handle(msg, wparam, lparam));
+                if handled.is_some() {
+                    return handled;
+                }
                 let new_menu = self.new_menu.borrow().clone();
                 return new_menu?.handle(msg, wparam, lparam);
             }
@@ -6970,6 +7000,7 @@ pub fn run() {
             drop_hover: Cell::new((0, None)),
             drop_scrolled: Cell::new(None),
             dragged_out: RefCell::new(Vec::new()),
+            open_with: RefCell::new(None),
             new_menu: RefCell::new(None),
             new_item: RefCell::new(None),
             watches: Cell::new([0; 2]),
