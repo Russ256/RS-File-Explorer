@@ -24,7 +24,8 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, GetProcessId, INFINITE, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    STARTF_FORCEOFFFEEDBACK, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
@@ -78,7 +79,9 @@ impl Running {
         hidden_items: HiddenItems,
     ) -> Running {
         let news = Arc::new(Mutex::new(News::default()));
-        let Some((process, input, output)) = start_process(text, folder, subfolders) else {
+        let arg = if subfolders { ARG } else { ARG_FOLDER_ONLY };
+        let args = [arg, text, &folder.to_string_lossy()];
+        let Some((process, input, output)) = start_process(&args) else {
             lock(&news).end = Some(End::Failed(E_FAIL));
             return Running { news, _input: None };
         };
@@ -141,18 +144,18 @@ impl Running {
     }
 }
 
-/// Starts the app to do a search. Returns its process, its input and its output.
+/// Starts the app with these arguments, to do something in a process of its own. Returns the
+/// process, its input and its output.
 ///
 /// `std::process::Command` would do the same, but makes the program 35 KB larger.
-fn start_process(text: &str, folder: &Path, subfolders: bool) -> Option<(OwnedHandle, File, File)> {
+pub fn start_process(args: &[&str]) -> Option<(OwnedHandle, File, File)> {
     let exe = std::env::current_exe().ok()?;
-    let arg = if subfolders { ARG } else { ARG_FOLDER_ONLY };
-    let mut command = wide(&format!(
-        "{} {arg} {} {}",
-        fs_model::command_line_arg(&exe.to_string_lossy()),
-        fs_model::command_line_arg(text),
-        fs_model::command_line_arg(&folder.to_string_lossy()),
-    ));
+    let mut command = fs_model::command_line_arg(&exe.to_string_lossy());
+    for arg in args {
+        command.push(' ');
+        command.push_str(&fs_model::command_line_arg(arg));
+    }
+    let mut command = wide(&command);
     let (its_input, input) = pipe()?;
     let (output, its_output) = pipe()?;
     unsafe {
@@ -165,7 +168,7 @@ fn start_process(text: &str, folder: &Path, subfolders: bool) -> Option<(OwnedHa
         }
         let mut startup: STARTUPINFOW = std::mem::zeroed();
         startup.cb = size_of::<STARTUPINFOW>() as u32;
-        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
         startup.hStdInput = its_input.as_raw_handle();
         startup.hStdOutput = its_output.as_raw_handle();
         let mut started: PROCESS_INFORMATION = std::mem::zeroed();

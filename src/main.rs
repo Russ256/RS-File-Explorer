@@ -46,6 +46,7 @@ fn main() {
             let subfolders = arg == search::ARG;
             search::run(&text.to_string_lossy(), folder.as_ref(), subfolders)
         }
+        [_, arg] if arg == quick::ARG => quick::run(),
         _ => win::run(),
     }
 }
