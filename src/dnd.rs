@@ -100,7 +100,7 @@ pub unsafe fn dropped_files(data: *mut c_void) -> Vec<PathBuf> {
     }
 }
 
-fn wide_path(path: &Path) -> Vec<u16> {
+pub fn wide_path(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }

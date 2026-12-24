@@ -106,6 +106,17 @@ impl Groups {
         }
     }
 
+    /// Sets how far in the items in groups are, in the views with icons, in pixels.
+    pub fn set_indent(&self, indent: i32) {
+        let mut metrics: LVGROUPMETRICS = unsafe { std::mem::zeroed() };
+        metrics.cbSize = size_of::<LVGROUPMETRICS>() as u32;
+        metrics.mask = LVGMF_BORDERSIZE;
+        // The other borders stay as they are.
+        self.send(LVM_GETGROUPMETRICS, 0, &mut metrics as *mut _ as isize);
+        metrics.Left = indent as u32;
+        self.send(LVM_SETGROUPMETRICS, 0, &metrics as *const _ as isize);
+    }
+
     /// The labels of the groups that are collapsed.
     fn collapsed(&self) -> Vec<String> {
         let runs = self.callback.runs.borrow().clone();
@@ -130,6 +141,13 @@ impl Groups {
             group.state = LVGS_COLLAPSED;
         }
         self.send(LVM_SETGROUPINFO, id, &group as *const _ as isize);
+    }
+
+    /// Collapses or opens the group an item is in.
+    pub fn toggle_for(&self, index: usize) {
+        if let Some(id) = self.callback.group_of(index as i32) {
+            self.toggle(id as usize);
+        }
     }
 
     pub fn label(&self, id: usize) -> Option<String> {

@@ -15,6 +15,8 @@ mod fs_model;
 mod groups;
 mod icons;
 #[cfg(windows)]
+mod new_menu;
+#[cfg(windows)]
 mod options;
 #[cfg(windows)]
 mod pictures;
