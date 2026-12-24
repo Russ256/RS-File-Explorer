@@ -181,8 +181,9 @@ function Click-Button([string] $name) {
     Click-At $x $y
 }
 
+# A submenu comes before the menu it is on, which can have an item of the same name.
 function Find-MenuItem([string] $name) {
-    [Native]::MenuItems() | Where-Object Name -eq $name | Select-Object -Last 1
+    [Native]::MenuItems() | Where-Object Name -eq $name | Select-Object -First 1
 }
 
 # Clicks an item of an open menu, or opens its submenu.
@@ -288,6 +289,8 @@ try {
     # Open with. A .log file's submenu is made by the app, a .txt file's by Windows.
     Set-Content "$folder\events.log" 'log'
     Set-Content "$folder\tool.exe" ''
+    # They move the rows below them, so wait before clicking any.
+    Check 'the new files are listed' { (Find-Item 'events.log') -and (Find-Item 'tool.exe') }
     foreach ($name in 'one.txt', 'events.log') {
         Click-Item $name -Right
         Click-Menu 'Open with'
