@@ -4,7 +4,7 @@ A small, fast file explorer for Windows, written in Rust.
 
 The window is split in two:
 
-- **Left:** your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
+- **Left:** your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. If you have the Windows Subsystem for Linux (WSL), Linux is under that, as in Explorer, with your distributions inside it. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
 - **Right:** the contents of the selected folder, with name, date modified, type and size,
   or whichever columns you pick.
 
@@ -43,6 +43,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Show a folder's contents | Click it in the tree |
 | See the drives | Click This PC at the top of the tree, or go up from a drive. The app starts there, unless it is given a folder to show. The ⟳ button or F5 looks for drives that were plugged in or removed |
 | See the computer's properties | Right-click This PC and pick Properties (or press Alt+Enter): opens the About page in Windows' Settings, as Explorer does |
+| See your Linux files | Click Linux at the bottom of the tree and pick a distribution, or type its path (`\\wsl.localhost\Ubuntu`). In a Linux folder, a typed path such as `/etc` works too. Windows starts the distribution if it isn't running, which can take a few seconds, during which the window waits. Linux is only there if a distribution is installed, and not if you have taken it out of Explorer's navigation pane; F5 on This PC or Linux looks again. Windows doesn't report every change made inside Linux, so press F5 if something is missing. There is no Recycle Bin for Linux files: deleting them is for good, and Windows asks first |
 | Go into a folder | Double-click it (or select it and press Enter) on the right |
 | Use Quick access | The links above the tree are the ones pinned in Windows' own Explorer, in the same order and with its pin icon at the end. Click one to go there. To add to them, right-click a folder or drive (in the tree or the list; several selected folders work too) and pick Pin to Quick access; to take one away, right-click it and pick Unpin from Quick access. Both are also under ⋯ on the toolbar, for what is selected on the right or, with nothing selected, the folder being shown. The list is shared with Explorer, so a change made in either shows in both. As in Explorer, files can't be pinned here |
 | Open a folder from the taskbar | Right-click the app's button on the taskbar, whether it is pinned there or just open, and pick one of your Quick access links. It opens in a new window. Windows keeps this list, so it works while the app is closed. The app has to have been started once, and picks up links pinned or unpinned while it was closed when it is next started |
