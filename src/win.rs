@@ -529,6 +529,8 @@ struct App {
     recent_read: Cell<bool>,
     /// Whether Quick access and Recent on the Home page are closed.
     home_closed: Cell<[bool; 2]>,
+    /// Whether the Folder Options dialog is open.
+    options_open: Cell<bool>,
     /// The view to go back to from the Home page, which always has the details view.
     folder_view: Cell<View>,
     /// The shell's change notifications for Quick access, 0 while the panel is off.
@@ -4297,7 +4299,9 @@ impl App {
     /// what is picked in it.
     fn show_options(&self) {
         let focus = unsafe { GetFocus() };
+        self.options_open.set(true);
         options::show_dialog(self.main, self.options.get());
+        self.options_open.set(false);
         unsafe { SetFocus(focus) };
     }
 
@@ -8174,6 +8178,11 @@ impl App {
                 SetTimer(hwnd, TIMER_QUICK_LINKS, 1, None);
             },
             WM_TIMER if wparam == TIMER_QUICK_CHANGED => self.read_quick_links(),
+            // The main loop handles this, except while the options are open. They leave the items
+            // alone, and what Clear or another choice does should show at once.
+            WM_TIMER if wparam == TIMER_QUICK_LINKS && self.options_open.get() => {
+                self.show_quick_links()
+            }
             // One change to the list comes as several, so wait for the last.
             WM_QUICK_CHANGED => {
                 if quick::is_change(wparam, lparam, self.at_home()) {
@@ -9737,6 +9746,7 @@ pub fn run() {
             recent: RefCell::new(Vec::new()),
             recent_read: Cell::new(false),
             home_closed: Cell::new([false; 2]),
+            options_open: Cell::new(false),
             folder_view: Cell::new(View::Details),
             quick_watch: Cell::new(0),
             scale: Cell::new(scale),
