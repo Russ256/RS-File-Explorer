@@ -111,6 +111,23 @@ Run the tests with `cargo test`.
 
 The app icon is `assets/icon.ico`, drawn by `assets/make_icon.py` (needs Pillow).
 
+## Checks and reviews
+
+GitHub checks the formatting, unit tests and Clippy for each pull request, and again when it is
+merged (`.github/workflows/ci.yml`).
+
+Claude reviews each pull request when it is opened or marked ready for review
+(`claude-review.yml`). To have it look again after changes, comment `@claude review`. Mention
+`@claude` in any pull request or issue to ask it a question or have it change the code
+(`claude.yml`).
+
+The reviews need two things set up once:
+
+1. The [Claude GitHub App](https://github.com/apps/claude), installed on the repository.
+2. A repository secret called `CLAUDE_CODE_OAUTH_TOKEN` (Settings, Secrets and variables,
+   Actions), holding the token that `claude setup-token` prints. Reviews then count towards that
+   Claude subscription's usage limits.
+
 ## Releasing
 
 On GitHub, open the Actions tab, pick Release, click Run workflow and type the new version, such
