@@ -80,8 +80,17 @@ pub fn bin_for(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether two paths are the same, apart from case.
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
+    // This is asked very often, such as for each item that is drawn and each that was cut. Most
+    // paths differ near their ends, in plain letters, which is quick to see.
+    let ends = |path| Path::as_os_str(path).as_encoded_bytes().iter().rev();
+    let plain = |(x, y): &(&u8, &u8)| x.is_ascii() && y.is_ascii();
+    let mut both = ends(a).zip(ends(b)).take_while(plain);
+    if both.any(|(x, y)| !x.eq_ignore_ascii_case(y)) {
+        return false;
+    }
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 /// Finds, for each path in `wanted`, the most recent item in the Recycle Bin at `bin` that
@@ -151,6 +160,16 @@ pub fn restore(item: &RecycledItem) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_are_the_same_apart_from_case() {
+        let same = |a: &str, b: &str| same_path(a.as_ref(), b.as_ref());
+        assert!(same("C:\\Docs\\Año.TXT", "c:\\docs\\aÑo.txt"));
+        assert!(same("", ""));
+        assert!(!same("C:\\Docs\\a.txt", "D:\\Docs\\a.txt"));
+        assert!(!same("C:\\Docs\\a.txt", "Docs\\a.txt"));
+        assert!(!same("C:\\Docs", "C:\\Docs\\"));
+    }
 
     #[test]
     fn reads_both_info_layouts() {

@@ -7,6 +7,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod com;
+#[cfg(windows)]
 mod dnd;
 #[cfg(windows)]
 mod filter;

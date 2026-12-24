@@ -1,5 +1,6 @@
 //! Icons on the menus of the View, Search options and See more buttons, which are drawn here so
-//! that they match Explorer's: the icon font has no glyphs like some of them, and none in two colours.
+//! that they match Explorer's: the icon font has no glyphs like some of them, and none in two
+//! colours.
 //!
 //! No Windows code: `draw` makes the pixels, and `win.rs` puts them on the menu.
 

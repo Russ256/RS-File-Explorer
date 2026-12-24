@@ -45,6 +45,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, PCWSTR, w};
 
+use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
 use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
@@ -560,32 +561,6 @@ thread_local! {
 
 // ---- Small helpers ----
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn wide_path(p: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    p.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-/// Reads a null-terminated wide string a control handed us.
-unsafe fn from_wide_ptr(ptr: *const u16) -> String {
-    let mut len = 0;
-    while unsafe { *ptr.add(len) } != 0 {
-        len += 1;
-    }
-    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
-}
-
-fn from_wide(buf: &[u16]) -> String {
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len])
-}
-
 /// Copies `text` into a buffer a control gave us, always leaving it null-terminated.
 unsafe fn write_text(dst: *mut u16, cap: i32, text: &str) {
     if dst.is_null() || cap <= 0 {
@@ -607,6 +582,12 @@ fn window_text(hwnd: HWND) -> String {
         GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         from_wide(&buf)
     }
+}
+
+/// Whether Ctrl is held for a shortcut. Not when Alt is too, as that is also what AltGr looks
+/// like, which types letters: é with E on a British keyboard, say.
+fn ctrl_held() -> bool {
+    unsafe { GetKeyState(VK_CONTROL.into()) < 0 && GetKeyState(VK_MENU.into()) >= 0 }
 }
 
 fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
@@ -746,6 +727,15 @@ fn tree_item_path(tree: HWND, mut item: HTREEITEM) -> PathBuf {
     }
 }
 
+/// Where a tree item is, or only its text. None if the branch it is in is closed.
+fn tree_item_rect(tree: HWND, item: HTREEITEM, text_only: bool) -> Option<RECT> {
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    let to = &raw mut rect;
+    // It takes the item in the RECT it fills, which needn't be aligned for one.
+    unsafe { to.cast::<HTREEITEM>().write_unaligned(item) };
+    (send(tree, TVM_GETITEMRECT, text_only as usize, to as isize) != 0).then_some(rect)
+}
+
 fn tree_insert(
     tree: HWND,
     parent: HTREEITEM,
@@ -830,15 +820,15 @@ impl App {
         let height = size.max(self.list_row() - 1);
         let icons = unsafe { ImageList_Create(size, height, ILC_COLOR32 | ILC_MASK, 8, 8) };
         // Items refer to the icons by index, so they are added in the order they had.
-        let mut used: Vec<(i32, i32)> = self
-            .row_icon_index
-            .borrow()
-            .iter()
-            .map(|(&system, &row)| (row, system))
-            .filter(|&(row, _)| row >= 0)
-            .collect();
-        used.sort_unstable();
-        for (_, system) in used {
+        let index = self.row_icon_index.borrow().clone();
+        let mut used = vec![None; index.len()];
+        for (system, row) in index {
+            // -1 is one that couldn't be added.
+            if let Some(place) = usize::try_from(row).ok().and_then(|row| used.get_mut(row)) {
+                *place = Some(system);
+            }
+        }
+        for system in used.into_iter().flatten() {
             unsafe { add_system_icon(system, size, icons) };
         }
         for tree in [self.tree, self.quick] {
@@ -1612,13 +1602,12 @@ impl App {
                     let next = crumbs.get(i + 1).map(|c| c.path.clone());
                     (crumbs[i].path.clone(), next)
                 };
-                let mut choices: Vec<(String, PathBuf)> = self
+                let choices: Vec<(String, PathBuf)> = self
                     .read_folder(&folder, true)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|e| (e.name.clone(), folder.join(&e.name)))
                     .collect();
-                choices.sort_by_key(|(name, _)| name.to_lowercase());
                 self.crumb_menu(part, choices, next);
             }
             Some(part @ CrumbPart::Overflow) => {
@@ -1990,10 +1979,10 @@ impl App {
         (item, item != 0)
     }
 
-    /// Goes to a folder, or "This PC" for an empty path (from the address bar, Back, Forward or Up): selects it in the tree,
-    /// which shows it and records it for Back. A folder the tree doesn't have, such as a
-    /// hidden one or a network share, is shown directly, with its nearest ancestor in the
-    /// tree selected.
+    /// Goes to a folder, or "This PC" for an empty path (from the address bar, Back, Forward or
+    /// Up): selects it in the tree, which shows it and records it for Back. A folder the tree
+    /// doesn't have, such as a hidden one or a network share, is shown directly, with its
+    /// nearest ancestor in the tree selected.
     fn go_to(&self, path: &Path) {
         let (item, exact) = self.open_tree_to(path);
         let selected = self.selected_tree_item();
@@ -2468,10 +2457,7 @@ impl App {
         let contents = options::FILE_CONTENTS.is_on();
         let system_files = options::SYSTEM_FILES.is_on();
         let mark = |on| if on { Mark::Dot } else { Mark::None };
-        let mut menu_icons = MenuIcons {
-            size: self.px(icons::SIZE),
-            bitmaps: Vec::new(),
-        };
+        let mut menu_icons = MenuIcons::new(self.icon_size());
         let picked = unsafe {
             let menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, SUBFOLDERS, w!("&All subfolders"));
@@ -2588,10 +2574,7 @@ impl App {
         // Finishes a name being typed, as changing the view moves the items.
         unsafe { SetFocus(self.list) };
         let options = self.options.get();
-        let mut menu_icons = MenuIcons {
-            size: self.px(icons::SIZE),
-            bitmaps: Vec::new(),
-        };
+        let mut menu_icons = MenuIcons::new(self.icon_size());
         let picked = unsafe {
             let menu = CreatePopupMenu();
             for (view, position) in View::ALL.into_iter().zip(0..) {
@@ -2735,10 +2718,7 @@ impl App {
                 (ABOUT, w!("A&bout"), glyph(w!("\u{E946}")), true),
             ],
         ];
-        let mut menu_icons = MenuIcons {
-            size: self.px(icons::SIZE),
-            bitmaps: Vec::new(),
-        };
+        let mut menu_icons = MenuIcons::new(self.icon_size());
         let picked = unsafe {
             let menu = CreatePopupMenu();
             let mut position = 0;
@@ -3380,13 +3360,10 @@ impl App {
 
     /// Whether a tree item is within the visible part of the tree.
     fn tree_item_in_sight(&self, item: HTREEITEM) -> bool {
-        let mut row: RECT = unsafe { std::mem::zeroed() };
         let mut pane: RECT = unsafe { std::mem::zeroed() };
-        // TVM_GETITEMRECT takes the item in the RECT it fills.
-        unsafe { *(&mut row as *mut RECT as *mut HTREEITEM) = item };
-        let open = send(self.tree, TVM_GETITEMRECT, 0, &mut row as *mut _ as isize) != 0;
         unsafe { GetClientRect(self.tree, &mut pane) };
-        open && row.top < pane.bottom && row.bottom > 0
+        tree_item_rect(self.tree, item, false)
+            .is_some_and(|row| row.top < pane.bottom && row.bottom > 0)
     }
 
     /// Highlights the link to the folder being shown, or none. If links aren't to be shown in
@@ -3439,12 +3416,9 @@ impl App {
             left: row.right - self.px(PIN_SPACE),
             ..row
         };
-        // Where the name ends. TVM_GETITEMRECT takes the item in the RECT it fills.
-        let mut name: RECT = unsafe { std::mem::zeroed() };
-        unsafe { *(&mut name as *mut RECT as *mut HTREEITEM) = item };
-        send(self.quick, TVM_GETITEMRECT, 1, &mut name as *mut _ as isize);
+        let name_end = tree_item_rect(self.quick, item, true).map_or(0, |name| name.right);
         unsafe {
-            if name.right > space.left {
+            if name_end > space.left {
                 // Too long a name runs under the pin: draw the row's background over its end.
                 FillRect(dc, &space, GetSysColorBrush(COLOR_WINDOW));
                 let on = |state| draw.nmcd.uItemState & state != 0;
@@ -3563,7 +3537,7 @@ impl App {
 
     // ---- Options ----
 
-    /// Options, on the See more menu or its own button: shows the dialog, and applies and saves what was picked.
+    /// Options, on the See more menu: shows the dialog, and applies and saves what was picked.
     fn show_options(&self) {
         let focus = unsafe { GetFocus() };
         // The dialog hands back the other options as they were when it was opened.
@@ -3933,7 +3907,7 @@ impl App {
     fn sort_entries(&self, entries: &mut Vec<Entry>) {
         let (by, ascending) = self.sort.get();
         let kinds = self.kinds.borrow();
-        fs_model::sort_entries(entries, by, ascending, |e| {
+        fs_model::sort_entries(entries, by, ascending, &|e| {
             kinds[e.kind as usize].type_name.as_str()
         });
         if let Some((column, ascending)) = self.grouped_by(entries) {
@@ -4886,21 +4860,20 @@ impl App {
             bottom: top + size,
         };
         let folder = self.current.borrow();
-        let faded = entry.hidden || self.is_cut(&folder.join(&entry.name));
+        let faded = self.is_faded(entry);
         if self.pictures.draw(dc, &square, entry, &folder, faded) {
             return;
         }
         let icon = self.kinds.borrow()[entry.kind as usize].system_icon;
-        // The largest that fits.
-        let lists = SYSTEM_SIZES.map(system_icons);
-        let fits = |&&(_, w): &&(HIMAGELIST, i32)| w <= size;
-        let &(icons, w) = lists.iter().rev().find(fits).unwrap_or(&lists[0]);
-        let h = w;
+        // The largest that fits. Each list is only asked for if it is needed, as Windows loads it.
+        let mut lists = SYSTEM_SIZES.into_iter().rev().map(system_icons);
+        let fits = lists.find(|&(_, w)| w <= size);
+        let (icons, w) = fits.unwrap_or_else(|| system_icons(SHIL_SMALL));
         unsafe {
             let style = ILD_TRANSPARENT | if faded { ILD_BLEND50 } else { ILD_NORMAL };
             // What a faded icon is blended with.
             let window = GetSysColor(COLOR_WINDOW);
-            let (x, y) = (left + (size - w) / 2, top + (size - h) / 2);
+            let (x, y) = (left + (size - w) / 2, top + (size - w) / 2);
             ImageList_DrawEx(
                 icons,
                 icon,
@@ -4988,10 +4961,7 @@ impl App {
         }
         // The list asks for the cut state (see LVM_SETCALLBACKMASK): fade the icons of cut
         // and hidden items.
-        if item.mask & LVIF_STATE != 0
-            && item.stateMask & LVIS_CUT != 0
-            && (entry.hidden || self.is_cut(&self.current.borrow().join(&entry.name)))
-        {
+        if item.mask & LVIF_STATE != 0 && item.stateMask & LVIS_CUT != 0 && self.is_faded(entry) {
             item.state |= LVIS_CUT;
         }
         if item.mask & LVIF_STATE != 0
@@ -5135,7 +5105,7 @@ impl App {
     /// "This PC", which is what it shows without a folder to open.
     fn open_in_new_window(&self, target: Target) {
         let arg = match self.folder_of(target) {
-            Some(folder) => fs_model::command_line_arg(&folder),
+            Some(folder) => fs_model::command_line_arg(&folder.to_string_lossy()),
             None if self.is_this_pc(target) => String::new(),
             None => return,
         };
@@ -5258,11 +5228,10 @@ impl App {
             let shown_is_gone = self.current.borrow().starts_with(&paths[0]);
             if self.selected_tree_item() == item || shown_is_gone {
                 self.select_tree_item(parent);
-                self.refresh();
             } else {
                 send(self.tree, TVM_DELETEITEM, 0, item);
-                self.refresh();
             }
+            self.refresh();
         } else {
             // Re-reads the list and the selected folder's branch in the tree.
             self.refresh();
@@ -5600,8 +5569,7 @@ impl App {
 
     fn copy(&self, target: Target, cut: bool) {
         let paths = self.paths_for_clipboard(target);
-        if !paths.is_empty() {
-            unsafe { clipboard_put_files(self.main, &paths, cut) };
+        if !paths.is_empty() && unsafe { clipboard_put_files(self.main, &paths, cut) } {
             self.set_cut(if cut { paths } else { Vec::new() });
         }
     }
@@ -5612,6 +5580,12 @@ impl App {
         if unsafe { GetClipboardOwner() } == self.main {
             unsafe { clipboard_clear(self.main) };
         }
+    }
+
+    /// Whether an item in the list shows faded, as hidden and cut ones do.
+    fn is_faded(&self, entry: &Entry) -> bool {
+        let cut = || self.is_cut(&self.current.borrow().join(&entry.name));
+        entry.hidden || (!self.cut.borrow().is_empty() && cut())
     }
 
     fn is_cut(&self, path: &Path) -> bool {
@@ -5673,12 +5647,22 @@ impl App {
     /// Returns false if there was nothing to do.
     fn transfer(&self, sources: Vec<PathBuf>, folder: &Path, cut: bool) -> bool {
         let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // What is in a folder that is moved goes with it.
+        let sources = if cut {
+            fs_model::without_nested(sources)
+        } else {
+            sources
+        };
         for source in sources {
             let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
             // Cutting and pasting into the same folder changes nothing.
-            if cut && source.parent() == Some(folder) {
+            if cut
+                && source
+                    .parent()
+                    .is_some_and(|parent| recycle::same_path(parent, folder))
+            {
                 continue;
             }
             let dest = fs_model::unique_destination(folder, &name, source.is_dir(), |p| {
@@ -5989,22 +5973,13 @@ impl App {
         let mut pt = POINT { x, y };
         if from_keyboard {
             // Put the menu at the item the keyboard is on.
-            let mut rc: RECT = unsafe { std::mem::zeroed() };
-            match target {
-                Target::Tree(item) => {
-                    // TVM_GETITEMRECT takes the item in the RECT it fills.
-                    unsafe { *(&mut rc as *mut RECT as *mut HTREEITEM) = item };
-                    send(self.tree, TVM_GETITEMRECT, 1, &mut rc as *mut _ as isize);
-                }
-                Target::Item(index) => {
-                    rc = self.item_rect(index, LVIR_BOUNDS);
-                }
-                Target::Quick(_) => {
-                    unsafe { *(&mut rc as *mut RECT as *mut HTREEITEM) = quick_item };
-                    send(self.quick, TVM_GETITEMRECT, 1, &mut rc as *mut _ as isize);
-                }
-                Target::CurrentFolder => {}
-            }
+            let rc = match target {
+                Target::Tree(item) => tree_item_rect(self.tree, item, true),
+                Target::Item(index) => Some(self.item_rect(index, LVIR_BOUNDS)),
+                Target::Quick(_) => tree_item_rect(self.quick, quick_item, true),
+                Target::CurrentFolder => None,
+            };
+            let rc = rc.unwrap_or_default();
             pt = POINT {
                 x: rc.left + self.px(24.0),
                 y: rc.bottom,
@@ -6031,10 +6006,7 @@ impl App {
         *self.new_menu.borrow_mut() = new_menu.clone();
         let open_icon = self.open_icon(target, open_with.as_deref());
         let glyph = MenuPicture::Glyph;
-        let mut menu_icons = MenuIcons {
-            size: self.icon_size(),
-            bitmaps: Vec::new(),
-        };
+        let mut menu_icons = MenuIcons::new(self.icon_size());
         let command = unsafe {
             let menu = CreatePopupMenu();
             let terminal = (w!("Open in T&erminal"), glyph(w!("\u{E756}")));
@@ -6375,12 +6347,11 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        let data = dnd::data_object_for(&paths);
-        if data.is_null() {
+        let Some(data) = dnd::data_object_for(&paths) else {
             return;
-        }
-        dnd::drag(self.main, data);
-        unsafe { dnd::release(data) };
+        };
+        dnd::drag(self.main, data.0);
+        drop(data);
         // A drop on another app (Explorer, say) may move or delete the items, maybe in the
         // background: look now and again in a moment.
         *self.dragged_out.borrow_mut() = paths;
@@ -7072,12 +7043,6 @@ impl App {
                 command @ CMD_CUT..=CMD_DELETE => self.run_command(command),
                 _ => return None,
             },
-            // A read-only edit asks for colours as if it were static text, and would get a
-            // grey background: keep the address box white.
-            WM_CTLCOLORSTATIC if lparam as HWND == self.address => unsafe {
-                SetBkColor(wparam as HDC, GetSysColor(COLOR_WINDOW));
-                return Some(GetSysColorBrush(COLOR_WINDOW) as isize);
-            },
             WM_CONTEXTMENU => {
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 self.context_menu(wparam as HWND, x, y);
@@ -7334,16 +7299,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+/// The layout of 32-bit pixels, from the top down.
+pub fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    info
+}
+
 /// Reads a bitmap as 32-bit top-down pixels.
 unsafe fn bitmap_pixels(dc: HDC, bitmap: HBITMAP, w: i32, h: i32) -> Vec<u32> {
     let mut pixels = vec![0u32; (w * h) as usize];
-    let mut bi: BITMAPINFO = unsafe { std::mem::zeroed() };
-    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
+    let mut bi = bitmap_info(w, h);
     unsafe {
         GetDIBits(
             dc,
@@ -7365,10 +7336,10 @@ unsafe fn add_system_icon(index: i32, size: i32, to: HIMAGELIST) -> i32 {
         let (mut tw, mut th) = (0, 0);
         ImageList_GetIconSize(to, &mut tw, &mut th);
         // Windows makes its lists for the scaling of the main monitor. For another, a larger
-        // icon is shrunk.
-        let lists = SYSTEM_SIZES.map(system_icons);
-        let large_enough = |&&(_, w): &&(HIMAGELIST, i32)| w >= size;
-        let &(from, w) = lists.iter().find(large_enough).unwrap_or(&lists[2]);
+        // icon is shrunk. Each list is only asked for if it is needed, as Windows loads it.
+        let mut lists = SYSTEM_SIZES.into_iter().map(system_icons);
+        let large_enough = lists.find(|&(_, w)| w >= size);
+        let (from, w) = large_enough.unwrap_or_else(|| system_icons(SHIL_EXTRALARGE));
         let icon = ImageList_GetIcon(from, index, ILD_NORMAL);
         let mut info: ICONINFO = std::mem::zeroed();
         if icon.is_null() || GetIconInfo(icon, &mut info) == 0 || info.hbmColor.is_null() {
@@ -7400,21 +7371,13 @@ unsafe fn add_system_icon(index: i32, size: i32, to: HIMAGELIST) -> i32 {
         // New colour image: transparent padding around the icon.
         let top = ((th - w) / 2).max(0);
         let left = ((tw - w) / 2).max(0);
-        let mut bi: BITMAPINFO = std::mem::zeroed();
-        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = tw;
-        bi.bmiHeader.biHeight = -th;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-        let mut bits: *mut core::ffi::c_void = null_mut();
-        let new_color = CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let (new_color, bits) = create_bitmap(tw, th);
         // New 1-bit mask (rows padded to 16 bits): 1 = transparent.
         let stride = ((tw + 15) / 16 * 2) as usize;
         let mut new_mask = vec![0xFFu8; stride * th as usize];
 
         if !bits.is_null() {
-            let dst = std::slice::from_raw_parts_mut(bits as *mut u32, (tw * th) as usize);
+            let dst = std::slice::from_raw_parts_mut(bits, (tw * th) as usize);
             for y in 0..w.min(th - top) {
                 for x in 0..w.min(tw - left) {
                     let pixel = color[(y * w + x) as usize];
@@ -7567,14 +7530,28 @@ fn notify_changed(folder: &Path) {
     };
 }
 
+/// Opens the clipboard, waiting a moment if another program has it open, as those that keep a
+/// clipboard history do after each change.
+fn open_clipboard(owner: HWND) -> bool {
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if unsafe { OpenClipboard(owner) } != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// "Preferred DropEffect": tells Explorer (and us) whether files on the clipboard were cut.
 fn drop_effect_format() -> u32 {
     unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) }
 }
 
 /// Puts files on the clipboard in the standard file-list format, which Explorer and other
-/// apps understand, marked as copied or cut.
-unsafe fn clipboard_put_files(owner: HWND, paths: &[PathBuf], cut: bool) {
+/// apps understand, marked as copied or cut. Returns false if it couldn't.
+unsafe fn clipboard_put_files(owner: HWND, paths: &[PathBuf], cut: bool) -> bool {
     unsafe {
         // DROPFILES header, then the paths, each null-terminated, then a final null.
         let mut names: Vec<u16> = paths.iter().flat_map(|p| wide_path(p)).collect();
@@ -7589,7 +7566,7 @@ unsafe fn clipboard_put_files(owner: HWND, paths: &[PathBuf], cut: bool) {
         let files = GlobalAlloc(GMEM_MOVEABLE, bytes);
         let effect = GlobalAlloc(GMEM_MOVEABLE, size_of::<u32>());
         if files.is_null() || effect.is_null() {
-            return;
+            return false;
         }
         let p = GlobalLock(files) as *mut u8;
         std::ptr::write_unaligned(p as *mut DROPFILES, header);
@@ -7607,27 +7584,29 @@ unsafe fn clipboard_put_files(owner: HWND, paths: &[PathBuf], cut: bool) {
         };
         GlobalUnlock(effect);
 
-        if OpenClipboard(owner) == 0 {
+        if !open_clipboard(owner) {
             GlobalFree(files);
             GlobalFree(effect);
-            return;
+            return false;
         }
         EmptyClipboard();
         // Once set, the clipboard owns the memory.
-        if SetClipboardData(CF_HDROP as u32, files).is_null() {
+        let done = !SetClipboardData(CF_HDROP as u32, files).is_null();
+        if !done {
             GlobalFree(files);
         }
         if SetClipboardData(drop_effect_format(), effect).is_null() {
             GlobalFree(effect);
         }
         CloseClipboard();
+        done
     }
 }
 
 /// Reads files from the clipboard: their paths, and whether they were cut (rather than copied).
 unsafe fn clipboard_get_files(owner: HWND) -> Option<(Vec<PathBuf>, bool)> {
     unsafe {
-        if IsClipboardFormatAvailable(CF_HDROP as u32) == 0 || OpenClipboard(owner) == 0 {
+        if IsClipboardFormatAvailable(CF_HDROP as u32) == 0 || !open_clipboard(owner) {
             return None;
         }
         let drop = GetClipboardData(CF_HDROP as u32);
@@ -7653,7 +7632,7 @@ unsafe fn clipboard_get_files(owner: HWND) -> Option<(Vec<PathBuf>, bool)> {
 /// Puts text on the clipboard.
 unsafe fn clipboard_put_text(owner: HWND, text: &str) {
     unsafe {
-        let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        let units = wide(text);
         let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
         if memory.is_null() {
             return;
@@ -7665,7 +7644,7 @@ unsafe fn clipboard_put_text(owner: HWND, text: &str) {
         }
         std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
         GlobalUnlock(memory);
-        if OpenClipboard(owner) == 0 {
+        if !open_clipboard(owner) {
             GlobalFree(memory);
             return;
         }
@@ -7680,7 +7659,7 @@ unsafe fn clipboard_put_text(owner: HWND, text: &str) {
 
 unsafe fn clipboard_clear(owner: HWND) {
     unsafe {
-        if OpenClipboard(owner) != 0 {
+        if open_clipboard(owner) {
             EmptyClipboard();
             CloseClipboard();
         }
@@ -7972,6 +7951,13 @@ enum MenuPicture {
 }
 
 impl MenuIcons {
+    fn new(size: i32) -> MenuIcons {
+        MenuIcons {
+            size,
+            bitmaps: Vec::new(),
+        }
+    }
+
     /// Puts an icon beside the item at `position` of a menu, with the item's mark. The item
     /// should be checked too: that doesn't show, but screen readers are told.
     fn add(&mut self, menu: HMENU, position: u32, icon: &Icon, mark: Mark) {
@@ -8086,13 +8072,7 @@ fn fill_with_menu(bitmap: HBITMAP, pixels: &mut [u32]) {
 /// Makes a bitmap of 32-bit pixels, from the top down. Returns it and its pixels, which are
 /// null if it couldn't be made.
 fn create_bitmap(width: i32, height: i32) -> (HBITMAP, *mut u32) {
-    let mut bi: BITMAPINFO = unsafe { std::mem::zeroed() };
-    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    bi.bmiHeader.biWidth = width;
-    bi.bmiHeader.biHeight = -height;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
+    let bi = bitmap_info(width, height);
     let mut bits: *mut core::ffi::c_void = null_mut();
     let bitmap =
         unsafe { CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
@@ -8497,7 +8477,7 @@ pub fn run() {
             // a search.
             if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
                 let key = msg.wParam as u16;
-                let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+                let ctrl = ctrl_held();
                 let handled = APP.with(|cell| {
                     let app = cell.get()?;
                     let in_address = GetFocus() == app.address;
@@ -8535,7 +8515,7 @@ pub fn run() {
             }
             // Ctrl+Z (undo), Ctrl+Y (redo), Ctrl+A (select all), Ctrl+Shift+N (new folder), and
             // Ctrl+C, Ctrl+X, Ctrl+V in the tree and list.
-            if msg.message == WM_KEYDOWN && GetKeyState(VK_CONTROL as i32) < 0 {
+            if msg.message == WM_KEYDOWN && ctrl_held() {
                 let handled = APP.with(|cell| {
                     let app = cell.get()?;
                     match msg.wParam as u8 {

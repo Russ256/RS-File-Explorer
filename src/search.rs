@@ -1,33 +1,36 @@
-//! Searching a folder, usually with everything in it, with the search that Explorer uses: what is typed
-//! is read by Windows' own query parser, and the results are the items of a search folder. Where
-//! Windows has an index it uses that, and elsewhere it goes through the files.
+//! Searching a folder, usually with everything in it, with the search that Explorer uses: what
+//! is typed is read by Windows' own query parser, and the results are the items of a search
+//! folder. Where Windows has an index it uses that, and elsewhere it goes through the files.
 //!
 //! Windows has no way to stop a search that is going through files, so each runs in a process of
 //! its own: the app itself, started with `ARG`. It writes the paths it finds to its output, and
 //! ends when its input is closed, which also happens if the app is. The parts of Windows that
 //! search never take up memory in the app this way.
 //!
-//! windows-sys has no COM interfaces, so they are called by vtable index, as in dnd.rs.
+//! They are called by vtable index (see `com.rs`).
 
 use std::ffi::c_void;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
-use windows_sys::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-};
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, GetExitCodeProcess, GetProcessId, INFINITE, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
 
-use crate::dnd::{method, release};
+use crate::com::{Com, check, create, get, method, take_text, wide, wide_path};
 use crate::fs_model::{self, Entry};
 
 /// The argument that makes the app search instead of opening a window. What to search for and
@@ -61,37 +64,23 @@ pub struct News {
 pub struct Running {
     news: Arc<Mutex<News>>,
     /// Closed when dropped, which ends the process.
-    _input: Option<ChildStdin>,
+    _input: Option<File>,
 }
 
 impl Running {
     /// Starts searching a folder, or every drive if its path is empty.
     pub fn start(text: &str, folder: &Path, subfolders: bool, show_hidden: bool) -> Running {
         let news = Arc::new(Mutex::new(News::default()));
-        let started = std::env::current_exe().and_then(|exe| {
-            Command::new(exe)
-                .arg(if subfolders { ARG } else { ARG_FOLDER_ONLY })
-                .arg(text)
-                .arg(folder)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-        });
-        let mut process = match started {
-            Ok(process) => process,
-            Err(_) => {
-                lock(&news).end = Some(End::Failed(E_FAIL));
-                return Running { news, _input: None };
-            }
+        let Some((process, input, output)) = start_process(text, folder, subfolders) else {
+            lock(&news).end = Some(End::Failed(E_FAIL));
+            return Running { news, _input: None };
         };
-        let input = process.stdin.take();
         let for_thread = news.clone();
         let folder = folder.to_path_buf();
         std::thread::spawn(move || {
             let mut count = 0;
             let mut end = None;
-            let output = process.stdout.take().map(BufReader::new);
-            for path in output.into_iter().flat_map(BufRead::lines) {
+            for path in BufReader::new(output).lines() {
                 // Nobody is waiting for it any more.
                 if Arc::strong_count(&for_thread) == 1 {
                     break;
@@ -114,26 +103,91 @@ impl Running {
                 count += 1;
                 lock(&for_thread).found.push(entry);
             }
-            if end.is_some() {
-                let _ = process.kill();
-            }
-            let id = process.id();
-            let result = process.wait().ok().and_then(|status| status.code());
+            let handle = process.as_raw_handle();
+            let mut result = E_FAIL as u32;
+            let id = unsafe {
+                if end.is_some() {
+                    TerminateProcess(handle, 0);
+                }
+                WaitForSingleObject(handle, INFINITE);
+                GetExitCodeProcess(handle, &mut result);
+                GetProcessId(handle)
+            };
             // It does this itself, unless it was killed.
             let _ = std::fs::remove_file(scope_file(id));
-            lock(&for_thread).end = end.or(Some(match result {
-                Some(0) => End::Done,
-                error => End::Failed(error.unwrap_or(E_FAIL)),
+            lock(&for_thread).end = end.or(Some(match result as i32 {
+                0 => End::Done,
+                error => End::Failed(error),
             }));
         });
         Running {
             news,
-            _input: input,
+            _input: Some(input),
         }
     }
 
     pub fn take(&self) -> News {
         std::mem::take(&mut lock(&self.news))
+    }
+}
+
+/// Starts the app to do a search. Returns its process, its input and its output.
+///
+/// `std::process::Command` would do the same, but makes the program 35 KB larger.
+fn start_process(text: &str, folder: &Path, subfolders: bool) -> Option<(OwnedHandle, File, File)> {
+    let exe = std::env::current_exe().ok()?;
+    let arg = if subfolders { ARG } else { ARG_FOLDER_ONLY };
+    let mut command = wide(&format!(
+        "{} {arg} {} {}",
+        fs_model::command_line_arg(&exe.to_string_lossy()),
+        fs_model::command_line_arg(text),
+        fs_model::command_line_arg(&folder.to_string_lossy()),
+    ));
+    let (its_input, input) = pipe()?;
+    let (output, its_output) = pipe()?;
+    unsafe {
+        // Only its own ends are for the process: it ends when ours is the last to be closed.
+        for handle in [&its_input, &its_output] {
+            let inherit = HANDLE_FLAG_INHERIT;
+            if SetHandleInformation(handle.as_raw_handle(), inherit, inherit) == 0 {
+                return None;
+            }
+        }
+        let mut startup: STARTUPINFOW = std::mem::zeroed();
+        startup.cb = size_of::<STARTUPINFOW>() as u32;
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = its_input.as_raw_handle();
+        startup.hStdOutput = its_output.as_raw_handle();
+        let mut started: PROCESS_INFORMATION = std::mem::zeroed();
+        let done = CreateProcessW(
+            wide_path(&exe).as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            TRUE,
+            0,
+            null(),
+            null(),
+            &startup,
+            &mut started,
+        );
+        if done == 0 {
+            return None;
+        }
+        CloseHandle(started.hThread);
+        let process = OwnedHandle::from_raw_handle(started.hProcess);
+        Some((process, input.into(), output.into()))
+    }
+}
+
+/// A pipe, as the end to read from and the end to write to.
+fn pipe() -> Option<(OwnedHandle, OwnedHandle)> {
+    let (mut read, mut write) = (null_mut(), null_mut());
+    unsafe {
+        (CreatePipe(&mut read, &mut write, null(), 0) != 0).then(|| {
+            let own = |handle| OwnedHandle::from_raw_handle(handle);
+            (own(read), own(write))
+        })
     }
 }
 
@@ -193,33 +247,6 @@ const IID_IENUMSHELLITEMS: GUID = GUID::from_u128(0x70629033_e363_4a28_a567_0db7
 /// "This PC", whose path is empty in the app.
 const THIS_PC: PCWSTR = w!("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
 
-/// A COM object, released when dropped.
-pub struct Com(pub *mut c_void);
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        unsafe { release(self.0) };
-    }
-}
-
-/// Calls something that hands out a COM object.
-pub fn get(call: impl FnOnce(*mut *mut c_void) -> HRESULT) -> Result<Com, HRESULT> {
-    let mut object = null_mut();
-    match call(&mut object) {
-        error if error < 0 => Err(error),
-        _ if object.is_null() => Err(E_FAIL),
-        _ => Ok(Com(object)),
-    }
-}
-
-pub fn check(result: HRESULT) -> Result<(), HRESULT> {
-    if result < 0 { Err(result) } else { Ok(()) }
-}
-
-pub fn create(class: &GUID, kind: &GUID) -> Result<Com, HRESULT> {
-    get(|out| unsafe { CoCreateInstance(class, null_mut(), CLSCTX_INPROC_SERVER, kind, out) })
-}
-
 /// What was typed, as an ICondition: "report", "*.txt", "kind:picture date:last week".
 fn condition(text: &str) -> Result<Com, HRESULT> {
     type CreateParser = unsafe extern "system" fn(
@@ -241,7 +268,7 @@ fn condition(text: &str) -> Result<Com, HRESULT> {
         *const SYSTEMTIME,
         *mut *mut c_void,
     ) -> HRESULT;
-    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let text = wide(text);
     unsafe {
         let manager = create(&CLSID_QUERY_PARSER_MANAGER, &IID_IQUERYPARSERMANAGER)?;
         let language = GetUserDefaultUILanguage();
@@ -272,9 +299,9 @@ fn condition(text: &str) -> Result<Com, HRESULT> {
     }
 }
 
-/// Finds the items in a folder and its subfolders, or in a saved search, and gives their paths to `each` until it
-/// returns false. An indexed folder takes a moment. Windows goes through others file by file,
-/// which can take minutes, and can't be told to stop.
+/// Finds the items in a folder and its subfolders, or in a saved search, and gives their paths
+/// to `each` until it returns false. An indexed folder takes a moment. Windows goes through
+/// others file by file, which can take minutes, and can't be told to stop.
 fn find(text: &str, folder: &Path, mut each: impl FnMut(String) -> bool) -> Result<(), HRESULT> {
     type Set = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
     type GetItem = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
@@ -287,7 +314,7 @@ fn find(text: &str, folder: &Path, mut each: impl FnMut(String) -> bool) -> Resu
     ) -> HRESULT;
     type Next = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> HRESULT;
     type GetName = unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT;
-    let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let path = wide_path(folder);
     let path = if path.len() > 1 {
         path.as_ptr()
     } else {
@@ -332,12 +359,10 @@ fn find(text: &str, folder: &Path, mut each: impl FnMut(String) -> bool) -> Resu
             // IShellItem::GetDisplayName. It fails for what isn't a file, such as a mail.
             let name: GetName = method(found.0, 5);
             let mut text: PWSTR = null_mut();
-            if name(found.0, SIGDN_FILESYSPATH, &mut text) < 0 || text.is_null() {
+            name(found.0, SIGDN_FILESYSPATH, &mut text);
+            let Some(path) = take_text(text) else {
                 continue;
-            }
-            let length = (0..).take_while(|&i| *text.add(i) != 0).count();
-            let path = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
-            CoTaskMemFree(text.cast());
+            };
             if !each(path) {
                 return Ok(());
             }

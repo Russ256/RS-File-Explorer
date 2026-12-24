@@ -12,15 +12,13 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
-use windows_sys::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-};
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
 
-use crate::dnd::{method, release};
+use crate::com::{Com, get, method, take_text, wide_path};
 use crate::fs_model;
 use crate::jump_list;
 use crate::recycle;
@@ -52,29 +50,18 @@ pub struct QuickLink {
     pub icon: i32,
 }
 
-/// An IShellItem2, released when dropped.
-struct Item(*mut c_void);
-
-impl Drop for Item {
-    fn drop(&mut self) {
-        unsafe { release(self.0) };
-    }
-}
+/// An IShellItem2.
+struct Item(Com);
 
 impl Item {
     /// IShellItem::GetDisplayName
     fn text(&self, kind: SIGDN) -> Option<String> {
         unsafe {
             let get: unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT =
-                method(self.0, 5);
+                method(self.0.0, 5);
             let mut text: PWSTR = null_mut();
-            if get(self.0, kind, &mut text) < 0 || text.is_null() {
-                return None;
-            }
-            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-            let result = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-            CoTaskMemFree(text.cast());
-            Some(result)
+            get(self.0.0, kind, &mut text);
+            take_text(text)
         }
     }
 
@@ -83,9 +70,9 @@ impl Item {
         unsafe {
             // IShellItem::GetAttributes
             let get: unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> HRESULT =
-                method(self.0, 6);
+                method(self.0.0, 6);
             let mut found = 0;
-            get(self.0, SFGAO_FOLDER | SFGAO_STREAM, &mut found) >= 0
+            get(self.0.0, SFGAO_FOLDER | SFGAO_STREAM, &mut found) >= 0
                 && found & (SFGAO_FOLDER | SFGAO_STREAM) == SFGAO_FOLDER
         }
     }
@@ -97,16 +84,16 @@ impl Item {
                 *mut c_void,
                 *const PROPERTYKEY,
                 *mut BOOL,
-            ) -> HRESULT = method(self.0, 19);
+            ) -> HRESULT = method(self.0.0, 19);
             let mut pinned = 0;
-            get(self.0, &IS_PINNED, &mut pinned) >= 0 && pinned != 0
+            get(self.0.0, &IS_PINNED, &mut pinned) >= 0 && pinned != 0
         }
     }
 
     fn with_id_list<T>(&self, f: impl FnOnce(*mut ITEMIDLIST) -> T) -> Option<T> {
         let mut pidl: *mut ITEMIDLIST = null_mut();
         unsafe {
-            if SHGetIDListFromObject(self.0, &mut pidl) < 0 || pidl.is_null() {
+            if SHGetIDListFromObject(self.0.0, &mut pidl) < 0 || pidl.is_null() {
                 return None;
             }
             let result = f(pidl);
@@ -146,11 +133,11 @@ impl Item {
 /// Goes through what is pinned in one of the two shell folders, until `f` returns false.
 fn for_each_pinned(folder: PCWSTR, mut f: impl FnMut(&Item) -> bool) {
     unsafe {
-        let mut parent: *mut c_void = null_mut();
-        if SHCreateItemFromParsingName(folder, null_mut(), &IID_ISHELLITEM2, &mut parent) < 0 {
+        let Ok(parent) =
+            get(|out| SHCreateItemFromParsingName(folder, null_mut(), &IID_ISHELLITEM2, out))
+        else {
             return;
-        }
-        let parent = Item(parent);
+        };
         // IShellItem::BindToHandler
         let bind: unsafe extern "system" fn(
             *mut c_void,
@@ -159,48 +146,37 @@ fn for_each_pinned(folder: PCWSTR, mut f: impl FnMut(&Item) -> bool) {
             *const GUID,
             *mut *mut c_void,
         ) -> HRESULT = method(parent.0, 3);
-        let mut items: *mut c_void = null_mut();
-        if bind(
-            parent.0,
-            null_mut(),
-            &BHID_EnumItems,
-            &IID_IENUMSHELLITEMS,
-            &mut items,
-        ) < 0
-            || items.is_null()
-        {
+        let Ok(items) = get(|out| {
+            bind(
+                parent.0,
+                null_mut(),
+                &BHID_EnumItems,
+                &IID_IENUMSHELLITEMS,
+                out,
+            )
+        }) else {
             return;
-        }
+        };
         // IEnumShellItems::Next
         let next: unsafe extern "system" fn(
             *mut c_void,
             u32,
             *mut *mut c_void,
             *mut u32,
-        ) -> HRESULT = method(items, 3);
+        ) -> HRESULT = method(items.0, 3);
         loop {
             let mut found: *mut c_void = null_mut();
-            if next(items, 1, &mut found, null_mut()) != S_OK || found.is_null() {
+            if next(items.0, 1, &mut found, null_mut()) != S_OK || found.is_null() {
                 break;
             }
             // It hands out IShellItem: ask for the rest of the interface.
-            let query: unsafe extern "system" fn(
-                *mut c_void,
-                *const GUID,
-                *mut *mut c_void,
-            ) -> HRESULT = method(found, 0);
-            let mut item: *mut c_void = null_mut();
-            let queried = query(found, &IID_ISHELLITEM2, &mut item);
-            release(found);
-            if queried < 0 || item.is_null() {
+            let Ok(item) = Com(found).query(&IID_ISHELLITEM2).map(Item) else {
                 continue;
-            }
-            let item = Item(item);
+            };
             if item.is_pinned() && !f(&item) {
                 break;
             }
         }
-        release(items);
     }
 }
 
@@ -333,26 +309,18 @@ pub fn unpin(owner: HWND, path: &Path) -> bool {
     done || !is_pinned(path)
 }
 
-fn wide_path(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().chain(Some(0)).collect()
-}
-
 /// Asks the shell to send `message` to `window` when Quick access may have changed. Returns
 /// an id for SHChangeNotifyDeregister, or 0.
 pub fn watch(window: HWND, message: u32) -> u32 {
     unsafe {
         // The list is kept in a file in this folder, which is written whoever changes it.
         let mut recent: PWSTR = null_mut();
-        let found = SHGetKnownFolderPath(&FOLDERID_Recent, 0, null_mut(), &mut recent) >= 0;
-        let mut folder: *mut ITEMIDLIST = null_mut();
-        if found {
-            let len = (0..).take_while(|&i| *recent.add(i) != 0).count();
-            let path = String::from_utf16_lossy(std::slice::from_raw_parts(recent, len));
-            let path = PathBuf::from(path).join("AutomaticDestinations");
-            folder = ILCreateFromPathW(wide_path(&path).as_ptr());
-        }
-        CoTaskMemFree(recent.cast());
+        SHGetKnownFolderPath(&FOLDERID_Recent, 0, null_mut(), &mut recent);
+        let Some(recent) = take_text(recent) else {
+            return 0;
+        };
+        let path = PathBuf::from(recent).join("AutomaticDestinations");
+        let folder = ILCreateFromPathW(wide_path(&path).as_ptr());
         if folder.is_null() {
             return 0;
         }

@@ -268,6 +268,24 @@ function Click-Item([string] $name, [switch] $Right) {
     Click-At ($row.Left + 40) ($row.Top + $row.Height / 2) -Right:$Right
 }
 
+# Drags one item in the list onto another, with the rest of what is selected.
+function Drag-Item([string] $name, [string] $onto) {
+    $from, $to = (Find-Item $name), (Find-Item $onto)
+    $x, $y = ($from.Left + 40), ($from.Top + $from.Height / 2)
+    $dx, $dy = ($to.Left + 40 - $x), ($to.Top + $to.Height / 2 - $y)
+    [Native]::SetCursorPos($x, $y) | Out-Null
+    Start-Sleep -Milliseconds 100
+    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    foreach ($step in 1..10) {
+        Start-Sleep -Milliseconds 100
+        [Native]::SetCursorPos($x + $dx * $step / 10, $y + $dy * $step / 10) | Out-Null
+    }
+    Start-Sleep -Milliseconds 300
+    Save-Screen '13-dragging-results'
+    [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 700
+}
+
 # The app draws the words on these buttons itself, so they are found by their place.
 $places = @{ 'New' = 1; 'Sort' = 9; 'View' = 10; 'Search options' = 12; 'Close search' = 13; 'See more' = 15 }
 function Click-Button([string] $name) {
@@ -410,6 +428,18 @@ try {
     Check 'rename' { (Test-Path "$folder\three.txt") -and -not (Test-Path "$folder\two.txt") }
     Send-Keys '^z'
     Check 'undo a rename' { Test-Path "$folder\two.txt" }
+
+    # AltGr+E, which types a letter on many keyboards, is Ctrl+Alt+E to Windows.
+    Click-Item 'two.txt'
+    Send-Keys '{F2}'
+    Send-Keys '^%e'
+    Send-Keys '^a'
+    Send-Keys 'altgr.txt{ENTER}'
+    Check 'AltGr+E while renaming is not Ctrl+E' {
+        (Test-Path "$folder\altgr.txt") -and -not (Test-Path "$folder\two.txt")
+    }
+    Send-Keys '^z'
+    Check 'undo that rename' { Test-Path "$folder\two.txt" }
 
     Set-Content "$folder\outside.txt" 'made by another program'
     Check 'a file made elsewhere appears' { Find-Item 'outside.txt' }
@@ -683,6 +713,24 @@ try {
     }
     Save-Screen '13-search-closed'
 
+    # Results that are in different folders, dragged together.
+    New-Item -ItemType Directory "$folder\drag to" | Out-Null
+    Set-Content "$folder\drag 1.txt" '1'
+    Set-Content "$folder\Alpha\Inner\drag 2.txt" '2'
+    Send-Keys '^f'
+    Send-Keys '"drag"{ENTER}'
+    Check 'a search with quotes' { (Find-Item 'drag to') -and (Find-Item 'drag 1.txt') -and (Find-Item 'drag 2.txt') }
+    Start-Sleep 1
+    Click-Item 'drag 1.txt'
+    Send-Keys '+{DOWN}'
+    Drag-Item 'drag 1.txt' 'drag to'
+    Check 'dragging results moves them from their own folders' {
+        (Test-Path "$folder\drag to\drag 1.txt") -and (Test-Path "$folder\drag to\drag 2.txt") -and
+            -not (Test-Path "$folder\drag 1.txt") -and -not (Test-Path "$folder\Alpha\Inner\drag 2.txt")
+    }
+    Click-Button 'Close search'
+    Remove-Item -Recurse "$folder\drag to"
+
     # The filters of Search options go into the text.
     Send-Keys '^f'
     Send-Keys '*.*{ENTER}'
@@ -849,6 +897,7 @@ try {
     if ($env:GITHUB_STEP_SUMMARY) {
         $table = @('## App tests on Windows', '',
             "$script:passed passed, $script:failed failed", '',
+            "The program is $((Get-Item $Exe).Length) bytes.", '',
             '| Result | Test |', '| --- | --- |') + $script:report
         [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($table -join "`n") + "`n")
     }
@@ -859,5 +908,6 @@ try {
     Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
 }
 
+Write-Host "The program is $((Get-Item $Exe).Length) bytes"
 Write-Host "$script:failed failed"
 exit [int]($script:failed -gt 0)

@@ -1,9 +1,8 @@
 //! The list of choices that drops down from a column heading, to filter the contents pane.
 //!
 //! A small window of its own, holding a list with a tick box per choice and, for dates, a
-//! calendar above it. It has to be, as
-//! a menu would close at the first tick. It keeps no state: it tells its owner what is
-//! ticked, and when to close it.
+//! calendar above it. It has to be, as a menu would close at the first tick. It keeps no
+//! state: it tells its owner what is ticked, and when to close it.
 
 use std::ptr::{null, null_mut};
 
@@ -54,8 +53,9 @@ pub struct Choice {
     pub ticked: bool,
 }
 
-/// Opens the list under `heading`, a rectangle on the screen. `days` is given for a date column, which
-/// gets a calendar, with the days picked in it. The image list is destroyed with the window. The owner destroys the window it returns.
+/// Opens the list under `heading`, a rectangle on the screen. `days` is given for a date column,
+/// which gets a calendar, with the days picked in it. The image list is destroyed with the
+/// window. The owner destroys the window it returns.
 pub fn open(
     owner: HWND,
     font: HFONT,

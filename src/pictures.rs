@@ -6,7 +6,7 @@
 //! pictures of items that were drawn are ever made, and the ones drawn longest ago are
 //! dropped when they take up too much memory.
 //!
-//! windows-sys has no COM interfaces, so the shell's is called by vtable index, as in dnd.rs.
+//! The shell's interface for this is called by vtable index (see `com.rs`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -24,8 +24,9 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows_sys::core::{GUID, HRESULT};
 
-use crate::dnd::{method, release};
+use crate::com::{get, method, wide_path};
 use crate::fs_model::{Entry, premultiply, shrink};
+use crate::win::bitmap_info;
 
 /// Posted to the window when pictures it asked for are ready to be collected.
 pub const WM_PICTURES_READY: u32 = WM_APP + 12;
@@ -204,19 +205,13 @@ impl Pictures {
                 .map_or(0, |p| (p.width * p.height * 4) as usize)
         };
         let mut total: usize = made.values().map(|(picture, _)| bytes(picture)).sum();
-        if total > MEMORY_LIMIT {
-            let mut oldest: Vec<_> = made
-                .iter()
-                .map(|(name, (picture, drawn))| (*drawn, name.clone(), bytes(picture)))
-                .collect();
-            oldest.sort_unstable();
-            for (_, name, size) in oldest {
-                if total <= MEMORY_LIMIT {
-                    break;
-                }
-                made.remove(&name);
-                total -= size;
-            }
+        while total > MEMORY_LIMIT {
+            let pictures = made.iter().filter(|(_, (picture, _))| picture.is_some());
+            let oldest = pictures.min_by_key(|(_, (_, drawn))| *drawn);
+            let Some(name) = oldest.map(|(name, _)| name.clone()) else {
+                break;
+            };
+            total -= made.remove(&name).map_or(0, |(picture, _)| bytes(&picture));
         }
         names
     }
@@ -272,31 +267,19 @@ fn make_pictures(shared: &Shared, window: usize) {
 
 /// An item's thumbnail or icon, no wider or higher than asked for.
 fn make_picture(request: &Request) -> Option<Picture> {
-    use std::os::windows::ffi::OsStrExt;
-    let path: Vec<u16> = request
-        .path
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let path = wide_path(&request.path);
     unsafe {
-        let mut factory: *mut c_void = null_mut();
-        let found = SHCreateItemFromParsingName(
-            path.as_ptr(),
-            null_mut(),
-            &IID_ISHELLITEMIMAGEFACTORY,
-            &mut factory,
-        );
-        if found < 0 || factory.is_null() {
-            return None;
-        }
+        let factory = get(|out| {
+            SHCreateItemFromParsingName(path.as_ptr(), null_mut(), &IID_ISHELLITEMIMAGEFACTORY, out)
+        })
+        .ok()?;
         // IShellItemImageFactory::GetImage
         let get_image: unsafe extern "system" fn(
             *mut c_void,
             SIZE,
             SIIGBF,
             *mut HBITMAP,
-        ) -> HRESULT = method(factory, 3);
+        ) -> HRESULT = method(factory.0, 3);
         let mut bitmap: HBITMAP = null_mut();
         let asked = if request.may_be_transparent {
             request.size.max(SAFE_SIZE)
@@ -314,8 +297,7 @@ fn make_picture(request: &Request) -> Option<Picture> {
         } else {
             SIIGBF_RESIZETOFIT
         };
-        let made = get_image(factory, square, how, &mut bitmap);
-        release(factory);
+        let made = get_image(factory.0, square, how, &mut bitmap);
         if made < 0 || bitmap.is_null() {
             return None;
         }
@@ -335,16 +317,6 @@ unsafe fn finish(bitmap: HBITMAP, size: i32) -> Option<Picture> {
             return None;
         }
         let (mut width, mut height) = (info.bmWidth, info.bmHeight.abs());
-        let layout = |width: i32, height: i32| {
-            let mut layout: BITMAPINFO = std::mem::zeroed();
-            layout.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            layout.bmiHeader.biWidth = width;
-            layout.bmiHeader.biHeight = -height;
-            layout.bmiHeader.biPlanes = 1;
-            layout.bmiHeader.biBitCount = 32;
-            layout.bmiHeader.biCompression = BI_RGB;
-            layout
-        };
         let mut pixels = vec![0u32; (width * height) as usize];
         let dc = GetDC(null_mut());
         let read = GetDIBits(
@@ -353,7 +325,7 @@ unsafe fn finish(bitmap: HBITMAP, size: i32) -> Option<Picture> {
             0,
             height as u32,
             pixels.as_mut_ptr().cast(),
-            &mut layout(width, height),
+            &mut bitmap_info(width, height),
             DIB_RGB_COLORS,
         );
         ReleaseDC(null_mut(), dc);
@@ -368,7 +340,7 @@ unsafe fn finish(bitmap: HBITMAP, size: i32) -> Option<Picture> {
         let mut bits: *mut c_void = null_mut();
         let bitmap = CreateDIBSection(
             null_mut(),
-            &layout(width, height),
+            &bitmap_info(width, height),
             DIB_RGB_COLORS,
             &mut bits,
             null_mut(),

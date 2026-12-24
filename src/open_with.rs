@@ -16,15 +16,14 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HBITMAP};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, WIN32_FIND_DATAW};
-use windows_sys::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, STGM_READ,
-};
+use windows_sys::Win32::System::Com::STGM_READ;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, HRESULT, PWSTR, w};
 
-use crate::dnd::{self, method, release, wide_path};
+use crate::com::{Com, create, from_wide, get, method, take_text, wide, wide_path};
+use crate::dnd;
 use crate::fs_model;
 
 /// Registered as the "Open With" context menu handler of all files.
@@ -46,28 +45,19 @@ const FIRST_APP: u32 = 1900;
 const STORE: u32 = LAST;
 const STORE_APP: &str = "Microsoft.WindowsStore_8wekyb3d8bbwe!App";
 
-/// A COM object, released when dropped.
-struct Object(*mut c_void);
-
-impl Drop for Object {
-    fn drop(&mut self) {
-        unsafe { release(self.0) };
-    }
-}
-
 /// "Open with" for a file. Must be kept until the menu it is on is closed and its command, if
 /// picked, has been run.
 pub struct OpenWith {
     /// The extension.
-    menu: Object,
+    menu: Com,
     /// The file, as a data object.
-    data: Object,
+    data: Com,
     /// Its extension, with the dot.
     extension: String,
     /// The submenu made here, if the extension gave none, the apps on it, and its icons, which
     /// are made when it opens.
     submenu: Cell<HMENU>,
-    apps: RefCell<Vec<Object>>,
+    apps: RefCell<Vec<Com>>,
     icons: RefCell<Vec<HBITMAP>>,
     icon_size: i32,
 }
@@ -88,36 +78,11 @@ impl OpenWith {
         let (data, file) = if is_shortcut {
             shortcut_target(&file)?
         } else {
-            (
-                Object(dnd::data_object_for(std::slice::from_ref(&file))),
-                file,
-            )
+            (dnd::data_object_for(std::slice::from_ref(&file))?, file)
         };
-        if data.0.is_null() {
-            return None;
-        }
         unsafe {
-            let mut menu = Object(null_mut());
-            CoCreateInstance(
-                &CLSID_OPEN_WITH,
-                null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_ICONTEXTMENU3,
-                &mut menu.0,
-            );
-            if menu.0.is_null() {
-                return None;
-            }
-            let query: unsafe extern "system" fn(
-                *mut c_void,
-                *const GUID,
-                *mut *mut c_void,
-            ) -> HRESULT = method(menu.0, 0);
-            let mut init = Object(null_mut());
-            query(menu.0, &IID_ISHELLEXTINIT, &mut init.0);
-            if init.0.is_null() {
-                return None;
-            }
+            let menu = create(&CLSID_OPEN_WITH, &IID_ICONTEXTMENU3).ok()?;
+            let init = menu.query(&IID_ISHELLEXTINIT).ok()?;
             // IShellExtInit::Initialize
             let initialize: unsafe extern "system" fn(
                 *mut c_void,
@@ -294,34 +259,14 @@ impl OpenWith {
     }
 }
 
-/// The file that a shortcut leads to, as a data object and its path; None if it isn't a file. It goes by
-/// what the shortcut has stored, without looking for the file: Windows would ask whether to
-/// delete a shortcut whose file is gone, and wait for a network that can't be reached.
-fn shortcut_target(shortcut: &Path) -> Option<(Object, PathBuf)> {
+/// The file that a shortcut leads to, as a data object and its path; None if it isn't a file. It
+/// goes by what the shortcut has stored, without looking for the file: Windows would ask whether
+/// to delete a shortcut whose file is gone, and wait for a network that can't be reached.
+fn shortcut_target(shortcut: &Path) -> Option<(Com, PathBuf)> {
     let name = wide_path(shortcut);
-    let mut data = Object(null_mut());
     unsafe {
-        let mut link = Object(null_mut());
-        CoCreateInstance(
-            &CLSID_SHELL_LINK,
-            null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &IID_ISHELLLINKW,
-            &mut link.0,
-        );
-        if link.0.is_null() {
-            return None;
-        }
-        let query: unsafe extern "system" fn(
-            *mut c_void,
-            *const GUID,
-            *mut *mut c_void,
-        ) -> HRESULT = method(link.0, 0);
-        let mut file = Object(null_mut());
-        query(link.0, &IID_IPERSISTFILE, &mut file.0);
-        if file.0.is_null() {
-            return None;
-        }
+        let link = create(&CLSID_SHELL_LINK, &IID_ISHELLLINKW).ok()?;
+        let file = link.query(&IID_IPERSISTFILE).ok()?;
         // IPersistFile::Load
         let load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> HRESULT =
             method(file.0, 5);
@@ -353,20 +298,13 @@ fn shortcut_target(shortcut: &Path) -> Option<(Object, PathBuf)> {
         let folder = ILClone(target);
         ILRemoveLastID(folder);
         let child = ILFindLastID(target) as *const ITEMIDLIST;
-        SHCreateDataObject(
-            folder,
-            1,
-            &child,
-            null_mut(),
-            &dnd::IID_IDATAOBJECT,
-            &mut data.0,
-        );
+        let data = get(|out| {
+            SHCreateDataObject(folder, 1, &child, null_mut(), &dnd::IID_IDATAOBJECT, out)
+        });
         // The data object keeps copies of the IDs.
         ILFree(folder);
         ILFree(target);
-        let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-        let path = PathBuf::from(String::from_utf16_lossy(&path[..len]));
-        Some((data, path))
+        Some((data.ok()?, PathBuf::from(from_wide(&path))))
     }
 }
 
@@ -429,26 +367,23 @@ fn association(extension: &str, what: ASSOCSTR) -> Option<String> {
             &mut len,
         )
     };
-    let len = text.iter().position(|&c| c == 0)?;
-    (result == S_OK && len > 0).then(|| String::from_utf16_lossy(&text[..len]))
+    let text = from_wide(&text);
+    (result == S_OK && !text.is_empty()).then_some(text)
 }
 
 /// The apps that Windows recommends for a type of file, as IAssocHandlers.
-fn recommended_apps(extension: &str) -> Vec<Object> {
+fn recommended_apps(extension: &str) -> Vec<Com> {
     let mut apps = Vec::new();
     if extension.is_empty() {
         return apps;
     }
     unsafe {
-        let mut list = Object(null_mut());
-        SHAssocEnumHandlers(
-            wide(extension).as_ptr(),
-            ASSOC_FILTER_RECOMMENDED,
-            &mut list.0,
-        );
-        if list.0.is_null() {
+        let extension = wide(extension);
+        let Ok(list) =
+            get(|out| SHAssocEnumHandlers(extension.as_ptr(), ASSOC_FILTER_RECOMMENDED, out))
+        else {
             return apps;
-        }
+        };
         // IEnumAssocHandlers::Next
         let next: unsafe extern "system" fn(
             *mut c_void,
@@ -457,7 +392,7 @@ fn recommended_apps(extension: &str) -> Vec<Object> {
             *mut u32,
         ) -> HRESULT = method(list.0, 3);
         loop {
-            let mut app = Object(null_mut());
+            let mut app = Com(null_mut());
             let mut count = 0;
             if next(list.0, 1, &mut app.0, &mut count) != S_OK || app.0.is_null() {
                 return apps;
@@ -468,23 +403,18 @@ fn recommended_apps(extension: &str) -> Vec<Object> {
 }
 
 /// One of the texts of an IAssocHandler, by the index of the method that gives it.
-fn handler_text(app: &Object, index: usize) -> Option<String> {
+fn handler_text(app: &Com, index: usize) -> Option<String> {
     unsafe {
         let get: unsafe extern "system" fn(*mut c_void, *mut PWSTR) -> HRESULT =
             method(app.0, index);
         let mut text: PWSTR = null_mut();
-        if get(app.0, &mut text) < 0 || text.is_null() {
-            return None;
-        }
-        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-        let result = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-        CoTaskMemFree(text.cast());
-        Some(result)
+        get(app.0, &mut text);
+        take_text(text)
     }
 }
 
 /// An app's icon. Its name is the path of its program or, for one from the Store, its id.
-fn app_icon(app: &Object, size: i32) -> Option<HBITMAP> {
+fn app_icon(app: &Com, size: i32) -> Option<HBITMAP> {
     // IAssocHandler::GetName
     let name = handler_text(app, 3)?;
     if name.contains('\\') {
@@ -497,16 +427,11 @@ fn app_icon(app: &Object, size: i32) -> Option<HBITMAP> {
 /// The icon of anything the shell has a name for. The caller deletes it.
 fn icon_of(name: &str, size: i32, how: SIIGBF) -> Option<HBITMAP> {
     unsafe {
-        let mut item = Object(null_mut());
-        SHCreateItemFromParsingName(
-            wide(name).as_ptr(),
-            null_mut(),
-            &IID_ISHELLITEMIMAGEFACTORY,
-            &mut item.0,
-        );
-        if item.0.is_null() {
-            return None;
-        }
+        let name = wide(name);
+        let item = get(|out| {
+            SHCreateItemFromParsingName(name.as_ptr(), null_mut(), &IID_ISHELLITEMIMAGEFACTORY, out)
+        })
+        .ok()?;
         // IShellItemImageFactory::GetImage
         let get_image: unsafe extern "system" fn(
             *mut c_void,
@@ -529,8 +454,4 @@ fn icon_of(name: &str, size: i32, how: SIIGBF) -> Option<HBITMAP> {
         }
         Some(icon)
     }
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(Some(0)).collect()
 }

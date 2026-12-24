@@ -504,6 +504,17 @@ pub fn attribute_letters(attributes: u32) -> String {
 }
 
 fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
+    // Most names are plain letters, which are much faster to compare as bytes. The rest, from
+    // the first character that isn't, goes the long way.
+    let ascii = |(x, y): &(u8, u8)| x.is_ascii() && y.is_ascii();
+    let mut plain = 0;
+    for (x, y) in a.bytes().zip(b.bytes()).take_while(ascii) {
+        match x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase()) {
+            Ordering::Equal => plain += 1,
+            order => return order,
+        }
+    }
+    let (a, b) = (&a[plain..], &b[plain..]);
     a.chars()
         .flat_map(char::to_lowercase)
         .cmp(b.chars().flat_map(char::to_lowercase))
@@ -515,7 +526,8 @@ pub fn sort_entries<'k>(
     entries: &mut [Entry],
     by: Column,
     ascending: bool,
-    type_name: impl Fn(&Entry) -> &'k str,
+    // Not `impl Fn`, which would put the code that sorts in the program once for each caller.
+    type_name: &dyn Fn(&Entry) -> &'k str,
 ) {
     entries.sort_by(|a, b| {
         let column = match by {
@@ -793,15 +805,19 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
     /// Brings items that are already sorted together by their groups in a column. Within a
     /// group they stay in the order they were in.
     pub fn sort_groups(&self, entries: &mut Vec<Entry>, column: Column, ascending: bool) {
-        let mut items: Vec<(Group, Entry)> = std::mem::take(entries)
-            .into_iter()
-            .map(|entry| (self.group(&entry, column), entry))
-            .collect();
-        items.sort_by(|(a, _), (b, _)| {
+        let mut members: HashMap<Group, Vec<Entry>> = HashMap::new();
+        for entry in entries.drain(..) {
+            let group = self.group(&entry, column);
+            members.entry(group).or_default().push(entry);
+        }
+        let mut groups: Vec<Group> = members.keys().cloned().collect();
+        sort_group_list(&mut groups, &|a, b| {
             let order = a.cmp_in(b, column);
             if ascending { order } else { order.reverse() }
         });
-        entries.extend(items.into_iter().map(|(_, entry)| entry));
+        for group in groups {
+            entries.extend(members.remove(&group).into_iter().flatten());
+        }
     }
 
     /// Where the groups are in items sorted by `sort_groups`.
@@ -832,13 +848,18 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
         let mut groups: HashSet<Group> = entries.map(|e| self.group(e, column)).collect();
         groups.extend(filters.ticked(column).iter().cloned());
         let mut groups: Vec<Group> = groups.into_iter().collect();
-        groups.sort_by(|a, b| {
+        sort_group_list(&mut groups, &|a, b| {
             a.rank
                 .cmp(&b.rank)
                 .then_with(|| cmp_ignore_case(&a.label, &b.label))
         });
         groups
     }
+}
+
+/// One function for both orders, so that the code that sorts is in the program only once.
+fn sort_group_list(groups: &mut [Group], order: &dyn Fn(&Group, &Group) -> Ordering) {
+    groups.sort_by(order);
 }
 
 fn name_group(name: &str) -> Group {
@@ -1155,7 +1176,7 @@ pub fn read_folder(
         let entry = read_entry(name, meta, || item.path(), show_hidden);
         entries.extend(entry.filter(|entry| entry.is_dir || !folders_only));
     }
-    sort_entries(&mut entries, Column::Name, true, |_| "");
+    sort_entries(&mut entries, Column::Name, true, &|_| "");
     entries.shrink_to_fit();
     Ok(entries)
 }
@@ -1247,22 +1268,19 @@ pub fn format_bytes(bytes: u64) -> String {
         return format!("{bytes} bytes");
     }
     let units = ["KB", "MB", "GB", "TB", "PB"];
-    let mut value = bytes as f64 / 1024.0;
+    let mut size = 1024;
     let mut unit = 0;
-    while value >= 1000.0 && unit + 1 < units.len() {
-        value /= 1024.0;
+    while bytes / size >= 1000 && unit + 1 < units.len() {
+        size *= 1024;
         unit += 1;
     }
-    let decimals: i32 = if value < 10.0 {
-        2
-    } else if value < 100.0 {
-        1
-    } else {
-        0
-    };
-    let scale = 10f64.powi(decimals);
-    let cut = (value * scale).floor() / scale;
-    format!("{cut:.prec$} {}", units[unit], prec = decimals as usize)
+    let (whole, rest, unit) = (bytes / size, bytes % size, units[unit]);
+    // In whole numbers, as the code that writes fractions would add 12 KB to the program.
+    match whole {
+        0..10 => format!("{whole}.{:02} {unit}", rest * 100 / size),
+        10..100 => format!("{whole}.{} {unit}", rest * 10 / size),
+        _ => format!("{whole} {unit}"),
+    }
 }
 
 /// The status bar's two texts: how many items the folder holds, and how many are selected
@@ -1675,13 +1693,22 @@ pub fn up_from(folder: &Path) -> Option<PathBuf> {
     folder.parent().map(Path::to_path_buf)
 }
 
-/// A path as one command-line argument, quoted for Windows' rules (as Rust's own argument
-/// parsing reads them): a trailing backslash, as in "C:\\", is doubled so it doesn't
-/// escape the closing quote.
-pub fn command_line_arg(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let trailing = text.len() - text.trim_end_matches('\\').len();
-    format!("\"{}{}\"", text, "\\".repeat(trailing))
+/// Text, such as a path, as one command-line argument, quoted for Windows' rules (as Rust's own
+/// argument parsing reads them): a quote gets a backslash before it, and backslashes before a
+/// quote, or at the end as in "C:\\", are doubled so they don't escape it.
+pub fn command_line_arg(text: &str) -> String {
+    let mut arg = String::from("\"");
+    let mut backslashes = 0;
+    for c in text.chars() {
+        if c == '"' {
+            arg.push_str(&"\\".repeat(backslashes + 1));
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        arg.push(c);
+    }
+    arg.push_str(&"\\".repeat(backslashes));
+    arg.push('"');
+    arg
 }
 
 /// The text Explorer's "Copy as path" puts on the clipboard: each path in double quotes,
@@ -1788,6 +1815,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn names_compare_without_case() {
+        assert_eq!(cmp_ignore_case("Readme", "rEADME"), Ordering::Equal);
+        assert_eq!(cmp_ignore_case("a", "B"), Ordering::Less);
+        assert_eq!(cmp_ignore_case("_", "A"), Ordering::Less);
+        assert_eq!(cmp_ignore_case("file", "File 2"), Ordering::Less);
+        assert_eq!(cmp_ignore_case("CAFÉ 2", "café 1"), Ordering::Greater);
+        assert_eq!(cmp_ignore_case("cafz", "café"), Ordering::Less);
+        assert_eq!(cmp_ignore_case("É", "e"), Ordering::Greater);
+    }
+
+    #[test]
     fn search_results_go_by_their_paths() {
         let entry = |name: &str| Entry {
             name: name.into(),
@@ -1808,7 +1846,7 @@ mod tests {
         // By name whatever folder they are in, or by folder.
         let mut found = ["C:\\b\\1.txt", "C:\\a\\3.txt", "C:\\a\\2.txt"].map(entry);
         let mut sorted = |by| {
-            sort_entries(&mut found, by, true, |_| "");
+            sort_entries(&mut found, by, true, &|_| "");
             found.each_ref().map(|e| e.file_name().to_owned()).concat()
         };
         assert_eq!(sorted(Column::Name), "1.txt2.txt3.txt");
@@ -2163,6 +2201,8 @@ mod tests {
         assert_eq!(format_bytes(12_900_000), "12.3 MB");
         assert_eq!(format_bytes(1_000 * 1024), "0.97 MB");
         assert_eq!(format_bytes(500 * 1024 * 1024 * 1024), "500 GB");
+        assert_eq!(format_bytes(10 * 1024 * 1024 + 50 * 1024), "10.0 MB");
+        assert_eq!(format_bytes(u64::MAX), "16383 PB");
         assert_eq!(
             status_texts(1, 0, None),
             ("1 item".to_owned(), String::new())
@@ -2219,17 +2259,17 @@ mod tests {
             }
         };
 
-        sort_entries(&mut items, Column::Name, true, type_of);
+        sort_entries(&mut items, Column::Name, true, &type_of);
         assert_eq!(names(&items), ["apps", "Zed", "a.png", "b.txt", "C.txt"]);
-        sort_entries(&mut items, Column::Name, false, type_of);
+        sort_entries(&mut items, Column::Name, false, &type_of);
         assert_eq!(names(&items), ["Zed", "apps", "C.txt", "b.txt", "a.png"]);
-        sort_entries(&mut items, Column::Size, true, type_of);
+        sort_entries(&mut items, Column::Size, true, &type_of);
         assert_eq!(names(&items), ["apps", "Zed", "a.png", "C.txt", "b.txt"]);
-        sort_entries(&mut items, Column::Modified, false, type_of);
+        sort_entries(&mut items, Column::Modified, false, &type_of);
         assert_eq!(names(&items), ["apps", "Zed", "a.png", "b.txt", "C.txt"]);
-        sort_entries(&mut items, Column::Type, true, type_of);
+        sort_entries(&mut items, Column::Type, true, &type_of);
         assert_eq!(names(&items), ["apps", "Zed", "a.png", "b.txt", "C.txt"]);
-        sort_entries(&mut items, Column::Type, false, type_of);
+        sort_entries(&mut items, Column::Type, false, &type_of);
         assert_eq!(names(&items), ["apps", "Zed", "b.txt", "C.txt", "a.png"]);
     }
 
@@ -2250,7 +2290,7 @@ mod tests {
             item.attributes = attributes;
         }
         let mut sorted = |by| {
-            sort_entries(&mut items, by, true, |_| "");
+            sort_entries(&mut items, by, true, &|_| "");
             names(&items).join(" ")
         };
         assert_eq!(sorted(Column::Created), "a.zip c.png b.TXT");
@@ -2472,12 +2512,13 @@ mod tests {
 
     #[test]
     fn paths_are_quoted_for_the_command_line() {
-        assert_eq!(
-            command_line_arg(Path::new("C:\\My Files")),
-            "\"C:\\My Files\""
-        );
+        assert_eq!(command_line_arg("C:\\My Files"), "\"C:\\My Files\"");
         // "C:\" would end in \" and swallow the quote, so the backslash is doubled.
-        assert_eq!(command_line_arg(Path::new("C:\\")), "\"C:\\\\\"");
+        assert_eq!(command_line_arg("C:\\"), "\"C:\\\\\"");
+        // Quotes can be typed in a search.
+        assert_eq!(command_line_arg(r#""a b" c"#), r#""\"a b\" c""#);
+        assert_eq!(command_line_arg(r#"a\"b\c"#), r#""a\\\"b\c""#);
+        assert_eq!(command_line_arg(""), "\"\"");
     }
 
     #[test]
