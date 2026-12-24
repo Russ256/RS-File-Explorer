@@ -14,6 +14,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -37,8 +38,8 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F2, VK_F4,
-    VK_F5, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_F2, VK_F4, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -47,8 +48,8 @@ use windows_sys::core::{GUID, PCWSTR, w};
 use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
-    self, Column, Columns, DropAction, Entry, Filters, Group, GroupRun, Grouping, History,
-    PinChoice, View,
+    self, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group, GroupColumns, GroupRun,
+    Grouping, History, PinChoice, View,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -151,6 +152,11 @@ const GROUP_ARROW_SPACE: f32 = 21.0;
 /// How far in the items under a group's heading are, except in the details view.
 const GROUP_INDENT: f32 = 14.0;
 const GROUP_ARROW: f32 = 10.5;
+/// In the list view, where groups are in columns: how far down the items start, and how far
+/// from the left and top of its group a heading's text has its space.
+const COLUMNS_TOP: f32 = 30.0;
+const COLUMN_HEADING_LEFT: f32 = 6.0;
+const COLUMN_HEADING_TOP: f32 = 3.0;
 /// The dark blue of Explorer's group headings.
 const GROUP_COLOR: COLORREF = 0x0087_321E;
 /// Space around the parts of an item in those two views.
@@ -289,8 +295,9 @@ struct CrumbBox {
 /// Where a group's heading was clicked.
 #[derive(Clone, Copy)]
 enum HeadingClick {
-    /// On the arrow. The list isn't told, as it would select the group.
-    Arrow,
+    /// Where all there is to do was done, so the list isn't told: on the arrow, as it would
+    /// select the group, or on a heading in the list view, which it doesn't know of.
+    Done,
     /// Elsewhere. The list is told that it was at this distance from the left, on the label,
     /// as it still has an arrow of its own at the right, which isn't drawn.
     Label(i32),
@@ -2423,6 +2430,7 @@ impl App {
         self.fit_names();
         self.groups.show(runs, same_folder);
         send(self.list, LVM_SETITEMCOUNT, count, 0);
+        self.arrange_columns(true);
         self.scroll_to_top();
         unsafe { InvalidateRect(self.list, null(), 1) };
         *self.crumbs.borrow_mut() = build_crumbs(&self.current.borrow());
@@ -2613,6 +2621,7 @@ impl App {
             count,
             (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize,
         );
+        self.arrange_columns(true);
 
         // The list keeps its selection by position, so it is only wrong if items moved.
         let states = selected
@@ -3352,7 +3361,11 @@ impl App {
 
     /// Groups the contents by a column, in ascending or descending order, or not at all.
     fn set_group_by(&self, group_by: Option<(Column, bool)>) {
-        if self.group_by.replace(group_by) != group_by {
+        let old = self.group_by.replace(group_by);
+        if old != group_by {
+            if self.view.get() == View::List && old.is_some() != group_by.is_some() {
+                self.show_view();
+            }
             self.order_changed();
             self.scroll_to_top();
         }
@@ -3375,9 +3388,10 @@ impl App {
             usize::MAX,
             &none as *const _ as isize,
         );
-        if self.groups.shown() || !runs.is_empty() {
+        if self.groups.any() || !runs.is_empty() {
             self.groups.show(runs, true);
             send(self.list, LVM_SETITEMCOUNT, count, LVSICF_NOSCROLL as isize);
+            self.arrange_columns(true);
         }
         unsafe { InvalidateRect(self.list, null(), 1) };
     }
@@ -3662,6 +3676,10 @@ impl App {
 
     /// The first item that isn't scrolled out of sight, of `count`.
     fn first_in_sight(&self, count: usize) -> usize {
+        if self.groups.in_columns() {
+            let first = (0..count).find(|&i| self.item_rect(i as i32, LVIR_BOUNDS).right > 0);
+            return first.unwrap_or(0);
+        }
         if self.view.get() == View::List {
             return send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
         }
@@ -3711,11 +3729,15 @@ impl App {
             View::Content => (0, blank_icons),
             _ => (blank_icons, self.row_icons.get()),
         };
+        let columns = view == View::List && self.group_by.get().is_some();
+        let columns = self.groups.use_columns(columns);
         let mode = match view {
             View::ExtraLargeIcons | View::LargeIcons | View::MediumIcons | View::Tiles => {
                 LV_VIEW_ICON
             }
             View::SmallIcons => LV_VIEW_SMALLICON,
+            // The control has no groups in its own list view.
+            View::List if columns => LV_VIEW_SMALLICON,
             View::List => LV_VIEW_LIST,
             View::Details | View::Content => LV_VIEW_DETAILS,
         };
@@ -3728,6 +3750,8 @@ impl App {
             } else {
                 style & !no_headings
             };
+            // Which groups in columns turn off.
+            let style = style | LVS_AUTOARRANGE as isize;
             SetWindowLongPtrW(self.list, GWL_STYLE, style);
         }
         send(self.list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, large);
@@ -3769,6 +3793,7 @@ impl App {
         }
         self.name_width.set(0);
         self.fit_names();
+        self.arrange_columns(true);
         send(self.list, WM_SETREDRAW, 1, 0);
         // The scroll bars and headings may have come or gone too.
         let everything = RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN;
@@ -3820,6 +3845,121 @@ impl App {
         (width != rc.right).then_some(rc.right)
     }
 
+    /// In the list view, puts each group in columns of its own, side by side, as Explorer does.
+    /// If the items aren't new (`moved`), only when that changes anything.
+    fn arrange_columns(&self, moved: bool) {
+        if !self.groups.in_columns() {
+            return;
+        }
+        let entries = self.entries.borrow().len();
+        let mut runs = self.group_runs(&self.entries.borrow());
+        // The drives aren't in groups.
+        let headings = !runs.is_empty();
+        if !headings {
+            runs.push(GroupRun {
+                label: String::new(),
+                start: 0,
+                count: entries,
+            });
+        }
+        let widths: Vec<i32> = runs
+            .iter()
+            .map(|run| {
+                let text = text_width(self.fonts.get().text, wide(&run.label).as_ptr());
+                text + self.px(COLUMN_HEADING_LEFT + ITEM_PAD)
+            })
+            .collect();
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        let scroll_bar = unsafe {
+            GetClientRect(self.list, &mut client);
+            GetSystemMetricsForDpi(SM_CYHSCROLL, dpi(self.scale.get()))
+        };
+        let style = unsafe { GetWindowLongPtrW(self.list, GWL_STYLE) };
+        // So that it doesn't depend on whether there is one now.
+        if style & WS_HSCROLL as isize != 0 {
+            client.bottom += scroll_bar;
+        }
+        let sizes = ColumnSizes {
+            item: self.name_width.get(),
+            row: self.list_row(),
+            column_gap: self.px(10.0),
+            group_gap: self.px(1.0),
+            top: if headings { self.px(COLUMNS_TOP) } else { 0 },
+            width: client.right,
+            height: client.bottom,
+            scroll_bar,
+        };
+        let columns = GroupColumns::new(&runs, &widths, sizes);
+        self.groups.arrange(columns, entries, moved);
+    }
+
+    /// Draws the headings of groups in columns. They have no arrows, as in Explorer.
+    fn paint_column_headings(&self, dc: HDC) {
+        let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        unsafe {
+            let saved = SaveDC(dc);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, group_color());
+            SelectObject(dc, self.fonts.get().text);
+            for (label, mut place) in self.groups.column_headings() {
+                if RectVisible(dc, &place) != 0 {
+                    place.left += self.px(COLUMN_HEADING_LEFT);
+                    place.top += self.px(COLUMN_HEADING_TOP);
+                    DrawTextW(dc, wide(&label).as_ptr(), -1, &mut place, format);
+                }
+            }
+            RestoreDC(dc, saved);
+        }
+    }
+
+    /// Selects a run of items and nothing else, or also what was selected if `add`.
+    fn select_run(&self, items: Range<usize>, add: bool) {
+        if !add {
+            self.select_none();
+        }
+        for index in items {
+            self.mark_selected(index, true);
+        }
+    }
+
+    /// Moves through groups in columns with the keyboard. The control goes by where items are,
+    /// and would stop at the bottom of a column. Returns whether the key was one for this.
+    fn move_in_columns(&self, key: u16) -> bool {
+        let count = self.entries.borrow().len();
+        let held = |key: u16| unsafe { GetKeyState(key.into()) < 0 };
+        if !self.groups.in_columns() || count == 0 || held(VK_MENU) {
+            return false;
+        }
+        let focused = send(
+            self.list,
+            LVM_GETNEXTITEM,
+            usize::MAX,
+            LVNI_FOCUSED as isize,
+        );
+        let focused = usize::try_from(focused).ok();
+        let to = match key {
+            VK_UP => focused.map_or(0, |index| index.saturating_sub(1)),
+            VK_DOWN => focused.map_or(0, |index| (index + 1).min(count - 1)),
+            VK_HOME => 0,
+            VK_END => count - 1,
+            _ => return false,
+        };
+        if held(VK_SHIFT) {
+            let mark = send(self.list, LVM_GETSELECTIONMARK, 0, 0);
+            let from = usize::try_from(mark).map_or(to, |mark| mark.min(count - 1));
+            self.select_run(from.min(to)..from.max(to) + 1, held(VK_CONTROL));
+        } else if !held(VK_CONTROL) {
+            self.select_run(to..to + 1, false);
+            send(self.list, LVM_SETSELECTIONMARK, 0, to as isize);
+        }
+        let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+        item.state = LVIS_FOCUSED;
+        item.stateMask = LVIS_FOCUSED;
+        send(self.list, LVM_SETITEMSTATE, to, &item as *const _ as isize);
+        self.groups.ensure_visible(to);
+        true
+    }
+
     /// In the list and small icons views, makes the columns wide enough for the longest
     /// name, which a virtual list can't work out for itself.
     fn fit_names(&self) {
@@ -3845,7 +3985,7 @@ impl App {
             return;
         }
         send(self.list, LVM_SETCOLUMNWIDTH, 0, width as isize);
-        if self.view.get() == View::SmallIcons {
+        if self.view.get() == View::SmallIcons || self.groups.in_columns() {
             // That only set how wide the items are. This sets how far apart, but only when
             // it comes second. It leaves their height alone.
             let spacing = self.list_row() << 16 | width;
@@ -4048,12 +4188,6 @@ impl App {
         let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
         unsafe {
             let saved = SaveDC(dc);
-            // Other colours are in use if the background isn't white, as with a contrast theme.
-            let color = if GetSysColor(COLOR_WINDOW) == 0x00FF_FFFF {
-                GROUP_COLOR
-            } else {
-                GetSysColor(COLOR_WINDOWTEXT)
-            };
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
             let mut place = rect;
@@ -4062,7 +4196,7 @@ impl App {
             DrawTextW(dc, arrow, -1, &mut place, format | DT_CENTER);
             place.left = place.right;
             place.right = rect.right - self.px(ITEM_PAD);
-            SetTextColor(dc, color);
+            SetTextColor(dc, group_color());
             SelectObject(dc, self.fonts.get().text);
             let format = format | DT_LEFT | DT_END_ELLIPSIS;
             DrawTextW(dc, wide(&label).as_ptr(), -1, &mut place, format);
@@ -4075,6 +4209,13 @@ impl App {
     /// opens the group.
     fn press_heading(&self, x: i32, y: i32) {
         self.heading_click.set(None);
+        if let Some(items) = self.groups.under_column_heading(x, y) {
+            self.heading_click.set(Some(HeadingClick::Done));
+            unsafe { SetFocus(self.list) };
+            let add = unsafe { GetKeyState(VK_CONTROL.into()) < 0 };
+            self.select_run(items, add);
+            return;
+        }
         if !self.groups.shown() || self.view.get() == View::List {
             return;
         }
@@ -4083,7 +4224,7 @@ impl App {
         };
         let label = self.groups.heading_rect(id).left + self.px(GROUP_ARROW_SPACE);
         if x < label {
-            self.heading_click.set(Some(HeadingClick::Arrow));
+            self.heading_click.set(Some(HeadingClick::Done));
             unsafe { SetFocus(self.list) };
             self.groups.toggle(id);
         } else {
@@ -5805,6 +5946,11 @@ impl App {
                     return Some(CDRF_DODEFAULT as isize);
                 }
                 Some(match draw.dwDrawStage {
+                    CDDS_PREPAINT if self.groups.in_columns() => CDRF_NOTIFYPOSTPAINT,
+                    CDDS_POSTPAINT if self.groups.in_columns() => {
+                        self.paint_column_headings(draw.hdc);
+                        CDRF_DODEFAULT
+                    }
                     CDDS_PREPAINT if view.picture_size().is_some() => CDRF_NOTIFYITEMDRAW,
                     CDDS_ITEMPREPAINT if matches!(view, View::Tiles | View::Content) => {
                         self.paint_item(draw);
@@ -6157,12 +6303,20 @@ unsafe extern "system" fn list_proc(
                 app.heading_click.get()
             });
             match click {
-                Some(HeadingClick::Arrow) => return 0,
+                Some(HeadingClick::Done) => return 0,
                 Some(HeadingClick::Label(x)) => {
                     lparam = (lparam & !0xFFFF) | x as u16 as isize;
                 }
                 None => {}
             }
+        }
+        if msg == WM_KEYDOWN
+            && APP.with(|cell| {
+                let app = cell.get();
+                app.is_some_and(|app| app.move_in_columns(wparam as u16))
+            })
+        {
+            return 0;
         }
         // The rows are as wide as the list in the content view, so it never needs to scroll
         // sideways, but it may think so for a moment while its size changes.
@@ -6177,7 +6331,12 @@ unsafe extern "system" fn list_proc(
         let result = DefSubclassProc(list, msg, wparam, lparam);
         // Also sent when a scroll bar comes or goes.
         if msg == WM_SIZE {
-            APP.with(|cell| cell.get().map(App::fit_content));
+            APP.with(|cell| {
+                if let Some(app) = cell.get() {
+                    app.fit_content();
+                    app.arrange_columns(false);
+                }
+            });
         }
         result
     }
@@ -6982,6 +7141,18 @@ impl Drop for MenuIcons {
     fn drop(&mut self) {
         for &bitmap in &self.bitmaps {
             unsafe { DeleteObject(bitmap) };
+        }
+    }
+}
+
+/// The colour of group headings: Explorer's, unless other colours are in use, as with a
+/// contrast theme.
+fn group_color() -> COLORREF {
+    unsafe {
+        if GetSysColor(COLOR_WINDOW) == 0x00FF_FFFF {
+            GROUP_COLOR
+        } else {
+            GetSysColor(COLOR_WINDOWTEXT)
         }
     }
 }

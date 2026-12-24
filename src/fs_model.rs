@@ -529,6 +529,93 @@ impl GroupRun {
     }
 }
 
+/// The sizes that groups in columns are laid out by, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnSizes {
+    /// How wide an item is.
+    pub item: i32,
+    /// From the top of one item to the next.
+    pub row: i32,
+    /// Between columns of the same group, and between groups.
+    pub column_gap: i32,
+    pub group_gap: i32,
+    /// How far down the first item of a group is, below the heading.
+    pub top: i32,
+    /// The size of the pane, and how much of its height a scroll bar takes if one is needed.
+    pub width: i32,
+    pub height: i32,
+    pub scroll_bar: i32,
+}
+
+/// Groups side by side, each with its items in columns under its heading, as the list view
+/// has them. Places are from the top left of the first group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupColumns {
+    sizes: ColumnSizes,
+    /// How many items a column holds.
+    rows: usize,
+    /// The first item of each group, and the group's left and right.
+    groups: Vec<(usize, i32, i32)>,
+}
+
+impl GroupColumns {
+    /// Lays out groups. `headings` is how wide the heading of each has to be.
+    pub fn new(runs: &[GroupRun], headings: &[i32], sizes: ColumnSizes) -> GroupColumns {
+        let fit = |height: i32| {
+            let rows = ((height - sizes.top) / sizes.row.max(1)).max(1) as usize;
+            let mut left = 0;
+            let mut groups = Vec::with_capacity(runs.len());
+            for (run, &heading) in runs.iter().zip(headings) {
+                let columns = run.count.div_ceil(rows).max(1) as i32;
+                let items = columns * (sizes.item + sizes.column_gap) - sizes.column_gap;
+                let right = left + items.max(heading);
+                groups.push((run.start, left, right));
+                left = right + sizes.group_gap;
+            }
+            GroupColumns {
+                sizes,
+                rows,
+                groups,
+            }
+        };
+        let whole = fit(sizes.height);
+        match whole.groups.last() {
+            Some(&(_, _, right)) if right > sizes.width => fit(sizes.height - sizes.scroll_bar),
+            _ => whole,
+        }
+    }
+
+    /// The left and top of an item.
+    pub fn place(&self, index: usize) -> (i32, i32) {
+        let after = self.groups.partition_point(|&(start, ..)| start <= index);
+        let Some(&(start, left, _)) = after.checked_sub(1).and_then(|i| self.groups.get(i)) else {
+            return (0, 0);
+        };
+        let (column, row) = ((index - start) / self.rows, (index - start) % self.rows);
+        (
+            left + column as i32 * (self.sizes.item + self.sizes.column_gap),
+            self.sizes.top + row as i32 * self.sizes.row,
+        )
+    }
+
+    /// How far down the first items are.
+    pub fn top(&self) -> i32 {
+        self.sizes.top
+    }
+
+    /// The left and right of each group.
+    pub fn spans(&self) -> impl Iterator<Item = (i32, i32)> {
+        self.groups.iter().map(|&(_, left, right)| (left, right))
+    }
+
+    /// The group whose heading is at a point.
+    pub fn heading_at(&self, x: i32, y: i32) -> Option<usize> {
+        let mut spans = self.spans();
+        let group = spans.position(|(left, right)| (left..right).contains(&x))?;
+        (0..self.sizes.top).contains(&y).then_some(group)
+    }
+}
+
 /// The first and last of the days picked in a date column's calendar, counted from
 /// 1 January 1601.
 pub type Days = (i64, i64);
@@ -1903,6 +1990,52 @@ mod tests {
             labels(Column::Extension, &filters),
             [".log", ".md", ".txt", "Unspecified"]
         );
+    }
+
+    #[test]
+    fn groups_are_laid_out_in_columns() {
+        let run = |start, count| GroupRun {
+            label: String::new(),
+            start,
+            count,
+        };
+        let runs = [run(0, 5), run(5, 1), run(6, 2)];
+        let sizes = ColumnSizes {
+            item: 100,
+            row: 20,
+            column_gap: 10,
+            group_gap: 1,
+            top: 30,
+            width: 500,
+            height: 95,
+            scroll_bar: 17,
+        };
+        // Three rows fit. The second group is as wide as its heading.
+        let layout = GroupColumns::new(&runs, &[50, 120, 50], sizes);
+        let spans: Vec<_> = layout.spans().collect();
+        assert_eq!(spans, [(0, 210), (211, 331), (332, 432)]);
+        let places: Vec<_> = (0..8).map(|index| layout.place(index)).collect();
+        assert_eq!(places[..4], [(0, 30), (0, 50), (0, 70), (110, 30)]);
+        assert_eq!(places[4..], [(110, 50), (211, 30), (332, 30), (332, 50)]);
+        assert_eq!(layout.heading_at(209, 29), Some(0));
+        assert_eq!(layout.heading_at(210, 29), None);
+        assert_eq!(layout.heading_at(332, 0), Some(2));
+        assert_eq!(layout.heading_at(332, 30), None);
+
+        // A scroll bar takes the room of the third row.
+        let narrow = ColumnSizes {
+            width: 431,
+            ..sizes
+        };
+        let layout = GroupColumns::new(&runs, &[50, 120, 50], narrow);
+        assert_eq!(layout.place(2), (110, 30));
+        assert_eq!(layout.place(7), (442, 50));
+
+        // There is always a row, even where none fits.
+        let low = ColumnSizes { height: 5, ..sizes };
+        let layout = GroupColumns::new(&runs, &[0; 3], low);
+        assert_eq!(layout.place(1), (110, 30));
+        assert_eq!(GroupColumns::new(&[], &[], sizes).place(3), (0, 0));
     }
 
     #[test]

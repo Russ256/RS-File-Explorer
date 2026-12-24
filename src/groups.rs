@@ -4,19 +4,26 @@
 //! ours is virtual. Explorer's is too, and gets its groups through two interfaces of the
 //! control that are in no header file: IListView, which the control hands out, and
 //! IOwnerDataCallback, which we implement so that it can ask which items are in a group.
-//! If the control doesn't have them, the items are still in the order of their groups.
+//! The control has no groups in its list view. There the window lays them out itself, in
+//! columns (`fs_model::GroupColumns`), and draws their headings: the control is then in its
+//! small icons view, without groups, and asks the same IOwnerDataCallback where each item is.
+//! If the control doesn't have the interfaces, the items are still in the order of their groups.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::ops::Range;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GWL_STYLE, GetWindowLongPtrW, SendMessageW, SetWindowLongPtrW,
+};
 use windows_sys::core::{GUID, HRESULT};
 
 use crate::dnd::{IID_IUNKNOWN, method, same_guid};
-use crate::fs_model::GroupRun;
+use crate::fs_model::{GroupColumns, GroupRun};
 
 /// Asks the list control for one of its interfaces.
 const LVM_QUERYINTERFACE: u32 = LVM_FIRST + 189;
@@ -32,6 +39,8 @@ pub struct Groups {
     /// The control's IListView, or null if it has none. Kept until the app exits.
     view: Cell<*mut c_void>,
     callback: &'static Callback,
+    /// Whether the groups are in columns that the window lays out.
+    in_columns: Cell<bool>,
 }
 
 impl Groups {
@@ -40,6 +49,7 @@ impl Groups {
         let callback: &'static Callback = Box::leak(Box::new(Callback {
             vtable: &CALLBACK_VTABLE,
             runs: RefCell::new(Vec::new()),
+            columns: RefCell::new(None),
         }));
         let mut view: *mut c_void = null_mut();
         unsafe {
@@ -61,18 +71,103 @@ impl Groups {
             list,
             view: Cell::new(view),
             callback,
+            in_columns: Cell::new(false),
         }
     }
 
     /// Whether the list has groups now.
-    pub fn shown(&self) -> bool {
+    pub fn any(&self) -> bool {
         !self.callback.runs.borrow().is_empty()
+    }
+
+    /// Whether the control is showing the list's groups itself.
+    pub fn shown(&self) -> bool {
+        self.any() && !self.in_columns()
+    }
+
+    /// Whether the groups are in columns that the window lays out.
+    pub fn in_columns(&self) -> bool {
+        self.in_columns.get()
+    }
+
+    /// Starts or stops having the groups in columns, and returns whether they are, as the
+    /// control may not be able to. The control's view must be set afterwards.
+    pub fn use_columns(&self, wanted: bool) -> bool {
+        let wanted = wanted && !self.view.get().is_null();
+        if self.in_columns.replace(wanted) != wanted {
+            if !wanted {
+                self.callback.columns.replace(None);
+            }
+            self.send(LVM_ENABLEGROUPVIEW, self.shown() as usize, 0);
+        }
+        wanted
+    }
+
+    /// Puts the items, of which there are `count`, where `columns` has them. If not `moved`,
+    /// only if that is somewhere else than before.
+    pub fn arrange(&self, columns: GroupColumns, count: usize, moved: bool) {
+        let same = self.callback.columns.borrow().as_ref() == Some(&columns);
+        if same && !moved {
+            return;
+        }
+        self.callback.columns.replace(Some(columns));
+        // It asks for the places only once an item was put somewhere by hand, and not at all
+        // while it arranges them itself.
+        unsafe {
+            let style = GetWindowLongPtrW(self.list, GWL_STYLE);
+            if style & LVS_AUTOARRANGE as isize != 0 {
+                SetWindowLongPtrW(self.list, GWL_STYLE, style & !(LVS_AUTOARRANGE as isize));
+            }
+        }
+        // The last too, so that it knows how far the items go.
+        let first = (count > 0).then_some(0);
+        for index in count.checked_sub(1).into_iter().chain(first) {
+            let (x, y) = self.callback.place(index as i32).unwrap_or_default();
+            let place = POINT { x, y };
+            self.send(LVM_SETITEMPOSITION32, index, &place as *const _ as isize);
+        }
+        unsafe { InvalidateRect(self.list, null(), 1) };
+    }
+
+    /// The headings of the groups in columns, and where they are in the list now.
+    pub fn column_headings(&self) -> Vec<(String, RECT)> {
+        let origin = self.origin();
+        let runs = self.callback.runs.borrow();
+        let columns = self.callback.columns.borrow();
+        let Some(columns) = columns.as_ref() else {
+            return Vec::new();
+        };
+        let place = |(left, right)| RECT {
+            left: left - origin.x,
+            top: -origin.y,
+            right: right - origin.x,
+            bottom: columns.top() - origin.y,
+        };
+        let labels = runs.iter().map(|run| run.label.clone());
+        labels.zip(columns.spans().map(place)).collect()
+    }
+
+    /// The items of the group whose heading is at a point in the list, when the groups are in
+    /// columns.
+    pub fn under_column_heading(&self, x: i32, y: i32) -> Option<Range<usize>> {
+        let origin = self.origin();
+        let columns = self.callback.columns.borrow();
+        let group = columns.as_ref()?.heading_at(x + origin.x, y + origin.y)?;
+        let runs = self.callback.runs.borrow();
+        runs.get(group).map(|run| run.start..run.end())
+    }
+
+    /// How far the list is scrolled, in the views with icons.
+    fn origin(&self) -> POINT {
+        let mut origin = POINT { x: 0, y: 0 };
+        self.send(LVM_GETORIGIN, 0, &mut origin as *mut _ as isize);
+        origin
     }
 
     /// Puts the list's items in these groups, or in none. Those that were collapsed stay so
     /// if `keep_collapsed`. The list's item count must be set afterwards.
     pub fn show(&self, runs: Vec<GroupRun>, keep_collapsed: bool) {
-        if self.view.get().is_null() || (runs.is_empty() && !self.shown()) {
+        if self.view.get().is_null() || (runs.is_empty() && !self.any()) {
             return;
         }
         let collapsed = if keep_collapsed {
@@ -101,7 +196,7 @@ impl Groups {
             // -1 puts it after the others.
             self.send(LVM_INSERTGROUP, usize::MAX, &group as *const _ as isize);
         }
-        if !runs.is_empty() {
+        if self.shown() {
             self.send(LVM_ENABLEGROUPVIEW, 1, 0);
         }
     }
@@ -174,10 +269,10 @@ impl Groups {
 
     /// The items, of `count`, that aren't in a collapsed group. Those have no place.
     pub fn open_items(&self, count: usize) -> Vec<usize> {
-        let runs = self.callback.runs.borrow().clone();
-        if runs.is_empty() {
+        if !self.shown() {
             return (0..count).collect();
         }
+        let runs = self.callback.runs.borrow().clone();
         runs.iter()
             .enumerate()
             .filter(|&(id, _)| !self.is_collapsed(id))
@@ -185,8 +280,11 @@ impl Groups {
             .collect()
     }
 
-    /// Whether an item is in a collapsed group.
+    /// Whether an item is in a collapsed group. Groups in columns are all open.
     pub fn is_hidden(&self, index: usize) -> bool {
+        if !self.shown() {
+            return false;
+        }
         let group = self.callback.group_of(index as i32);
         group.is_some_and(|id| self.is_collapsed(id as usize))
     }
@@ -237,9 +335,16 @@ impl Groups {
 struct Callback {
     vtable: &'static CallbackVtable,
     runs: RefCell<Vec<GroupRun>>,
+    /// Where the items are, if the groups are in columns.
+    columns: RefCell<Option<GroupColumns>>,
 }
 
 impl Callback {
+    fn place(&self, index: i32) -> Option<(i32, i32)> {
+        let index = usize::try_from(index).ok()?;
+        self.columns.borrow().as_ref().map(|c| c.place(index))
+    }
+
     fn group_of(&self, index: i32) -> Option<i32> {
         let index = usize::try_from(index).ok()?;
         let group = self.runs.borrow().partition_point(|run| run.end() <= index);
@@ -297,21 +402,31 @@ unsafe extern "system" fn count_ref(_this: *const Callback) -> u32 {
     1
 }
 
-// Items can't be put anywhere by hand.
+/// Where an item is, in the views with icons, if it isn't for the control to say.
 unsafe extern "system" fn get_item_position(
-    _this: *const Callback,
-    _index: i32,
-    _position: *mut POINT,
+    this: *const Callback,
+    index: i32,
+    position: *mut POINT,
 ) -> HRESULT {
-    E_NOTIMPL
+    match unsafe { (*this).place(index) } {
+        Some((x, y)) => {
+            unsafe { *position = POINT { x, y } };
+            S_OK
+        }
+        None => E_NOTIMPL,
+    }
 }
 
+// Items can't be put anywhere by hand, but `Groups::arrange` needs the control to think so.
 unsafe extern "system" fn set_item_position(
-    _this: *const Callback,
-    _index: i32,
+    this: *const Callback,
+    index: i32,
     _position: POINT,
 ) -> HRESULT {
-    E_NOTIMPL
+    match unsafe { (*this).place(index) } {
+        Some(_) => S_OK,
+        None => E_NOTIMPL,
+    }
 }
 
 /// Answers one of the control's questions.
