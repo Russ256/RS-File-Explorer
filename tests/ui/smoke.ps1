@@ -1360,8 +1360,15 @@ try {
         if (-not $tile) { throw "$name is not on the Home page" }
         Click-At ($tile.Left + 60) ($tile.Top + $tile.Height / 2) -Right:$Right
     }
+    # Off the tiles: a tooltip is a window of its own, which Refresh takes for the app's.
+    function Leave-Tile {
+        [Native]::SetCursorPos(5, 5) | Out-Null
+        Start-Sleep 1
+    }
     Click-Tile 'Documents'
+    Start-Sleep 1
     Save-Screen '20-home-tile-selected'
+    Leave-Tile
     Send-Keys '{ENTER}'
     Check 'a tile opens its folder' { $app.Refresh(); $app.MainWindowTitle -like '*Documents - *' }
     Check 'without the tiles' { -not [Native]::Tiles($app.MainWindowHandle) }
@@ -1375,6 +1382,7 @@ try {
     Click-Tile 'Downloads' -Right
     Check-MenuIcons 'a tile on Home'
     Send-Keys '{ESC}'
+    Leave-Tile
 
     Click-Item 'one.txt'
     Send-Keys '{F2}'

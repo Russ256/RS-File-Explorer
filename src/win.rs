@@ -7630,6 +7630,15 @@ impl App {
                 }
                 Some(0)
             }
+            // Without this the tooltip would only repeat the name.
+            (ID_TILES, LVN_GETINFOTIPW) => {
+                let tip = unsafe { &*(hdr as *const NMLVGETINFOTIPW) };
+                if let Some(link) = self.quick_links.borrow().get(tip.iItem as usize) {
+                    let path = link.path.to_string_lossy();
+                    unsafe { write_text(tip.pszText, tip.cchTextMax, &path) };
+                }
+                Some(0)
+            }
             (ID_TILES, LVN_ITEMACTIVATE) => {
                 let index = unsafe { (*(hdr as *const NMITEMACTIVATE)).iItem };
                 if index >= 0 && self.options.get().own_window {
@@ -9172,7 +9181,7 @@ pub fn run() {
         // The modern Explorer look for both panes.
         SetWindowTheme(list, w!("Explorer"), null());
         SetWindowTheme(tiles, w!("Explorer"), null());
-        let tiles_ex = (LVS_EX_DOUBLEBUFFER | LVS_EX_HIDELABELS) as usize;
+        let tiles_ex = (LVS_EX_DOUBLEBUFFER | LVS_EX_HIDELABELS | LVS_EX_INFOTIP) as usize;
         let set_ex = LVM_SETEXTENDEDLISTVIEWSTYLE;
         SendMessageW(tiles, set_ex, tiles_ex, tiles_ex as isize);
         for tree in [tree, quick] {
