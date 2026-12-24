@@ -402,6 +402,17 @@ function Pick-Options([string[]] $names, [string] $shot) {
     Send-Keys '{ENTER}'
 }
 
+# Whether the test picture, which is all orange red, is seen in the large icons view.
+function Test-Thumbnail {
+    $item = Find-Item 'picture.png'
+    if (-not $item) { return $false }
+    $dot = New-Object System.Drawing.Bitmap 1, 1
+    $canvas = [System.Drawing.Graphics]::FromImage($dot)
+    $canvas.CopyFromScreen($item.Left + $item.Width / 2, $item.Top + 50, 0, 0, $dot.Size)
+    $color = $dot.GetPixel(0, 0)
+    $color.R -gt 200 -and $color.G -lt 120 -and $color.B -lt 60
+}
+
 # The names shown in the File Explorer window that is open.
 function Get-ExplorerNames {
     $all = [System.Windows.Automation.Condition]::TrueCondition
@@ -476,6 +487,8 @@ $fullPathBefore = Get-Setting 'FullPath' 'CabinetState'
 foreach ($name in $settings) { Set-Setting $name $null }
 Set-Setting 'FullPath' $null 'CabinetState'
 Set-Setting 'HideFileExt' 0
+# Windows Server shows no thumbnails unless it is told to.
+Set-Setting 'IconsOnly' 0
 
 $app = $null
 try {
@@ -544,7 +557,7 @@ try {
     Send-Keys '{ESC}'
 
     Send-Keys '^+2'
-    Start-Sleep 3
+    Check 'photos have thumbnails' { Test-Thumbnail }
     Save-Screen '4-large-icons'
     Send-Keys '^+6'
 
@@ -1057,9 +1070,10 @@ try {
     Start-Sleep 1
     Send-Keys '^+2'
     Start-Sleep 2
+    Check 'photos have icons when thumbnails are turned off' { (Find-Item 'picture.png') -and -not (Test-Thumbnail) }
     Save-Screen '17-icons-only'
     Set-Setting 'IconsOnly' 0
-    Start-Sleep 3
+    Check 'and thumbnails again when they are turned on' { Test-Thumbnail }
     Save-Screen '17-thumbnails-again'
     Send-Keys '^+7'
     Start-Sleep 2
