@@ -1125,7 +1125,113 @@ try {
     Send-Keys '{ESC}'
     Check 'Indexing Options closes' { $null -eq [Native]::MessageText('Indexing Options') }
     Click-Button 'Close search'
-    Remove-Item "$folder\inside.txt"
+
+    # The Search tab of Folder Options, whose settings are Windows' own too.
+    $boxes = @{
+        Index = "&Don't use the index when searching in file folders for system files (searches might take longer)"
+        System = 'Include s&ystem directories'
+        Archives = 'Include &compressed files (ZIP, CAB...)'
+        Contents = 'Always &search file names and contents (this might take several minutes)'
+    }
+    function Get-Boxes { "$('Index', 'System', 'Archives', 'Contents' | ForEach-Object { [Native]::OptionButton($boxes[$_])[3] })" }
+    New-Item -ItemType Directory "$folder\packing\In zebraword" | Out-Null
+    Set-Content "$folder\packing\In zebraword\zebraword packed.txt" 'packed'
+    Set-Content "$folder\packing\zebraword run.bat" '@echo ran'
+    Compress-Archive "$folder\packing\*" "$folder\pack.zip"
+    Remove-Item -Recurse "$folder\packing"
+    Set-Content "$folder\pack.zip" -Stream 'Zone.Identifier' "[ZoneTransfer]`r`nZoneId=3"
+    Set-Content "$folder\zebraword plain.txt" 'plain'
+    Send-Keys '^f'
+    Send-Keys 'zebraword{ENTER}'
+    Check 'a search is not of what is in ZIP files' {
+        (Find-Item 'zebraword plain.txt') -and -not (Find-Item 'zebraword packed.txt')
+    }
+    Open-Options 'Search'
+    Check 'the Search tab starts with what Windows has' { (Get-Boxes) -eq '0 1 0 0' }
+    Save-Screen '13-options-search'
+    Click-OptionButton $boxes.Archives
+    Send-Keys '{ENTER}'
+    Check 'ticking compressed files searches again, in them too' {
+        (Find-Item 'zebraword packed.txt') -and (Find-Item 'In zebraword') -and (Find-Item 'zebraword plain.txt')
+    }
+    Check 'only that setting was written' {
+        (Get-Setting 'ArchivedFiles' 'Search\Preferences') -eq 1 -and
+            $null -eq (Get-Setting 'WholeFileSystem' 'Search\Preferences')
+    }
+    Start-Sleep 1
+    Save-Screen '13-search-in-zip'
+    Click-Item 'zebraword run.bat' -Right
+    Check 'a script in a ZIP file has no Run as administrator' {
+        (Find-MenuItem 'Open') -and -not (Find-MenuItem 'Run as administrator')
+    }
+    Send-Keys '{ESC}'
+    Click-Item 'zebraword packed.txt' -Right
+    Check 'what is in a ZIP file can be opened' { Find-MenuItem 'Open' }
+    Check 'but not deleted, renamed or cut' {
+        -not (Find-MenuItem 'Delete') -and -not (Find-MenuItem 'Rename') -and -not (Find-MenuItem 'Cut')
+    }
+    Save-Screen '13-search-in-zip-menu'
+    Click-Menu 'Properties'
+    Start-Sleep 2
+    Save-Screen '13-search-in-zip-properties'
+    Send-Keys '{ESC}'
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    Click-Item 'zebraword packed.txt'
+    Send-Keys '{ENTER}'
+    $opened = { Get-Process | Where-Object { $_.Id -ne $app.Id -and $_.MainWindowTitle -like '*zebraword packed*' } }
+    Check 'Enter opens it with its app' $opened
+    Start-Sleep 1
+    Save-Screen '13-search-in-zip-opened'
+    & $opened | Stop-Process
+    $unpacked = @(Get-ChildItem -Recurse -File "$env:TEMP\RS File Explorer")
+    Check 'it was unpacked for that, marked as from the internet like the ZIP file' {
+        $unpacked.Count -eq 1 -and $unpacked[0].IsReadOnly -and (Get-Content $unpacked[0].FullName) -eq 'packed' -and
+            (Get-Content $unpacked[0].FullName -Stream 'Zone.Identifier') -contains 'ZoneId=3'
+    }
+    Remove-Item -Recurse -Force "$env:TEMP\RS File Explorer"
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    Click-Item 'In zebraword'
+    Send-Keys '{ENTER}'
+    $shown = { (New-Object -ComObject Shell.Application).Windows() | Where-Object LocationName -eq 'In zebraword' }
+    Check 'Explorer shows a folder in a ZIP file' $shown
+    Start-Sleep 1
+    Save-Screen '13-search-in-zip-folder'
+    & $shown | ForEach-Object { $_.Quit() }
+    Start-Sleep 1
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    Click-Item 'zebraword packed.txt' -Right
+    Click-Menu 'Open file location'
+    Check 'Open file location goes to the ZIP file' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'rsfe-test-*' -and (Find-Item 'pack.zip')
+    }
+    Send-Keys '%{LEFT}'
+    Check 'Back searches again' { Find-Item 'zebraword packed.txt' }
+    Open-Options 'Search'
+    Check 'the Search tab remembers it' { (Get-Boxes) -eq '0 1 1 0' }
+    Click-OptionButton $boxes.Archives
+    Click-OptionButton $boxes.Contents
+    Click-OptionButton $boxes.System
+    Click-OptionButton $boxes.Index
+    Send-Keys '{ENTER}'
+    Check 'ticking names and contents looks inside files' {
+        (Find-Item 'inside.txt') -and -not (Find-Item 'zebraword packed.txt')
+    }
+    Check 'all four are the settings Explorer has' {
+        (Get-Setting 'WholeFileSystem' 'Search\Preferences') -eq 1 -and
+            (Get-Setting 'SystemFolders' 'Search\Preferences') -eq 0 -and
+            (Get-Setting 'ArchivedFiles' 'Search\Preferences') -eq 0 -and
+            (Get-Setting 'SearchOnly' 'Search\PrimaryProperties\UnindexedLocations') -eq 0
+    }
+    Open-Options 'Search'
+    Check 'and are ticked so' { (Get-Boxes) -eq '1 0 0 1' }
+    foreach ($box in 'Contents', 'System', 'Index') { Click-OptionButton $boxes[$box] }
+    Send-Keys '{ENTER}'
+    Check 'without them only names are searched' {
+        (Find-Item 'zebraword plain.txt') -and -not (Find-Item 'inside.txt')
+    }
+    Click-Button 'Close search'
+    Remove-Item "$folder\inside.txt", "$folder\pack.zip", "$folder\zebraword plain.txt"
 
     # A long search is a process of its own, which stops when the search is left.
     $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)

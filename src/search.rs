@@ -32,6 +32,8 @@ use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
 
 use crate::com::{Com, check, create, get, get_text, method, wide, wide_path};
 use crate::fs_model::{self, Entry, HiddenItems};
+use crate::options;
+use crate::quick::{IID_ISHELLITEM2, SFGAO_FOLDER, SFGAO_STREAM};
 
 /// The argument that makes the app search instead of opening a window. What to search for and
 /// the folder come after it.
@@ -85,21 +87,22 @@ impl Running {
         std::thread::spawn(move || {
             let mut count = 0;
             let mut end = None;
-            for path in BufReader::new(output).lines() {
+            for line in BufReader::new(output).lines() {
                 // Nobody is waiting for it any more.
                 if Arc::strong_count(&for_thread) == 1 {
                     break;
                 }
-                let Ok(path) = path.map(PathBuf::from) else {
+                let Ok(line) = line else {
                     break;
                 };
                 // The index can have items that are gone, and ones that aren't to be shown.
                 // Drives, Linux distributions and the folder itself aren't in the folder.
-                let Some(entry) = fs_model::read_found(&path, hidden_items) else {
+                let Some(entry) = fs_model::read_found_line(&line, hidden_items) else {
                     continue;
                 };
+                let path = Path::new(&entry.name);
                 let is_distribution =
-                    fs_model::linux_path(&path).is_some_and(|(_, names)| names.len() < 2);
+                    fs_model::linux_path(path).is_some_and(|(_, names)| names.len() < 2);
                 if path == folder || fs_model::is_drive_root(&entry.name) || is_distribution {
                     continue;
                 }
@@ -220,7 +223,7 @@ pub fn run(text: &str, folder: &Path, subfolders: bool) -> ! {
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
     }
     let mut output = std::io::stdout();
-    let each = |path| writeln!(output, "{path}").is_ok();
+    let each = |line| writeln!(output, "{line}").is_ok();
     let result = if subfolders {
         find(text, folder, each)
     } else {
@@ -251,6 +254,12 @@ const IID_IQUERYPARSER: GUID = GUID::from_u128(0x2ebdee67_3505_43f8_9946_ea44abc
 const IID_ISHELLITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
 const IID_ISHELLITEMARRAY: GUID = GUID::from_u128(0xb63ea76d_1f85_456f_a19c_48159efa858b);
 const IID_IENUMSHELLITEMS: GUID = GUID::from_u128(0x70629033_e363_4a28_a567_0db78006e6d7);
+/// System.Size and System.DateModified.
+const SIZE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+    pid: 12,
+};
+const DATE_MODIFIED: PROPERTYKEY = PROPERTYKEY { pid: 14, ..SIZE };
 /// "This PC", whose path is empty in the app.
 const THIS_PC: PCWSTR = w!("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
 
@@ -306,8 +315,8 @@ fn condition(text: &str) -> Result<Com, HRESULT> {
     }
 }
 
-/// Finds the items in a folder and its subfolders, or in a saved search, and gives their paths
-/// to `each` until it returns false. An indexed folder takes a moment. Windows goes through
+/// Finds the items in a folder and its subfolders, or in a saved search, and gives a line for
+/// each (see `fs_model::read_found_line`) to `each` until it returns false. An indexed folder takes a moment. Windows goes through
 /// others file by file, which can take minutes, and can't be told to stop.
 fn find(text: &str, folder: &Path, mut each: impl FnMut(String) -> bool) -> Result<(), HRESULT> {
     type Set = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
@@ -320,7 +329,7 @@ fn find(text: &str, folder: &Path, mut each: impl FnMut(String) -> bool) -> Resu
         *mut *mut c_void,
     ) -> HRESULT;
     type Next = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> HRESULT;
-    type GetName = unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT;
+    let archives = options::ARCHIVES.is_on();
     let path = wide_path(folder);
     let path = if path.len() > 1 {
         path.as_ptr()
@@ -363,14 +372,48 @@ fn find(text: &str, folder: &Path, mut each: impl FnMut(String) -> bool) -> Resu
                 return Ok(());
             }
             let found = Com(found);
-            // IShellItem::GetDisplayName. It fails for what isn't a file, such as a mail.
-            let name: GetName = method(found.0, 5);
-            let Some(path) = get_text(|text| name(found.0, SIGDN_FILESYSPATH, text)) else {
-                continue;
+            let line = match name(&found, SIGDN_FILESYSPATH) {
+                Some(path) if !archives || Path::new(&path).exists() => Some(path),
+                _ if archives => archived(&found),
+                _ => None,
             };
-            if !each(path) {
+            if line.is_some_and(|line| !each(line)) {
                 return Ok(());
             }
         }
     }
+}
+
+/// One of an item's names. It has no path if it isn't a file, but a mail, say.
+fn name(item: &Com, kind: SIGDN) -> Option<String> {
+    type GetName = unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT;
+    // IShellItem::GetDisplayName
+    get_text(|text| unsafe { method::<GetName>(item.0, 5)(item.0, kind, text) })
+}
+
+/// The line for an item that is inside a ZIP file or the like. None if it is something else.
+fn archived(item: &Com) -> Option<String> {
+    type GetAttributes = unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> HRESULT;
+    type GetTime =
+        unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut FILETIME) -> HRESULT;
+    type GetNumber =
+        unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut u64) -> HRESULT;
+    let path = name(item, SIGDN_DESKTOPABSOLUTEPARSING)?;
+    fs_model::archive_of(Path::new(&path))?;
+    let item = item.query(&IID_ISHELLITEM2).ok()?;
+    let (mut attributes, mut time, mut size) = (0, FILETIME::default(), 0);
+    unsafe {
+        // IShellItem::GetAttributes, and IShellItem2's GetFileTime and GetUInt64. What an item
+        // doesn't have stays 0.
+        let get_attributes: GetAttributes = method(item.0, 6);
+        get_attributes(item.0, SFGAO_FOLDER | SFGAO_STREAM, &mut attributes);
+        let get_time: GetTime = method(item.0, 15);
+        get_time(item.0, &DATE_MODIFIED, &mut time);
+        let get_number: GetNumber = method(item.0, 19);
+        get_number(item.0, &SIZE, &mut size);
+    }
+    // An archive in the archive is both.
+    let is_dir = attributes & (SFGAO_FOLDER | SFGAO_STREAM) == SFGAO_FOLDER;
+    let time = u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    Some(fs_model::archived_line(&path, is_dir, size, time))
 }

@@ -33,7 +33,7 @@ const FOLDERS: PCWSTR = w!("shell:::{3936E9E4-D92C-4EEE-A85A-BC16D5EA0819}");
 /// first, and files pinned as Favorites.
 const HOME: PCWSTR = w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
 
-const IID_ISHELLITEM2: GUID = GUID::from_u128(0x7e9fb0d3_919f_4307_ab2e_9b1860310c93);
+pub const IID_ISHELLITEM2: GUID = GUID::from_u128(0x7e9fb0d3_919f_4307_ab2e_9b1860310c93);
 const IID_IENUMSHELLITEMS: GUID = GUID::from_u128(0x70629033_e363_4a28_a567_0db78006e6d7);
 /// System.Home.IsPinned
 const IS_PINNED: PROPERTYKEY = PROPERTYKEY {
@@ -46,8 +46,8 @@ const DATE_ACCESSED: PROPERTYKEY = PROPERTYKEY {
 };
 /// System.Home.Grouping of a recent file. The folders have 1.
 const RECENT: i32 = 3;
-const SFGAO_STREAM: u32 = 0x0040_0000;
-const SFGAO_FOLDER: u32 = 0x2000_0000;
+pub const SFGAO_STREAM: u32 = 0x0040_0000;
+pub const SFGAO_FOLDER: u32 = 0x2000_0000;
 
 /// A folder or drive in Quick access.
 #[derive(Clone, PartialEq)]

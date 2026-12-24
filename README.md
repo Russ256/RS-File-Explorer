@@ -64,15 +64,17 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Search | Click the search box at the top right (or press Ctrl+F, Ctrl+E or F3), type and press Enter. It is Windows' own search, as in Explorer: a word finds names with a word that starts with it, `*.jpg` or `*part*` match a whole name or any part of it, and filters such as `kind:picture`, `size:>10MB` or `date:last week` work too. It searches the folder being shown and, unless Search options says otherwise, all its subfolders or, from This PC, every drive. In folders that Windows indexes (Settings, Privacy & security, Searching Windows) it takes a moment and also looks inside files. Others it goes through file by file, which can take minutes for a whole drive; what is found shows as it goes. The results can be sorted, filtered, opened, renamed, copied, dragged and deleted like any other items, and have a Folder path column. F5 searches again. The first 50,000 results are shown |
 | Search without the subfolders | Click Search options, which is on the toolbar while there are results, and pick Current folder. It searches again. All subfolders goes back to searching them too |
 | Narrow a search | Click Search options and point at Date modified, Kind or Size, which have the same choices as in Explorer. What is picked is added to the text in the search box (`size:tiny`, say) and it searches again; a dot marks it, and picking another takes its place. To take one away, pick Any date, Any kind or Any size, or delete it from the box and press Enter |
-| Search inside files | Click Search options and tick File contents. Without it, only folders that Windows indexes are searched for what is in the files. Reading every file makes the search slower |
+| Search inside files | Click Search options and tick File contents. Without it, only folders that Windows indexes are searched for what is in the files. Reading every file makes the search slower. It is also on the Search tab of Options, as Always search file names and contents |
 | Search system folders | System files, under Search options, is ticked unless you turn it off. Without it, a search of a whole drive leaves out the folders of Windows and of programs, and is faster |
+| Search inside ZIP files | Click ⋯ on the toolbar, pick Options and then, on the Search tab, tick Include compressed files. What is found in one can be opened, for which a read-only copy is unpacked into Windows' temporary folder, and Open file location selects the ZIP file. To rename, move, copy or delete it, open the ZIP file itself |
+| Choose how to search | The Search tab of Options has the choices of File Explorer's: whether to use the index and, for folders that aren't indexed, whether to include system directories and compressed files and to look inside files. If the results of a search are being shown, changing them searches again |
 | Choose what is indexed | Click Search options and then Change indexed locations, which opens Windows' Indexing Options |
 | Keep the search options | What is picked under Search options, the filters too, is remembered and applies to every later search, also in other windows. The filters are added to what is typed, unless it has its own (`size:huge`, say, for that search only). File contents and System files are Windows' own settings, so changing them here changes them in Explorer too, and the other way round |
 | Stop a search | While it is still searching, click the ✕ in the search box, or press Esc in it. What was found so far stays in the list |
 | Close a search | Click the ✕ in the search box once it has finished or was stopped (or press Esc in the box), or Close search, which is on the toolbar while there are results, or the folder in the address bar or tree, or go back. Back also returns to the results after opening a folder from them, and to an earlier search after a new one |
 | Find where a search result is | Right-click it and pick Open file location: goes to its folder and selects it there |
 | Delete | Right-click and pick Delete, or press the Delete key. Items go to the Recycle Bin |
-| Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options. The Folder Options box has General and View tabs, as in File Explorer. OK applies what was changed and closes the box, Apply leaves it open. Most of them are [shared with File Explorer](#settings-shared-with-file-explorer) |
+| Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options. The Folder Options box has General, View and Search tabs, as in File Explorer. OK applies what was changed and closes the box, Apply leaves it open. Most of them are [shared with File Explorer](#settings-shared-with-file-explorer) |
 | See the app's version | Click ⋯ at the end of the toolbar and pick About |
 | Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
 | Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut |
@@ -130,6 +132,15 @@ The nine settings are:
   blue.
 - **Show hidden files, folders, and drives**, with faded icons.
 - **Show status bar**.
+
+The settings on the Search tab are always File Explorer's too, even while those nine are kept separate,
+as it is Windows' own search that reads them:
+
+- **Don't use the index when searching in file folders for system files**, which goes through the
+  files one by one instead.
+- **Include system directories**, which is System files under Search options.
+- **Include compressed files (ZIP, CAB...)**.
+- **Always search file names and contents**, which is File contents under Search options.
 
 The app's other options are always its own, kept in the registry under
 `HKEY_CURRENT_USER\Software\RS File Explorer`.
