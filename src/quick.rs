@@ -82,7 +82,7 @@ impl Item {
                 *mut c_void,
                 *const PROPERTYKEY,
                 *mut BOOL,
-            ) -> HRESULT = method(self.0.0, 19);
+            ) -> HRESULT = method(self.0.0, 20);
             let mut pinned = 0;
             get(self.0.0, &IS_PINNED, &mut pinned) >= 0 && pinned != 0
         }
