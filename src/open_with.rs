@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Com::STGM_READ;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::core::{GUID, HRESULT, PWSTR, w};
+use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR, w};
 
 use crate::com::{Com, create, from_wide, get, get_text, method, wide, wide_path};
 use crate::dnd;
@@ -326,10 +326,10 @@ pub fn opener(extension: &str) -> Opener {
     }
     let mut names = Vec::new();
     // Apps from the Store are known by their id, and others by their program.
-    if let Some(id) = association(extension, ASSOCSTR_APPID) {
+    if let Some(id) = association(extension, ASSOCSTR_APPID, null()) {
         names.push(format!("shell:AppsFolder\\{id}"));
     }
-    if let Some(program) = association(extension, ASSOCSTR_EXECUTABLE) {
+    if let Some(program) = association(extension, ASSOCSTR_EXECUTABLE, null()) {
         if program.starts_with("%1") {
             return Opener::Itself;
         }
@@ -342,6 +342,13 @@ pub fn opener(extension: &str) -> Opener {
     }
 }
 
+/// Whether Windows can run files with an extension, given with its dot, as administrator. As in
+/// Explorer, that is for the types registered with the command for it: programs, .bat files and
+/// a few others.
+pub fn runs_as_admin(extension: &str) -> bool {
+    association(extension, ASSOCSTR_COMMAND, w!("runas")).is_some()
+}
+
 /// The icon of an app from `opener`. The caller deletes it.
 pub fn opener_icon(names: &[String], size: i32) -> Option<HBITMAP> {
     (names.iter()).find_map(|name| icon_of(name, size, SIIGBF_ICONONLY))
@@ -349,7 +356,9 @@ pub fn opener_icon(names: &[String], size: i32) -> Option<HBITMAP> {
 
 /// Something that Windows knows about the app that opens files with an extension, by default or
 /// by the user's choice.
-fn association(extension: &str, what: ASSOCSTR) -> Option<String> {
+///
+/// `verb` is the registered name of what is done with the file, or null for opening it.
+fn association(extension: &str, what: ASSOCSTR, verb: PCWSTR) -> Option<String> {
     if extension.is_empty() {
         return None;
     }
@@ -362,7 +371,7 @@ fn association(extension: &str, what: ASSOCSTR) -> Option<String> {
             flags,
             what,
             wide(extension).as_ptr(),
-            null(),
+            verb,
             text.as_mut_ptr(),
             &mut len,
         )

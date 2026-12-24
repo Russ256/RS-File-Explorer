@@ -655,6 +655,35 @@ try {
     }
     Send-Keys '{ESC}'
 
+    # Run as administrator. This computer's user is one already, and Windows doesn't ask it.
+    Set-Content "$folder\script.bat" '@echo ran> "%~dp0ran.log"'
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$folder\to-script.lnk")
+    $shortcut.TargetPath = "$folder\script.bat"
+    $shortcut.Save()
+    Check 'the script and its shortcut are listed' { (Find-Item 'script.bat') -and (Find-Item 'to-script.lnk') }
+    foreach ($name in 'one.txt', 'Alpha') {
+        Click-Item $name -Right
+        Check "$name has no Run as administrator" {
+            (Find-MenuItem 'Properties') -and -not (Find-MenuItem 'Run as administrator')
+        }
+        Send-Keys '{ESC}'
+    }
+    Click-Item 'tool.exe' -Right
+    Check 'a program has Run as administrator' { Find-MenuItem 'Run as administrator' }
+    Send-Keys '{ESC}'
+    foreach ($name in 'script.bat', 'to-script.lnk') {
+        Click-Item $name -Right
+        Save-Screen "7-run-as-administrator-$name"
+        Click-Menu 'Run as administrator'
+        Check "Run as administrator runs $name" { Test-Path "$folder\ran.log" }
+        Start-Sleep 1
+        Remove-Item "$folder\ran.log" -ErrorAction SilentlyContinue
+        [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    }
+    # The steps below count what is in the folder.
+    Remove-Item "$folder\script.bat", "$folder\to-script.lnk"
+    Check 'the script and its shortcut are gone' { -not (Find-Item 'script.bat') -and -not (Find-Item 'to-script.lnk') }
+
     # The icons and shortcuts of the right-click menus.
     foreach ($name in 'one.txt', 'picture.png', 'tool.exe', 'Alpha') {
         Click-Item $name -Right
