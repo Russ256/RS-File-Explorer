@@ -16,6 +16,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
@@ -49,6 +50,7 @@ use crate::fs_model::{
     self, Column, Columns, DropAction, Entry, Filters, Group, Grouping, History, PinChoice, View,
 };
 use crate::icons::{self, Icon, Mark};
+use crate::open_with::OpenWith;
 use crate::options::{self, Options};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, QuickLink};
@@ -168,6 +170,7 @@ const WM_QUICK_READ: u32 = WM_APP + 11;
 /// is in pictures.rs.)
 const WM_FIT_CONTENT: u32 = WM_APP + 13;
 
+// The right-click menu's commands. "Open with" has its own, from 1000 up.
 const MENU_OPEN: i32 = 1;
 const MENU_PROPERTIES: i32 = 2;
 const MENU_DELETE: i32 = 3;
@@ -434,6 +437,8 @@ struct App {
     /// Items dragged out of this window, checked again shortly after the drag in case the
     /// app they were dropped on moves them in the background.
     dragged_out: RefCell<Vec<PathBuf>>,
+    /// "Open with" on the right-click menu, while that is open: it is sent the menu's messages.
+    open_with: RefCell<Option<Rc<OpenWith>>>,
     /// The shell's change notifications for the folder being shown and the one holding it
     /// (0 if there are none).
     watches: Cell<[u32; 2]>,
@@ -4889,6 +4894,8 @@ impl App {
         }
         let pin_choice = self.pin_choice(target);
         let is_folder = self.folder_of(target).is_some();
+        let open_with = self.open_with_for(target).map(Rc::new);
+        *self.open_with.borrow_mut() = open_with.clone();
         let command = unsafe {
             let menu = CreatePopupMenu();
             let add_terminal = || {
@@ -4898,6 +4905,9 @@ impl App {
             if !matches!(target, Target::CurrentFolder) {
                 AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, w!("&Open"));
                 SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
+                if let Some(open_with) = &open_with {
+                    open_with.add_to(menu, 1);
+                }
                 if is_this_pc || is_folder {
                     AppendMenuW(
                         menu,
@@ -4964,6 +4974,10 @@ impl App {
                 self.main,
                 null(),
             );
+            if let Some(open_with) = &open_with {
+                open_with.run(self.main, command);
+            }
+            self.open_with.take();
             DestroyMenu(menu);
             command
         };
@@ -4999,6 +5013,25 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// "Open with" for the selected files, when the menu is for them. As in Explorer, there is
+    /// none when a folder is selected too.
+    fn open_with_for(&self, target: Target) -> Option<OpenWith> {
+        // Explorer has no Open for more files than this, and looking them all up takes time.
+        const MOST: usize = 15;
+        let Target::Item(_) = target else {
+            return None;
+        };
+        if send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) as usize > MOST {
+            return None;
+        }
+        let items = self.selected_list_items();
+        if items.iter().any(|&(_, is_dir)| is_dir) {
+            return None;
+        }
+        let files: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
+        OpenWith::new(&files)
     }
 
     // ---- Drag and drop ----
@@ -5577,6 +5610,10 @@ impl App {
             WM_DPICHANGED => {
                 let place = unsafe { *(lparam as *const RECT) };
                 self.rescale((wparam & 0xFFFF) as f32 / 96.0, place);
+            }
+            WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR => {
+                let open_with = self.open_with.borrow().clone();
+                return open_with?.handle(msg, wparam, lparam);
             }
             WM_UPDATE_STATUS => self.update_status(),
             WM_COLUMNS_DRAGGED => self.columns_dragged(),
@@ -6813,6 +6850,7 @@ pub fn run() {
             drop_hover: Cell::new((0, None)),
             drop_scrolled: Cell::new(None),
             dragged_out: RefCell::new(Vec::new()),
+            open_with: RefCell::new(None),
             watches: Cell::new([0; 2]),
             update_waiting: Cell::new(false),
             contents_changed: Cell::new(false),

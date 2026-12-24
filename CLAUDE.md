@@ -19,7 +19,7 @@ On Windows, use the MSVC toolchain (its Windows SDK supplies the resource compil
 
 ### Working from Linux
 
-On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **skip `win.rs`, `dnd.rs`, `filter.rs`, `options.rs`, `pictures.rs` and `quick.rs`**, which are `#[cfg(windows)]`. The unit tests do run, but passing them says nothing about the UI code. Always check that against a Windows target too:
+On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **skip `win.rs`, `dnd.rs`, `filter.rs`, `open_with.rs`, `options.rs`, `pictures.rs` and `quick.rs`**, which are `#[cfg(windows)]`. The unit tests do run, but passing them says nothing about the UI code. Always check that against a Windows target too:
 
 ```
 rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu
@@ -42,6 +42,7 @@ A session that was given a generated branch name, such as `claude/project-thread
 - `dnd.rs` does OLE drag and drop. `windows-sys` has no COM interfaces, so it calls them by vtable index and builds its own `IDropTarget` vtable. It passes events to `win.rs` through a callback.
 - `filter.rs` is the list of tick boxes, with an optional calendar for dates (`Options::calendar`), that drops down from a column heading. It keeps no state, and posts what is ticked to `win.rs`.
 - `quick.rs` reads and changes Windows' own Quick access list, through undocumented shell folders and commands, by vtable index as in `dnd.rs`. The app stores no links itself.
+- `open_with.rs` puts "Open with" on the right-click menu of files. It hosts the shell extension that Explorer uses for it, by vtable index as in `dnd.rs`; `App::handle` passes it the menu's messages while the menu is open.
 - `pictures.rs` makes the thumbnails and big icons on a thread of its own. `Pictures::draw` asks for one that isn't ready, and `WM_PICTURES_READY` says when to draw it.
 - `icons.rs` draws icons for the menus of the View and See more buttons, with View's ticks and dots in front of them (Windows hides its own behind an icon), from lines and boxes, without any Windows code. `MenuIcons` in `win.rs` puts them on the menus, and makes See more's other icons from the icon font.
 - `options.rs` is the Options dialog and its registry storage. The dialog's layout is a resource in `build.rs`, along with the icon and manifest; control ids must match in both files.
