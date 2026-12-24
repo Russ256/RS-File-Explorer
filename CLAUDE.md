@@ -27,7 +27,7 @@ cargo clippy --target x86_64-pc-windows-msvc            # needs no Windows linke
 cargo build --release --target x86_64-pc-windows-gnu    # needs gcc-mingw-w64-x86-64; makes a runnable .exe
 ```
 
-There are no UI tests and no CI workflow in the repository.
+There are no UI tests in the repository, and no workflow that checks pushes or pull requests. `.github/workflows/release.yml` is run by hand to publish a release (see `README.md`); it stamps the version typed in, so `Cargo.toml`'s isn't raised for a release.
 
 ## Branches
 
