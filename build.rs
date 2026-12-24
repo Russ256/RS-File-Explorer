@@ -39,21 +39,19 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 "#;
 
 /// Resource id 2. The styles are WS_POPUP, WS_CAPTION, WS_SYSMENU, DS_MODALFRAME, DS_CENTER
-/// and DS_SHELLFONT, as numbers so that no SDK headers are needed.
+/// and DS_SHELLFONT, as numbers so that no SDK headers are needed. Those of the list, which is
+/// filled in by options.rs, are WS_CHILD, WS_VISIBLE, WS_BORDER, WS_TABSTOP, TVS_FULLROWSELECT
+/// and TVS_SHOWSELALWAYS.
 const OPTIONS_DIALOG: &str = r#"
-2 DIALOGEX 0, 0, 220, 146
+2 DIALOGEX 0, 0, 240, 232
 STYLE 0x80C808C8
 CAPTION "Options"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-    GROUPBOX "Files and folders", -1, 7, 7, 206, 60
-    AUTOCHECKBOX "Show &hidden files and folders", 101, 16, 24, 188, 12
-    AUTOCHECKBOX "Show a &calendar in the filters of date columns", 102, 16, 40, 188, 12
-    GROUPBOX "Window", -1, 7, 71, 206, 46
-    AUTOCHECKBOX "Show the &Quick access panel", 103, 16, 84, 188, 12
-    AUTOCHECKBOX "Show a clicked link's &folder in the tree too", 104, 16, 100, 188, 12
-    DEFPUSHBUTTON "OK", 1, 109, 125, 50, 14
-    PUSHBUTTON "Cancel", 2, 163, 125, 50, 14
+    LTEXT "&Advanced settings:", -1, 7, 7, 226, 10
+    CONTROL "", 100, "SysTreeView32", 0x50811020, 7, 19, 226, 186
+    DEFPUSHBUTTON "OK", 1, 129, 211, 50, 14
+    PUSHBUTTON "Cancel", 2, 183, 211, 50, 14
 END
 "#;
 

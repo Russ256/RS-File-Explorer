@@ -89,6 +89,18 @@ public static class Native {
         return parts.ToArray();
     }
 
+    // The rows of the list in the Options dialog.
+    public static Part[] OptionRows() {
+        List<Part> parts = new List<Part>();
+        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Options");
+        if (box != IntPtr.Zero) AddParts(FindWindowExW(box, IntPtr.Zero, "SysTreeView32", null), parts);
+        return parts.ToArray();
+    }
+
+    public static bool HasStatusBar(IntPtr main) {
+        return IsWindowVisible(FindWindowExW(main, IntPtr.Zero, "msctls_statusbar32", null));
+    }
+
     // The middle of a button of the lower toolbar, counted from 1 with the separators, or null.
     public static int[] Button(IntPtr main, int place) {
         IntPtr bar = IntPtr.Zero;
@@ -343,6 +355,47 @@ function Group-By([string] $column) {
     Click-Menu $column
 }
 
+# File Explorer's own settings, which the app shares.
+$explorerKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer'
+function Get-Setting([string] $name, [string] $key = 'Advanced') {
+    (Get-ItemProperty "$explorerKey\$key" -ErrorAction SilentlyContinue).$name
+}
+function Set-Setting([string] $name, $value, [string] $key = 'Advanced') {
+    if ($null -eq $value) {
+        Remove-ItemProperty "$explorerKey\$key" $name -ErrorAction SilentlyContinue
+    } else {
+        Set-ItemProperty "$explorerKey\$key" $name $value -Type DWord
+    }
+}
+
+# Clicks items of the list in the Options dialog, and then OK.
+function Pick-Options([string[]] $names, [string] $shot) {
+    Click-Button 'See more'
+    Click-Menu 'Options'
+    foreach ($name in $names) {
+        if (-not (Wait-For { [Native]::OptionRows() | Where-Object Name -eq $name })) {
+            Save-Screen 'missing-option'
+            throw "No $name in Options, only: $([Native]::OptionRows().Name -join ', ')"
+        }
+        $row = [Native]::OptionRows() | Where-Object Name -eq $name
+        Click-At ($row.Left + $row.Width / 2) ($row.Top + $row.Height / 2)
+    }
+    if ($shot) { Save-Screen $shot }
+    Send-Keys '{ENTER}'
+}
+
+# The names shown in the File Explorer window that is open.
+function Get-ExplorerNames {
+    $all = [System.Windows.Automation.Condition]::TrueCondition
+    $class = New-Object System.Windows.Automation.PropertyCondition (
+        [System.Windows.Automation.AutomationElement]::ClassNameProperty), 'CabinetWClass'
+    $window = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst('Children', $class)
+    if (-not $window) { return }
+    $window.Current.Name
+    $window.FindAll('Descendants', $all) |
+        Where-Object { $_.Current.ClassName -eq 'UIItem' } | ForEach-Object { $_.Current.Name }
+}
+
 function Send-Keys([string] $keys) {
     [System.Windows.Forms.SendKeys]::SendWait($keys)
     Start-Sleep -Milliseconds 700
@@ -395,6 +448,16 @@ $picture = New-Object System.Drawing.Bitmap 300, 200
 [System.Drawing.Graphics]::FromImage($picture).Clear([System.Drawing.Color]::OrangeRed)
 $picture.Save("$folder\picture.png")
 $picture.Dispose()
+
+# The names of files are looked for with their extensions.
+$settings = 'Hidden', 'ShowSuperHidden', 'HideFileExt', 'HideDrivesWithNoMedia', 'IconsOnly',
+    'ShowEncryptCompressedColor', 'UseCompactMode', 'ShowStatusBar'
+$before = @{}
+foreach ($name in $settings) { $before[$name] = Get-Setting $name }
+$fullPathBefore = Get-Setting 'FullPath' 'CabinetState'
+foreach ($name in $settings) { Set-Setting $name $null }
+Set-Setting 'FullPath' 0 'CabinetState'
+Set-Setting 'HideFileExt' 0
 
 $app = $null
 try {
@@ -884,6 +947,111 @@ try {
     [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
     Start-Sleep 1
 
+    # The settings shared with File Explorer. First changed elsewhere, as Explorer would.
+    Set-Content "$folder\hidden.txt" 'h'
+    (Get-Item "$folder\hidden.txt").Attributes = 'Hidden'
+    Set-Content "$folder\protected.txt" 'p'
+    (Get-Item "$folder\protected.txt" -Force).Attributes = 'Hidden, System'
+    foreach ($name in 'plain.unknowntype', 'library.dll', 'page.html', 'pack.zip', '.gitignore', 'README') {
+        Set-Content "$folder\$name" 'x'
+    }
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$folder\link.lnk")
+    $shortcut.TargetPath = "$folder\one.txt"
+    $shortcut.Save()
+    Set-Content "$folder\squeezed.txt" ('squeezed ' * 5000)
+    compact.exe /c "$folder\squeezed.txt" | Out-Null
+    Check 'the new files are listed too' { (Find-Item 'squeezed.txt') -and (Find-Item 'README') }
+    Check 'hidden files are not' { -not (Find-Item 'hidden.txt') -and -not (Find-Item 'protected.txt') }
+    Set-Setting 'Hidden' 1
+    Check 'showing hidden files in Explorer shows them here' {
+        (Find-Item 'hidden.txt') -and -not (Find-Item 'protected.txt')
+    }
+    Set-Setting 'ShowSuperHidden' 1
+    Check 'and protected ones' { Find-Item 'protected.txt' }
+    Set-Setting 'Hidden' 2
+    Check 'which need both settings' { -not (Find-Item 'hidden.txt') -and -not (Find-Item 'protected.txt') }
+    foreach ($hide in 0, 1) {
+        Set-Setting 'HideFileExt' $hide
+        # Asked from a new process, as Windows remembers the setting in each.
+        $wanted = powershell -NoProfile -Command "(New-Object -ComObject Shell.Application).NameSpace('$folder').Items() | ForEach-Object { `$_.Name }"
+        Check "the names are those Windows gives with HideFileExt $hide" {
+            -not (Compare-Object @($wanted) @([Native]::Rows($app.MainWindowHandle).Name))
+        }
+        Write-Host "      Windows: $(@($wanted | Sort-Object) -join ', ')"
+        Write-Host "      app:     $(@([Native]::Rows($app.MainWindowHandle).Name | Sort-Object) -join ', ')"
+    }
+    Save-Screen '17-extensions-hidden'
+    Click-Item 'one'
+    Send-Keys '{F2}'
+    Send-Keys 'uno{ENTER}'
+    Check 'a rename keeps the hidden extension' {
+        (Test-Path "$folder\uno.txt") -and -not (Test-Path "$folder\uno") -and (Find-Item 'uno')
+    }
+    Send-Keys '^z'
+    Check 'undo that rename too' { (Test-Path "$folder\one.txt") -and (Find-Item 'one') }
+    Set-Setting 'ShowStatusBar' 0
+    Check 'the status bar can be hidden' { -not [Native]::HasStatusBar($app.MainWindowHandle) }
+    Set-Setting 'FullPath' 1 'CabinetState'
+    Check 'the title can have the full path' {
+        $app.Refresh()
+        $app.MainWindowTitle -eq "$folder - RS File Explorer"
+    }
+    Set-Setting 'UseCompactMode' 1
+    Start-Sleep 1
+    Save-Screen '17-compact-no-status-bar'
+
+    # Then changed here, with File Explorer open at the same folder.
+    Start-Process explorer.exe $folder
+    Check 'File Explorer opens' { Get-ExplorerNames | Where-Object { $_ -eq 'one' } }
+    Write-Host "      $(@(Get-ExplorerNames) -join ', ')"
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    Start-Sleep 1
+    Pick-Options -shot '17-options' @(
+        'Hide extensions for known file types', 'Show hidden files, folders, and drives',
+        'Show status bar', 'Decrease space between items (compact view)',
+        'Show encrypted or compressed NTFS files in color', 'Always show icons, never thumbnails')
+    Check 'Options changes the settings Explorer has' {
+        (Get-Setting 'HideFileExt') -eq 0 -and (Get-Setting 'Hidden') -eq 1 -and
+            (Get-Setting 'ShowStatusBar') -eq 1 -and (Get-Setting 'UseCompactMode') -eq 0 -and
+            (Get-Setting 'ShowEncryptCompressedColor') -eq 1 -and (Get-Setting 'IconsOnly') -eq 1
+    }
+    Check 'and leaves the others as they are' {
+        (Get-Setting 'ShowSuperHidden') -eq 1 -and (Get-Setting 'FullPath' 'CabinetState') -eq 1 -and
+            $null -eq (Get-Setting 'HideDrivesWithNoMedia')
+    }
+    Check 'the app follows them' {
+        (Find-Item 'one.txt') -and (Find-Item 'hidden.txt') -and [Native]::HasStatusBar($app.MainWindowHandle)
+    }
+    Save-Screen '17-shared-settings'
+    Check 'and so does the open File Explorer window' {
+        $names = @(Get-ExplorerNames)
+        $names -contains 'one.txt' -and $names -contains 'hidden.txt'
+    }
+    Write-Host "      $(@(Get-ExplorerNames) -join ', ')"
+    $shell = New-Object -ComObject Shell.Application
+    $shell.Windows() | ForEach-Object { $_.Left = 0; $_.Top = 0; $_.Width = 900; $_.Height = 700 }
+    Start-Sleep 1
+    Save-Screen '17-explorer-beside-it'
+    $shell.Windows() | ForEach-Object { $_.Quit() }
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    Start-Sleep 1
+    Send-Keys '^+2'
+    Start-Sleep 2
+    Save-Screen '17-icons-only'
+    Set-Setting 'IconsOnly' 0
+    Start-Sleep 3
+    Save-Screen '17-thumbnails-again'
+    Send-Keys '^+7'
+    Start-Sleep 2
+    Save-Screen '17-colors-in-tiles'
+    Send-Keys '^+6'
+    # An option of the app's own.
+    Pick-Options @('Show the Quick access panel')
+    $own = 'HKCU:\Software\RS File Explorer'
+    Check 'the app keeps its own options to itself' { (Get-ItemProperty $own).QuickAccess -eq 0 }
+    Pick-Options @('Show the Quick access panel')
+    Check 'and they can be turned on again' { (Get-ItemProperty $own).QuickAccess -eq 1 }
+
     Click-Item 'Alpha'
     Send-Keys '{ENTER}'
     Check 'open a folder' { Find-Item 'Inner' }
@@ -917,6 +1085,8 @@ try {
         $app.WaitForExit(5000) | Out-Null
     }
     Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
+    foreach ($name in $settings) { Set-Setting $name $before[$name] }
+    Set-Setting 'FullPath' $fullPathBefore 'CabinetState'
 }
 
 Write-Host "The program is $((Get-Item $Exe).Length) bytes"
