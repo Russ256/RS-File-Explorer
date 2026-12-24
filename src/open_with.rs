@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, WIN32_FIND_DATAW};
+use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STGM_READ};
+use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{HMENU, SW_SHOWNORMAL};
-use windows_sys::core::{GUID, HRESULT, PWSTR};
+use windows_sys::core::{GUID, HRESULT};
 
 use crate::dnd::{self, method, release};
 
@@ -23,7 +25,9 @@ const IID_ISHELLEXTINIT: GUID = GUID::from_u128(0x000214e8_0000_0000_c000_000000
 /// It has the methods of IContextMenu and IContextMenu2 too.
 const IID_ICONTEXTMENU3: GUID = GUID::from_u128(0xbcfce0a0_ec17_11d0_8d10_00a0c90f2719);
 
-const IID_ISHELLITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+const IID_ISHELLLINKW: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+const IID_IPERSISTFILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
 
 /// The commands that the item and its submenu can use. The menu's own must be below these.
 const FIRST: u32 = 1000;
@@ -47,12 +51,11 @@ impl OpenWith {
     /// Explorer: the extension has nothing for the shortcut itself.
     pub fn new(file: PathBuf) -> Option<OpenWith> {
         let is_shortcut = (file.extension()).is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-        let file = if is_shortcut {
-            shortcut_target(&file).filter(|target| target.is_file())?
+        let data = Object(if is_shortcut {
+            shortcut_target(&file)
         } else {
-            file
-        };
-        let data = Object(dnd::data_object_for(&[file]));
+            dnd::data_object_for(&[file])
+        });
         if data.0.is_null() {
             return None;
         }
@@ -140,45 +143,77 @@ impl OpenWith {
     }
 }
 
-/// What a shortcut leads to, if that is on a disk or network.
-fn shortcut_target(shortcut: &Path) -> Option<PathBuf> {
+/// A data object for the file that a shortcut leads to; null if that isn't a file. It goes by
+/// what the shortcut has stored, without looking for the file: Windows would ask whether to
+/// delete a shortcut whose file is gone, and wait for a network that can't be reached.
+fn shortcut_target(shortcut: &Path) -> *mut c_void {
     use std::os::windows::ffi::OsStrExt;
     let name: Vec<u16> = shortcut.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut data = null_mut();
     unsafe {
-        let mut item = Object(null_mut());
-        SHCreateItemFromParsingName(name.as_ptr(), null_mut(), &IID_ISHELLITEM, &mut item.0);
-        if item.0.is_null() {
-            return None;
+        let mut link = Object(null_mut());
+        CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELLLINKW,
+            &mut link.0,
+        );
+        if link.0.is_null() {
+            return data;
         }
-        // IShellItem::BindToHandler
-        let bind: unsafe extern "system" fn(
+        let query: unsafe extern "system" fn(
             *mut c_void,
-            *mut c_void,
-            *const GUID,
             *const GUID,
             *mut *mut c_void,
-        ) -> HRESULT = method(item.0, 3);
-        let mut target = Object(null_mut());
-        bind(
-            item.0,
+        ) -> HRESULT = method(link.0, 0);
+        let mut file = Object(null_mut());
+        query(link.0, &IID_IPERSISTFILE, &mut file.0);
+        if file.0.is_null() {
+            return data;
+        }
+        // IPersistFile::Load
+        let load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> HRESULT =
+            method(file.0, 5);
+        if load(file.0, name.as_ptr(), STGM_READ) < 0 {
+            return data;
+        }
+        // IShellLinkW::GetPath, which finds none for a page of Settings, say.
+        let get_path: unsafe extern "system" fn(
+            *mut c_void,
+            *mut u16,
+            i32,
+            *mut WIN32_FIND_DATAW,
+            u32,
+        ) -> HRESULT = method(link.0, 3);
+        let mut path = [0u16; MAX_PATH as usize];
+        let mut found: WIN32_FIND_DATAW = std::mem::zeroed();
+        let result = get_path(link.0, path.as_mut_ptr(), MAX_PATH as i32, &mut found, 0);
+        if result != S_OK || found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return data;
+        }
+        // IShellLinkW::GetIDList
+        let get_id_list: unsafe extern "system" fn(*mut c_void, *mut *mut ITEMIDLIST) -> HRESULT =
+            method(link.0, 4);
+        let mut target: *mut ITEMIDLIST = null_mut();
+        get_id_list(link.0, &mut target);
+        if target.is_null() {
+            return data;
+        }
+        let folder = ILClone(target);
+        ILRemoveLastID(folder);
+        let child = ILFindLastID(target) as *const ITEMIDLIST;
+        SHCreateDataObject(
+            folder,
+            1,
+            &child,
             null_mut(),
-            &BHID_LinkTargetItem,
-            &IID_ISHELLITEM,
-            &mut target.0,
+            &dnd::IID_IDATAOBJECT,
+            &mut data,
         );
-        if target.0.is_null() {
-            return None;
-        }
-        // IShellItem::GetDisplayName
-        let get: unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT =
-            method(target.0, 5);
-        let mut text: PWSTR = null_mut();
-        if get(target.0, SIGDN_FILESYSPATH, &mut text) < 0 || text.is_null() {
-            return None;
-        }
-        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-        let path = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-        CoTaskMemFree(text.cast());
-        Some(PathBuf::from(path))
+        // The data object keeps copies of the IDs.
+        ILFree(folder);
+        ILFree(target);
     }
+    data
 }
