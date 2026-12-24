@@ -3922,7 +3922,7 @@ impl App {
             item: self.name_width.get(),
             row: self.list_row(),
             indent: if headings { self.px(COLUMN_INDENT) } else { 0 },
-            column_gap: self.px(10.0),
+            column_gap: self.px(8.0),
             group_gap: self.px(1.0),
             left: if headings { self.px(GROUP_INDENT) } else { 0 },
             top: if headings { self.px(COLUMNS_TOP) } else { 0 },
@@ -4022,7 +4022,7 @@ impl App {
             .max()
             .unwrap_or_default();
         // The icon and some space. Groups in columns are closer together, as in Explorer.
-        let rest = if self.groups.in_columns() { 24.0 } else { 40.0 };
+        let rest = if self.groups.in_columns() { 26.0 } else { 40.0 };
         let width = widest.min(self.px(NAME_LIMIT)) + self.px(rest);
         if self.name_width.replace(width) == width {
             return;
@@ -7234,7 +7234,9 @@ fn text_width(font: HFONT, text: PCWSTR) -> i32 {
     unsafe {
         let dc = GetDC(null_mut());
         let old = SelectObject(dc, font);
-        DrawTextW(dc, text, -1, &mut rc, DT_CALCRECT | DT_SINGLELINE);
+        // Without DT_NOPREFIX, an & would be left out.
+        let format = DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX;
+        DrawTextW(dc, text, -1, &mut rc, format);
         SelectObject(dc, old);
         ReleaseDC(null_mut(), dc);
     }
