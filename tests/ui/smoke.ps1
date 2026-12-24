@@ -117,8 +117,9 @@ $picture = New-Object System.Drawing.Bitmap 300, 200
 $picture.Save("$folder\picture.png")
 $picture.Dispose()
 
-$app = Start-Process $Exe -ArgumentList $folder -PassThru
+$app = $null
 try {
+    $app = Start-Process $Exe -ArgumentList $folder -PassThru
     Check 'the window opens' { $app.Refresh(); $app.MainWindowHandle -ne 0 }
     [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
     Check 'the folder is listed' { (Find-Item 'one.txt') -and (Find-Item 'Alpha') }
@@ -169,8 +170,10 @@ try {
     $app.Refresh()
     Check 'still running' { -not $app.HasExited }
 } finally {
-    if (-not $app.HasExited) { $app.Kill() }
-    $app.WaitForExit(5000) | Out-Null
+    if ($app) {
+        if (-not $app.HasExited) { $app.Kill() }
+        $app.WaitForExit(5000) | Out-Null
+    }
     Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
 }
 
