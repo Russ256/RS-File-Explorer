@@ -5152,7 +5152,7 @@ impl App {
         if several || self.folder_of(target).is_some() {
             return None;
         }
-        OpenWith::new(self.target_path(target)?)
+        OpenWith::new(self.target_path(target)?, self.px(16.0))
     }
 
     // ---- Drag and drop ----

@@ -48,6 +48,15 @@ impl Entry {
     }
 }
 
+/// The extension that Windows opens a file by, with its dot, or "" if there is none. Unlike in
+/// Rust's `Path`, a file named just ".log" has one.
+pub fn dotted_extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(dot) if dot + 1 < name.len() => &name[dot..],
+        _ => "",
+    }
+}
+
 /// A way of showing the contents pane. The numbers are used in the saved choice, and match
 /// Explorer's shortcuts (Ctrl+Shift+1 to 8), so they must not change.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1925,5 +1934,14 @@ mod tests {
         assert!(!history.can_redo());
         assert_eq!(history.take_done(), Some("delete"));
         assert_eq!(history.take_done(), Some("copy"));
+    }
+
+    #[test]
+    fn dotted_extensions() {
+        assert_eq!(dotted_extension("setup.log"), ".log");
+        assert_eq!(dotted_extension(".log"), ".log");
+        assert_eq!(dotted_extension("a.tar.gz"), ".gz");
+        assert_eq!(dotted_extension("README"), "");
+        assert_eq!(dotted_extension("odd."), "");
     }
 }
