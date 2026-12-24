@@ -19,7 +19,7 @@ On Windows, use the MSVC toolchain (its Windows SDK supplies the resource compil
 
 ### Working from Linux
 
-On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **skip `win.rs`, `dnd.rs`, `filter.rs`, `groups.rs`, `new_menu.rs`, `open_with.rs`, `options.rs`, `pictures.rs`, `quick.rs` and `search.rs`**, which are `#[cfg(windows)]`. The unit tests do run, but passing them says nothing about the UI code. Always check that against a Windows target too:
+On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **skip `win.rs`, `dnd.rs`, `filter.rs`, `groups.rs`, `jump_list.rs`, `new_menu.rs`, `open_with.rs`, `options.rs`, `pictures.rs`, `quick.rs` and `search.rs`**, which are `#[cfg(windows)]`. The unit tests do run, but passing them says nothing about the UI code. Always check that against a Windows target too:
 
 ```
 rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu
@@ -53,6 +53,7 @@ A session that was given a generated branch name, such as `claude/project-thread
 - `filter.rs` is the list of tick boxes, with an optional calendar for dates (`Options::calendar`), that drops down from a column heading. It keeps no state, and posts what is ticked to `win.rs`.
 - `groups.rs` gives the virtual list groups with headings, as Explorer does, through two undocumented interfaces of the list control: `IListView`, called by vtable index, and `IOwnerDataCallback`, which it implements.
 - `quick.rs` reads and changes Windows' own Quick access list, through undocumented shell folders and commands, by vtable index as in `dnd.rs`. The app stores no links itself.
+- `jump_list.rs` puts the Quick access links on the list that right-clicking the taskbar button shows. Windows stores that list. `quick::start_reading` updates it after each reading, on its thread, so the links are read and watched even with `Options::quick_access` off.
 - `new_menu.rs` is the New menu, on the toolbar and the right-click menu. It hosts the shell extension that Explorer uses for it, by vtable index as in `dnd.rs`, and `App::handle` passes it the menu's messages while a menu it is on is open. The extension makes the item and tells the `Site` it was given, and `WM_NEW_ITEM` then shows the item and starts naming it.
 - `open_with.rs` puts "Open with" on the right-click menu of files. It hosts the shell extension that Explorer uses for it, by vtable index as in `dnd.rs`; `App::handle` passes it the menu's messages while the menu is open. For types where the extension has no submenu but Windows 11's menu does (`.log`), it makes one from the apps Windows recommends.
 - `pictures.rs` makes the thumbnails and big icons on a thread of its own. `Pictures::draw` asks for one that isn't ready, and `WM_PICTURES_READY` says when to draw it.

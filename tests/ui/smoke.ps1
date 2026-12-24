@@ -9,7 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Accessibility
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Accessibility, UIAutomationClient, UIAutomationTypes
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -250,6 +250,41 @@ function Group-By([string] $column) {
 function Send-Keys([string] $keys) {
     [System.Windows.Forms.SendKeys]::SendWait($keys)
     Start-Sleep -Milliseconds 700
+}
+
+# The taskbar, and the list that a right-click on it opened. That list isn't among the desktop's
+# windows, but it has the focus, so it is found from there.
+function Get-ShellParts {
+    $desktop = [System.Windows.Automation.AutomationElement]::RootElement
+    $all = [System.Windows.Automation.Condition]::TrueCondition
+    $windows = @($desktop.FindAll('Children', $all) | Where-Object { $_.Current.ClassName -eq 'Shell_TrayWnd' })
+    try {
+        $window = [System.Windows.Automation.AutomationElement]::FocusedElement
+        while ($window -and $window.Current.ProcessId -ne $app.Id) {
+            $parent = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($window)
+            if (-not $parent -or $parent -eq $desktop) {
+                $windows += $window
+                break
+            }
+            $window = $parent
+        }
+    } catch { } # It closed meanwhile.
+    $windows | ForEach-Object { $_.FindAll('Descendants', $all) }
+}
+
+function Find-InShell([string] $name) {
+    Get-ShellParts |
+        Where-Object { $_.Current.Name -like $name -and $_.Current.BoundingRectangle.Width -gt 0 } |
+        Select-Object -First 1
+}
+
+function Click-InShell([string] $name, [switch] $Right) {
+    if (-not (Wait-For { Find-InShell $name })) {
+        Save-Screen 'missing-in-shell'
+        throw "$name is not on the taskbar or its list, only: $((Get-ShellParts).Current.Name -join ', ')"
+    }
+    $box = (Find-InShell $name).Current.BoundingRectangle
+    Click-At ($box.Left + $box.Width / 2) ($box.Top + $box.Height / 2) -Right:$Right
 }
 
 $os = Get-CimInstance Win32_OperatingSystem
@@ -604,6 +639,36 @@ try {
     Send-Keys '^l'
     Send-Keys "$folder{ENTER}"
     Check 'back in the folder' { Find-Item 'one.txt' }
+
+    # The taskbar button's list has the Quick access links.
+    Click-Item 'Alpha' -Right
+    Click-Menu 'Pin to Quick access'
+    Start-Sleep 3
+    Click-InShell '*RS File Explorer*' -Right
+    Check 'a pinned folder is on the list of the taskbar button' { Find-InShell 'Alpha' }
+    Check 'under its own heading' { Find-InShell 'Quick access' }
+    Start-Sleep 1
+    Save-Screen '15-taskbar-list'
+    Click-InShell 'Alpha'
+    Check 'clicking it there opens a window at the folder' {
+        Get-Process $name | Where-Object MainWindowTitle -like 'Alpha - *'
+    }
+    Save-Screen '15-opened-from-taskbar'
+    Get-Process $name | Where-Object Id -ne $app.Id | Stop-Process
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    Start-Sleep 1
+    Click-Item 'Alpha' -Right
+    Click-Menu 'Unpin from Quick access'
+    Start-Sleep 3
+    Click-InShell '*RS File Explorer*' -Right
+    Start-Sleep 1
+    Check 'an unpinned folder is gone from the list' {
+        (Find-InShell 'Quick access') -and -not (Find-InShell 'Alpha')
+    }
+    Save-Screen '15-taskbar-list-unpinned'
+    Send-Keys '{ESC}'
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    Start-Sleep 1
 
     Click-Item 'Alpha'
     Send-Keys '{ENTER}'
