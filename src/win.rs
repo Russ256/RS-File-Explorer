@@ -2434,12 +2434,19 @@ impl App {
         } else {
             FOLDER_ONLY
         };
+        let mark = |on| if on { Mark::Dot } else { Mark::None };
+        let mut menu_icons = MenuIcons {
+            size: self.px(icons::SIZE),
+            bitmaps: Vec::new(),
+        };
         let picked = unsafe {
             let menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, SUBFOLDERS, w!("&All subfolders"));
+            menu_icons.add(menu, 0, &icons::ALL_SUBFOLDERS, mark(query.subfolders));
             // This PC itself has only drives.
             let grey = if self.showing_drives() { MF_GRAYED } else { 0 };
             AppendMenuW(menu, MF_STRING | grey, FOLDER_ONLY, w!("&Current folder"));
+            menu_icons.add(menu, 1, &icons::CURRENT_FOLDER, mark(!query.subfolders));
             let (first, last) = (SUBFOLDERS as u32, FOLDER_ONLY as u32);
             CheckMenuRadioItem(menu, first, last, used as u32, MF_BYCOMMAND);
             self.drop_menu(CMD_SEARCH_OPTIONS, menu)

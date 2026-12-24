@@ -1,5 +1,5 @@
-//! Icons on the menus of the View and See more buttons, which are drawn here so that they match Explorer's: the
-//! icon font has no glyphs like some of them, and none in two colours.
+//! Icons on the menus of the View, Search options and See more buttons, which are drawn here so
+//! that they match Explorer's: the icon font has no glyphs like some of them, and none in two colours.
 //!
 //! No Windows code: `draw` makes the pixels, and `win.rs` puts them on the menu.
 
@@ -108,6 +108,29 @@ pub const INVERT_SELECTION: Icon = Icon {
         Block(9.5, 9.5, 14.5, 14.5, 1.5),
     ],
     accent_to: SIZE,
+};
+
+/// A folder.
+pub const CURRENT_FOLDER: Icon = plain(&[
+    Frame(1.5, 5.5, 14.5, 13.5, 1.5),
+    // Its tab.
+    Line(1.5, 7.0, 1.5, 4.0),
+    Line(1.5, 4.0, 3.0, 2.5),
+    Line(3.0, 2.5, 6.0, 2.5),
+    Line(6.0, 2.5, 9.0, 5.5),
+]);
+
+/// A folder with two others in it, as in a tree.
+pub const ALL_SUBFOLDERS: Icon = Icon {
+    strokes: &[
+        Frame(0.5, 0.5, 6.5, 4.5, 1.0),
+        Line(3.5, 4.5, 3.5, 13.5),
+        Line(3.5, 7.5, 9.5, 7.5),
+        Line(3.5, 13.5, 9.5, 13.5),
+        Frame(9.5, 5.5, 15.5, 9.5, 1.0),
+        Frame(9.5, 11.5, 15.5, 15.5, 1.0),
+    ],
+    accent_to: 9.0,
 };
 
 pub fn for_view(view: View) -> Icon {
