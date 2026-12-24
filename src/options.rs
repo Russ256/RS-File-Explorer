@@ -6,10 +6,10 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, REG_BINARY, REG_DWORD, REG_NOTIFY_CHANGE_LAST_SET,
-    REG_OPTION_NON_VOLATILE, REG_QWORD, REG_ROUTINE_FLAGS, REG_VALUE_TYPE, RRF_RT_REG_BINARY,
-    RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RRF_RT_REG_SZ, RegCreateKeyExW, RegGetValueW,
-    RegNotifyChangeKeyValue, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_BINARY, REG_DWORD,
+    REG_NOTIFY_CHANGE_LAST_SET, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_ROUTINE_FLAGS,
+    REG_VALUE_TYPE, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RRF_RT_REG_SZ,
+    RegCreateKeyExW, RegGetValueW, RegNotifyChangeKeyValue, RegSetKeyValueW,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
 use windows_sys::Win32::UI::Controls::*;
@@ -214,10 +214,14 @@ impl Options {
         if !self.underline_as_browser {
             return Underline::Pointed;
         }
-        // Explorer asks Internet Explorer's setting, which is still in Internet Options.
+        // Explorer asks Internet Explorer's setting, which is still in Internet Options, and
+        // then the computer's, which an administrator can set. Without either, all are.
         let key = w!("Software\\Microsoft\\Internet Explorer\\Main");
-        let links = read_from::<16>(key, w!("Anchor Underline"), RRF_RT_REG_SZ);
-        match links.map(|value| value[0]) {
+        let links = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+            .into_iter()
+            .find_map(|root| read_in::<16>(root, key, w!("Anchor Underline"), RRF_RT_REG_SZ));
+        // The first letter of yes, hover or no is enough.
+        match links.map(|value| value[0].to_ascii_lowercase()) {
             Some(b'n') => Underline::No,
             Some(b'h') => Underline::Pointed,
             _ => Underline::All,
@@ -481,11 +485,21 @@ fn read_from<const N: usize>(
     name: PCWSTR,
     kinds: REG_ROUTINE_FLAGS,
 ) -> Option<[u8; N]> {
+    read_in(HKEY_CURRENT_USER, key, name, kinds)
+}
+
+/// The same, from any key.
+fn read_in<const N: usize>(
+    root: HKEY,
+    key: PCWSTR,
+    name: PCWSTR,
+    kinds: REG_ROUTINE_FLAGS,
+) -> Option<[u8; N]> {
     let mut value = [0u8; N];
     let mut size = N as u32;
     let result = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             key,
             name,
             kinds,
