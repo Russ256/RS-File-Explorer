@@ -155,6 +155,20 @@ public static class Native {
         return new int[] { with, without };
     }
 
+    // The middle of the Name heading of the list.
+    public static int[] Heading(IntPtr main) {
+        RECT rect;
+        GetWindowRect(List(main), out rect);
+        return new int[] { rect.Left + 60, rect.Top + 12 };
+    }
+
+    // The arrow after the drive in the address bar, for a folder in it at 100% scaling.
+    public static int[] DriveArrow(IntPtr main) {
+        RECT rect;
+        GetWindowRect(main, out rect);
+        return new int[] { rect.Left + 246, rect.Top + 51 };
+    }
+
     // The first row of the tree (the lower one) or of Quick access.
     public static int[] FirstRow(IntPtr main, bool lower) {
         RECT found = new RECT();
@@ -280,6 +294,19 @@ function Click-Menu([string] $name) {
     }
     $item = Find-MenuItem $name
     Click-At ($item.Left + $item.Width / 2) ($item.Top + $item.Height / 2)
+}
+
+# Checks that the items of the open menu and submenu are as tall as those of all the others,
+# and takes a picture.
+$script:itemHeight = 0
+function Check-MenuSpacing([string] $what) {
+    Check "the items are spaced alike on the menu of $what" {
+        $heights = @([Native]::MenuItems().Height | Sort-Object -Unique)
+        if ($heights.Count -gt 0 -and -not $script:itemHeight) { $script:itemHeight = $heights[0] }
+        $heights.Count -eq 1 -and $heights[0] -eq $script:itemHeight
+    }
+    Write-Host "      heights: $([Native]::MenuItems().Height -join ', ')"
+    Save-Screen "16-spacing-of-$($what -replace '\W+', '-')"
 }
 
 # Checks the right-click menu that is open, and takes its picture.
@@ -454,6 +481,45 @@ try {
     Send-Keys '%{LEFT}'
     Check 'back in the folder' { Find-Item 'one.txt' }
 
+    # The spacing of the menus and their submenus.
+    Click-Item 'one.txt' -Right
+    Click-Menu 'Open with'
+    Check-MenuSpacing 'Open with'
+    Send-Keys '{ESC}{ESC}'
+    Click-Item 'events.log' -Right
+    Click-Menu 'Open with'
+    Check-MenuSpacing 'Open with for a log'
+    Send-Keys '{ESC}{ESC}'
+    $x, $y = [Native]::EmptySpace($app.MainWindowHandle)
+    Click-At $x $y -Right
+    Click-Menu 'New'
+    Check-MenuSpacing 'New on the right-click menu'
+    Send-Keys '{ESC}{ESC}'
+    Click-Button 'New'
+    Check-MenuSpacing 'New'
+    Send-Keys '{ESC}'
+    foreach ($submenu in 'More', 'Group by') {
+        Click-Button 'Sort'
+        Click-Menu $submenu
+        Check-MenuSpacing "Sort, $submenu"
+        Send-Keys '{ESC}{ESC}'
+    }
+    Click-Button 'View'
+    Click-Menu 'Show'
+    Check-MenuSpacing 'View, Show'
+    Send-Keys '{ESC}{ESC}'
+    Click-Button 'See more'
+    Check-MenuSpacing 'See more'
+    Send-Keys '{ESC}'
+    $x, $y = [Native]::Heading($app.MainWindowHandle)
+    Click-At $x $y -Right
+    Check-MenuSpacing 'the column headings'
+    Send-Keys '{ESC}'
+    $x, $y = [Native]::DriveArrow($app.MainWindowHandle)
+    Click-At $x $y
+    Check-MenuSpacing 'the address bar'
+    Send-Keys '{ESC}'
+
     # Group by. The types are folder, program, picture and text document, which .log files are too.
     Group-By 'Type'
     Check 'Group by Type makes 4 groups' { [Native]::Groups($app.MainWindowHandle) -eq 4 }
@@ -578,6 +644,7 @@ try {
     Check 'a search for everything' { (Find-Item 'picture.png') -and (Find-Item 'one.txt') }
     Click-Button 'Search options'
     Click-Menu 'Kind'
+    Check-MenuSpacing 'Search options, Kind'
     Save-Screen '13-search-kinds'
     Click-Menu 'Picture'
     Check 'Kind shows pictures only' { (Find-Item 'picture.png') -and -not (Find-Item 'one.txt') }

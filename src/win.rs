@@ -221,7 +221,7 @@ const MENU_NEW_WINDOW: i32 = 10;
 const MENU_PIN: i32 = 11;
 const MENU_TERMINAL: i32 = 12;
 const MENU_LOCATION: i32 = 13;
-/// The space above and below the icons of the right-click menu.
+/// The space above and below the icons of menus, which sets their items apart.
 const MENU_ICON_MARGIN: f32 = 3.0;
 
 /// What a right-click menu or Alt+Enter applies to.
@@ -539,6 +539,10 @@ struct App {
     open_with: RefCell<Option<Rc<OpenWith>>>,
     /// The New menu, while it or the right-click menu is open: it is sent the menu's messages.
     new_menu: RefCell<Option<Rc<NewMenu>>>,
+    /// The pictures that `space_menu` made for the menu that was open last.
+    menu_pictures: RefCell<Vec<HBITMAP>>,
+    /// The height of the last icon that Windows' own menus were to draw themselves.
+    drawn_icon_height: Cell<i32>,
     /// What was last made from it, until the window shows it, and whether to ask for its name.
     new_item: RefCell<Option<(PathBuf, bool)>>,
     /// The shell's change notifications for the folder being shown and the one holding it
@@ -2468,7 +2472,6 @@ impl App {
         let mark = |on| if on { Mark::Dot } else { Mark::None };
         let mut menu_icons = MenuIcons {
             size: self.px(icons::SIZE),
-            margin: 0,
             bitmaps: Vec::new(),
         };
         let picked = unsafe {
@@ -2589,7 +2592,6 @@ impl App {
         let options = self.options.get();
         let mut menu_icons = MenuIcons {
             size: self.px(icons::SIZE),
-            margin: 0,
             bitmaps: Vec::new(),
         };
         let picked = unsafe {
@@ -2737,7 +2739,6 @@ impl App {
         ];
         let mut menu_icons = MenuIcons {
             size: self.px(icons::SIZE),
-            margin: 0,
             bitmaps: Vec::new(),
         };
         let picked = unsafe {
@@ -6040,7 +6041,6 @@ impl App {
         let glyph = MenuPicture::Glyph;
         let mut menu_icons = MenuIcons {
             size: self.icon_size(),
-            margin: self.px(MENU_ICON_MARGIN),
             bitmaps: Vec::new(),
         };
         let command = unsafe {
@@ -6181,6 +6181,110 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Handles a message from an open menu. Open with and New, which are Windows' own, fill
+    /// their submenus and draw some of the icons on them; the items of every menu are set
+    /// equally far apart.
+    fn menu_message(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        if msg == WM_DRAWITEM {
+            let draw = unsafe { &mut *(lparam as *mut DRAWITEMSTRUCT) };
+            // Without the space that WM_MEASUREITEM added below.
+            let space = draw.rcItem.bottom - draw.rcItem.top - self.drawn_icon_height.get();
+            if draw.CtlType == ODT_MENU && self.drawn_icon_height.get() > 0 && space > 0 {
+                draw.rcItem.top += space / 2;
+                draw.rcItem.bottom -= space - space / 2;
+            }
+        }
+        let open_with = self.open_with.borrow().clone();
+        let handled = open_with
+            .and_then(|menu| menu.handle(msg, wparam, lparam))
+            .or_else(|| {
+                let new_menu = self.new_menu.borrow().clone();
+                new_menu?.handle(msg, wparam, lparam)
+            });
+        match msg {
+            // Not the window's own menu, under its icon.
+            WM_INITMENUPOPUP if lparam >> 16 == 0 => self.space_menu(wparam as HMENU),
+            WM_MEASUREITEM if handled.is_some() => {
+                let measure = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
+                if measure.CtlType == ODT_MENU {
+                    self.drawn_icon_height.set(measure.itemHeight as i32);
+                    let height = self.menu_picture_height() as u32;
+                    measure.itemHeight = measure.itemHeight.max(height);
+                }
+            }
+            _ => {}
+        }
+        handled
+    }
+
+    /// The height of the pictures beside the items of menus, with the space around them.
+    fn menu_picture_height(&self) -> i32 {
+        self.icon_size() + 2 * self.px(MENU_ICON_MARGIN)
+    }
+
+    /// Sets the items of a menu that is about to open as far apart as those of every other.
+    /// Windows makes an item as tall as its picture needs, so each gets one of the same height:
+    /// its icon with space above and below, or its mark, which a picture hides, or nothing.
+    fn space_menu(&self, menu: HMENU) {
+        let height = self.menu_picture_height();
+        for position in 0..unsafe { GetMenuItemCount(menu) }.max(0) as u32 {
+            let mut info: MENUITEMINFOW = unsafe { std::mem::zeroed() };
+            info.cbSize = size_of::<MENUITEMINFOW>() as u32;
+            info.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_BITMAP;
+            let found = unsafe { GetMenuItemInfoW(menu, position, 1, &mut info) } != 0;
+            if !found || info.fType & (MFT_SEPARATOR | MFT_OWNERDRAW) != 0 {
+                continue;
+            }
+            let (pixels, width) = if info.hbmpItem.is_null() {
+                let mark = match info.fState & MFS_CHECKED != 0 {
+                    true if info.fType & MFT_RADIOCHECK != 0 => Mark::Dot,
+                    true => Mark::Tick,
+                    false => Mark::None,
+                };
+                let color = if info.fState & MFS_GRAYED != 0 {
+                    unsafe { GetSysColor(COLOR_GRAYTEXT) }
+                } else {
+                    MenuIcons::colors().0
+                };
+                let size = self.icon_size() as usize;
+                let pixels = icons::draw_mark(mark, size, color);
+                let width = pixels.len() / size;
+                (pixels, width)
+            } else {
+                // None for one that is drawn when it is needed (HBMMENU_CALLBACK).
+                let mut bitmap: BITMAP = unsafe { std::mem::zeroed() };
+                let size = size_of::<BITMAP>() as i32;
+                let read =
+                    unsafe { GetObjectW(info.hbmpItem, size, (&raw mut bitmap).cast()) } != 0;
+                if !read || bitmap.bmBitsPixel != 32 || bitmap.bmHeight.abs() >= height {
+                    continue;
+                }
+                let pixels = unsafe {
+                    let dc = GetDC(null_mut());
+                    let (w, h) = (bitmap.bmWidth, bitmap.bmHeight.abs());
+                    let pixels = bitmap_pixels(dc, info.hbmpItem, w, h);
+                    ReleaseDC(null_mut(), dc);
+                    pixels
+                };
+                (pixels, bitmap.bmWidth as usize)
+            };
+            let (picture, bits) = create_bitmap(width as i32, height);
+            if bits.is_null() {
+                continue;
+            }
+            let above = (height as usize - pixels.len() / width) / 2;
+            unsafe {
+                // The rest of a new bitmap is see-through.
+                let start = bits.add(width * above);
+                std::slice::from_raw_parts_mut(start, pixels.len()).copy_from_slice(&pixels);
+                info.fMask = MIIM_BITMAP;
+                info.hbmpItem = picture;
+                SetMenuItemInfoW(menu, position, 1, &info);
+            }
+            self.menu_pictures.borrow_mut().push(picture);
         }
     }
 
@@ -6911,13 +7015,13 @@ impl App {
                 self.rescale((wparam & 0xFFFF) as f32 / 96.0, place);
             }
             WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR => {
-                let open_with = self.open_with.borrow().clone();
-                let handled = open_with.and_then(|menu| menu.handle(msg, wparam, lparam));
-                if handled.is_some() {
-                    return handled;
+                return self.menu_message(msg, wparam, lparam);
+            }
+            WM_ENTERMENULOOP => {
+                // The menu that these were on is gone.
+                for picture in self.menu_pictures.take() {
+                    unsafe { DeleteObject(picture) };
                 }
-                let new_menu = self.new_menu.borrow().clone();
-                return new_menu?.handle(msg, wparam, lparam);
             }
             WM_NEW_ITEM => self.show_new_item(),
             WM_UPDATE_STATUS => self.update_status(),
@@ -7873,9 +7977,6 @@ fn dpi(scale: f32) -> u32 {
 struct MenuIcons {
     /// Their height in pixels.
     size: i32,
-    /// Empty space above and below each, in pixels. Windows makes an item as tall as its icon
-    /// needs, so this sets the items further apart.
-    margin: i32,
     bitmaps: Vec<HBITMAP>,
 }
 
@@ -7953,15 +8054,12 @@ impl MenuIcons {
 
     /// Gives an item a picture of `size` rows of pixels, from the top down.
     fn set(&mut self, menu: HMENU, position: u32, pixels: &[u32]) {
-        let width = pixels.len() as i32 / self.size;
-        let (bitmap, bits) = create_bitmap(width, self.size + 2 * self.margin);
+        let (bitmap, bits) = create_bitmap(pixels.len() as i32 / self.size, self.size);
         if bits.is_null() {
             return;
         }
         unsafe {
-            // The rest of a new bitmap is see-through.
-            let start = bits.add((width * self.margin) as usize);
-            std::slice::from_raw_parts_mut(start, pixels.len()).copy_from_slice(pixels);
+            std::slice::from_raw_parts_mut(bits, pixels.len()).copy_from_slice(pixels);
             let mut info: MENUITEMINFOW = std::mem::zeroed();
             info.cbSize = size_of::<MENUITEMINFOW>() as u32;
             info.fMask = MIIM_BITMAP;
@@ -8305,6 +8403,8 @@ pub fn run() {
             dragged_out: RefCell::new(Vec::new()),
             open_with: RefCell::new(None),
             new_menu: RefCell::new(None),
+            menu_pictures: RefCell::new(Vec::new()),
+            drawn_icon_height: Cell::new(0),
             new_item: RefCell::new(None),
             watches: Cell::new([0; 2]),
             update_waiting: Cell::new(false),
