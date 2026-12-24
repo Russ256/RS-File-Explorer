@@ -23,6 +23,7 @@ use crate::fs_model::{Columns, HiddenItems, SearchOptions, View, Widths};
 // These match the dialog's layout in build.rs.
 const GENERAL: PCWSTR = 2 as PCWSTR;
 const VIEW_TAB: PCWSTR = 3 as PCWSTR;
+const SEARCH_TAB: PCWSTR = 4 as PCWSTR;
 const LIST: i32 = 100;
 const SAME_WINDOW: i32 = 110;
 const OWN_WINDOW: i32 = 111;
@@ -30,6 +31,10 @@ const SINGLE_CLICK: i32 = 120;
 const DOUBLE_CLICK: i32 = 121;
 const UNDERLINE_AS_BROWSER: i32 = 122;
 const UNDERLINE_POINTED: i32 = 123;
+const NO_INDEX_BOX: i32 = 130;
+const SYSTEM_FILES_BOX: i32 = 131;
+const ARCHIVES_BOX: i32 = 132;
+const FILE_CONTENTS_BOX: i32 = 133;
 /// The pictures beside the choices of window and of click, and the icons of shell32.dll that
 /// Explorer has there: one window or several, and a hand or an arrow.
 const WINDOW_PICTURE: i32 = 112;
@@ -47,6 +52,14 @@ const CHOICES: [(isize, i32, i32); 3] = [
 ];
 const OWN_WINDOW_BIT: isize = 12;
 const SINGLE_CLICK_BIT: isize = 13;
+/// The tick boxes on the Search tab. They are Windows' own settings and not in `Options`, so
+/// their bits come after those of `Options::ticks`.
+const SEARCH_BOXES: [(isize, i32, WindowsSetting); 4] = [
+    (15, NO_INDEX_BOX, NO_INDEX),
+    (16, SYSTEM_FILES_BOX, SYSTEM_FILES),
+    (17, ARCHIVES_BOX, ARCHIVES),
+    (18, FILE_CONTENTS_BOX, FILE_CONTENTS),
+];
 /// Where a dialog has room for a number of ours, which windows-sys doesn't say.
 const DWLP_USER: i32 = 2 * size_of::<isize>() as i32;
 
@@ -170,11 +183,11 @@ impl Options {
         saved
     }
 
-    /// The same options, but with what was picked on a tab of the dialog, as
+    /// The same options, but with what was changed on a tab of the dialog, as
     /// `WM_OPTIONS_PICKED` gives it.
-    pub fn with_picked(mut self, bits: isize, on_tab: isize) -> Options {
+    pub fn with_picked(mut self, bits: isize, changed: isize) -> Options {
         for (on, bit) in self.ticks().into_iter().zip(0..) {
-            if on_tab >> bit & 1 != 0 {
+            if changed >> bit & 1 != 0 {
                 *on = bits >> bit & 1 != 0;
             }
         }
@@ -422,8 +435,9 @@ const EXPLORER_SETTINGS: [WindowsSetting; 9] = [
     setting(ADVANCED, w!("ShowStatusBar"), (1, 0), true),
 ];
 
-// The search settings are also on Explorer's Search options. The part of Windows that searches
-// reads them itself, at the start of each search. They are for folders that aren't indexed.
+// The search settings are also on the Search tab of Explorer's Folder Options, and some on its
+// Search options. The part of Windows that searches reads them itself, at the start of each
+// search. All but `NO_INDEX` are for folders that aren't indexed.
 
 /// Also look inside files.
 pub const FILE_CONTENTS: WindowsSetting = WindowsSetting {
@@ -437,14 +451,19 @@ pub const FILE_CONTENTS: WindowsSetting = WindowsSetting {
     default: false,
 };
 
+const SEARCH_PREFERENCES: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Search\\Preferences");
+
 /// Also look in Windows' and programs' own folders when searching the drive they are on.
-pub const SYSTEM_FILES: WindowsSetting = WindowsSetting {
-    key: w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Search\\Preferences"),
-    name: w!("SystemFolders"),
-    on: 1,
-    off: 0,
-    default: true,
-};
+pub const SYSTEM_FILES: WindowsSetting =
+    setting(SEARCH_PREFERENCES, w!("SystemFolders"), (1, 0), true);
+
+/// Also look inside ZIP files and the like.
+pub const ARCHIVES: WindowsSetting =
+    setting(SEARCH_PREFERENCES, w!("ArchivedFiles"), (1, 0), false);
+
+/// Go through the files even where there is an index.
+const NO_INDEX: WindowsSetting = setting(SEARCH_PREFERENCES, w!("WholeFileSystem"), (1, 0), false);
 
 impl WindowsSetting {
     pub fn is_on(&self) -> bool {
@@ -528,17 +547,32 @@ pub fn changed_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("RsFileExplorerOptionsChanged")) }
 }
 
+/// Saves what was changed on the Search tab, as `WM_OPTIONS_PICKED` gives it. None if that was on
+/// another tab, or else whether it could all be saved.
+pub fn save_searching(bits: isize, changed: isize) -> Option<bool> {
+    let mut saved = None;
+    for (bit, _, setting) in SEARCH_BOXES {
+        if changed >> bit & 1 != 0 {
+            saved = Some(setting.set(bits >> bit & 1 != 0) && saved != Some(false));
+        }
+    }
+    saved
+}
+
 /// Sent to the window that shows the dialog when OK or Apply is clicked, for each tab with
 /// something changed. `wparam` has a bit for each option that is on, and `lparam` one for each
-/// that the tab has (see `Options::with_picked`).
+/// that was changed (see `Options::with_picked` and `save_searching`).
 pub const WM_OPTIONS_PICKED: u32 = WM_APP + 15;
 
 /// Shows the Folder Options dialog over `owner`, until it is closed.
 pub fn show_dialog(owner: HWND, mut options: Options) {
     let ticked = options.ticks().into_iter().zip(0..);
-    let bits: isize = ticked.map(|(on, bit)| isize::from(*on) << bit).sum();
+    let mut bits: isize = ticked.map(|(on, bit)| isize::from(*on) << bit).sum();
+    for (bit, _, setting) in SEARCH_BOXES {
+        bits |= isize::from(setting.is_on()) << bit;
+    }
     let app = unsafe { GetModuleHandleW(null()) };
-    let mut pages = [GENERAL, VIEW_TAB].map(|template| PROPSHEETPAGEW {
+    let mut pages = [GENERAL, VIEW_TAB, SEARCH_TAB].map(|template| PROPSHEETPAGEW {
         dwSize: size_of::<PROPSHEETPAGEW>() as u32,
         hInstance: app,
         Anonymous1: PROPSHEETPAGEW_0 {
@@ -563,21 +597,25 @@ pub fn show_dialog(owner: HWND, mut options: Options) {
     unsafe { PropertySheetW(&mut sheet) };
 }
 
-/// The bits of the options that are on, on one tab, and of those that the tab has.
-fn read_page(page: HWND) -> (isize, isize) {
-    unsafe {
-        let list = GetDlgItem(page, LIST);
-        if !list.is_null() {
-            return (read_list(list), (1 << OWN_WINDOW_BIT) - 1);
-        }
-        let mut bits = (0, 0);
-        for (bit, on, _) in CHOICES {
-            let picked = IsDlgButtonChecked(page, on) == BST_CHECKED;
-            bits.0 |= isize::from(picked) << bit;
-            bits.1 |= 1 << bit;
-        }
-        bits
+/// Whether a tab has this control, by which the tabs are told apart.
+fn has(page: HWND, control: i32) -> bool {
+    unsafe { !GetDlgItem(page, control).is_null() }
+}
+
+/// The bits of the options that are on, on one tab.
+fn read_page(page: HWND) -> isize {
+    if has(page, LIST) {
+        return read_list(unsafe { GetDlgItem(page, LIST) });
     }
+    let choices = CHOICES.iter().map(|&(bit, on, _)| (bit, on));
+    let boxes = SEARCH_BOXES.iter().map(|&(bit, on, _)| (bit, on));
+    let mut bits = 0;
+    // A button that is on the other tab isn't checked.
+    for (bit, button) in choices.chain(boxes) {
+        let picked = unsafe { IsDlgButtonChecked(page, button) } == BST_CHECKED;
+        bits |= isize::from(picked) << bit;
+    }
+    bits
 }
 
 /// Ticks an item of the View tab's list, or takes its tick away.
@@ -681,30 +719,35 @@ fn show_choices(page: HWND, bits: isize) {
 /// Posted to a tab when a tick may have changed, for when the list is done with the click or key.
 const WM_TICKED: u32 = WM_APP;
 
-/// Handles the messages of both tabs. Each keeps the bits of what the window was last given.
+/// Handles the messages of all the tabs. Each keeps the bits of what the window was last given.
 unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     unsafe {
         let list = GetDlgItem(page, LIST);
+        let is_general = has(page, SAME_WINDOW);
         let sheet = GetParent(page);
         match msg {
             WM_INITDIALOG => {
                 let bits = (*(lparam as *const PROPSHEETPAGEW)).lParam;
-                if list.is_null() {
+                if is_general {
                     for (bit, on, off) in CHOICES {
                         let picked = if bits >> bit & 1 != 0 { on } else { off };
                         CheckDlgButton(page, picked, BST_CHECKED);
                     }
                     show_choices(page, bits);
-                } else {
+                } else if !list.is_null() {
                     fill_list(list, bits);
+                } else {
+                    for (bit, button, _) in SEARCH_BOXES {
+                        CheckDlgButton(page, button, (bits >> bit & 1) as u32);
+                    }
                 }
-                SetWindowLongPtrW(page, DWLP_USER, read_page(page).0);
+                SetWindowLongPtrW(page, DWLP_USER, read_page(page));
                 1
             }
             // Makes Apply available if there is something to apply.
             WM_TICKED | WM_COMMAND => {
-                let bits = read_page(page).0;
-                if list.is_null() {
+                let bits = read_page(page);
+                if is_general {
                     show_choices(page, bits);
                 }
                 let changed = bits != GetWindowLongPtrW(page, DWLP_USER);
@@ -712,7 +755,7 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                 SendMessageW(sheet, message, page as usize, 0);
                 1
             }
-            WM_DESTROY if list.is_null() => {
+            WM_DESTROY if is_general => {
                 set_picture(page, WINDOW_PICTURE, None);
                 set_picture(page, CLICK_PICTURE, None);
                 1
@@ -721,10 +764,11 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                 let refuse = match (*(lparam as *const NMHDR)).code {
                     // OK or Apply was clicked.
                     PSN_APPLY => {
-                        let (bits, on_tab) = read_page(page);
-                        if SetWindowLongPtrW(page, DWLP_USER, bits) != bits {
+                        let bits = read_page(page);
+                        let changed = bits ^ SetWindowLongPtrW(page, DWLP_USER, bits);
+                        if changed != 0 {
                             let window = GetWindow(sheet, GW_OWNER);
-                            SendMessageW(window, WM_OPTIONS_PICKED, bits as usize, on_tab);
+                            SendMessageW(window, WM_OPTIONS_PICKED, bits as usize, changed);
                         }
                         false
                     }

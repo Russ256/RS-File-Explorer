@@ -20,6 +20,9 @@ pub struct Entry {
     pub is_dir: bool,
     /// Hidden, so shown faded when hidden items are shown at all.
     pub hidden: bool,
+    /// Found by a search inside a ZIP file or the like. Its path goes through that file, so only
+    /// the shell can do anything with it.
+    pub in_archive: bool,
     /// Size in bytes (0 for folders).
     pub size: u64,
     /// Last write time as a Windows FILETIME (100 ns ticks since 1601), 0 if unknown.
@@ -34,6 +37,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Whether it is a folder on the disk, which can be gone into or have things put in it.
+    pub fn is_real_folder(&self) -> bool {
+        self.is_dir && !self.in_archive
+    }
+
     /// The name without the path that a search result has. A drive's is all of "C:\\".
     pub fn file_name(&self) -> &str {
         match self.name.trim_end_matches('\\').rfind('\\') {
@@ -1089,6 +1097,7 @@ fn read_entry(
         name,
         is_dir: meta.is_dir(),
         hidden,
+        in_archive: false,
         size: if meta.is_dir() { 0 } else { meta.len() },
         modified,
         created,
@@ -1104,6 +1113,36 @@ pub fn read_found(path: &Path, hidden_items: HiddenItems) -> Option<Entry> {
     let meta = fs::symlink_metadata(path).ok()?;
     let name = path.to_string_lossy().into_owned();
     read_entry(name, meta, || path.to_path_buf(), hidden_items)
+}
+
+/// The ZIP file, or other file that the shell shows as a folder, that a path goes through. None
+/// if it doesn't, or if the file is gone. In one that is inside another, it is the outer one.
+pub fn archive_of(path: &Path) -> Option<&Path> {
+    path.ancestors().skip(1).find(|above| above.is_file())
+}
+
+/// The line by which the process that searches tells of an item in an archive, which can't be
+/// read from the disk. Of others it only gives the path, which can't have a `|` in it.
+pub fn archived_line(path: &str, is_dir: bool, size: u64, modified: u64) -> String {
+    format!("{path}|{}|{size}|{modified}", u8::from(is_dir))
+}
+
+/// Reads an item from the line that the process that searches gave. None if it is gone or
+/// isn't to be listed.
+pub fn read_found_line(line: &str, hidden_items: HiddenItems) -> Option<Entry> {
+    let mut parts = line.rsplitn(4, '|');
+    let (modified, size, is_dir) = (parts.next(), parts.next(), parts.next());
+    let Some(path) = parts.next() else {
+        return read_found(Path::new(line), hidden_items);
+    };
+    Some(Entry {
+        name: path.to_owned(),
+        is_dir: is_dir == Some("1"),
+        in_archive: true,
+        size: size?.parse().ok()?,
+        modified: modified?.parse().ok()?,
+        ..Entry::default()
+    })
 }
 
 /// What is in a folder, by lowercase name.
@@ -1163,7 +1202,16 @@ pub fn reread_found(
                 return read_entry(name, meta.clone(), || path.to_path_buf(), hidden_items);
             }
         }
-        if look || (inside && !was_shown) {
+        if entry.in_archive {
+            // It is there as long as the archive is.
+            let look = look || inside;
+            let there = if look {
+                archive_of(path).is_some()
+            } else {
+                was_shown
+            };
+            there.then(|| entry.clone())
+        } else if look || (inside && !was_shown) {
             read_found(path, hidden_items)
         } else {
             was_shown.then(|| entry.clone())
@@ -1970,6 +2018,53 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         let (found, gone) = reread(&found, &gone, &[inner]);
         assert_eq!((found.len(), gone.len()), (1, 1));
+    }
+
+    #[test]
+    fn items_in_archives_are_read_from_their_lines() {
+        let line = archived_line("C:\\a.zip\\In\\b.txt", false, 12, 34);
+        let entry = read_found_line(&line, HiddenItems::None).unwrap();
+        assert_eq!(entry.name, "C:\\a.zip\\In\\b.txt");
+        assert_eq!(
+            (entry.file_name(), entry.folder()),
+            ("b.txt", "C:\\a.zip\\In")
+        );
+        assert_eq!((entry.size, entry.modified), (12, 34));
+        assert!(entry.in_archive && !entry.is_dir);
+        let line = archived_line("C:\\a.zip\\In", true, 0, 0);
+        let entry = read_found_line(&line, HiddenItems::None).unwrap();
+        assert!(entry.is_dir && !entry.is_real_folder());
+
+        let folder = std::env::temp_dir().join(format!("rsfe-line-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let line = folder.to_string_lossy();
+        let entry = read_found_line(&line, HiddenItems::None).unwrap();
+        assert!(entry.is_real_folder() && !entry.in_archive);
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(read_found_line(&line, HiddenItems::None), None);
+    }
+
+    #[test]
+    fn items_in_archives_go_and_come_back_with_them() {
+        let root = std::env::temp_dir().join(format!("rsfe-archive-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let zip = root.join("Pack.zip");
+        fs::write(&zip, "").unwrap();
+        let inside = zip.join("In").join("b.txt");
+        assert_eq!(archive_of(&inside), Some(zip.as_path()));
+        assert_eq!(archive_of(&zip), None);
+        let line = archived_line(&inside.to_string_lossy(), false, 1, 2);
+        let shown = [read_found_line(&line, HiddenItems::None).unwrap()];
+        let changed = [root.clone()];
+        let reread = |shown: &[Entry], gone: &[Entry]| {
+            reread_found(shown.to_vec(), gone.to_vec(), &changed, HiddenItems::None)
+        };
+        assert_eq!(reread(&shown, &[]), (shown.to_vec(), vec![]));
+        fs::remove_file(&zip).unwrap();
+        assert_eq!(reread(&shown, &[]), (vec![], shown.to_vec()));
+        fs::write(&zip, "").unwrap();
+        assert_eq!(reread(&[], &shown), (shown.to_vec(), vec![]));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
