@@ -502,6 +502,16 @@ try {
         Click-Button 'Sort'
         Click-Menu $submenu
         Check-MenuSpacing "Sort, $submenu"
+        if ($submenu -eq 'Group by') {
+            Check 'greyed items without icons have nothing beside them' {
+                # The one on the submenu.
+                $item = Find-MenuItem 'Ascending'
+                $row = New-Object System.Drawing.Bitmap 24, 1
+                $canvas = [System.Drawing.Graphics]::FromImage($row)
+                $canvas.CopyFromScreen($item.Left + 2, $item.Top + $item.Height / 2, 0, 0, $row.Size)
+                -not (0..23 | Where-Object { $row.GetPixel($_, 0).GetBrightness() -lt 0.85 })
+            }
+        }
         Send-Keys '{ESC}{ESC}'
     }
     Click-Button 'View'

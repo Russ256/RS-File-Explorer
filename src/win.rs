@@ -223,6 +223,8 @@ const MENU_TERMINAL: i32 = 12;
 const MENU_LOCATION: i32 = 13;
 /// The space above and below the icons of menus, which sets their items apart.
 const MENU_ICON_MARGIN: f32 = 3.0;
+/// The data of a menu item whose picture `App::space_menu` left empty.
+const EMPTY_PICTURE: usize = 0x5253_4645;
 
 /// What a right-click menu or Alt+Enter applies to.
 #[derive(Clone, Copy)]
@@ -6188,8 +6190,19 @@ impl App {
     /// their submenus and draw some of the icons on them; the items of every menu are set
     /// equally far apart.
     fn menu_message(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        if msg == WM_MEASUREITEM {
+            let measure = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
+            if measure.CtlType == ODT_MENU && measure.itemData == EMPTY_PICTURE {
+                measure.itemWidth = 1;
+                measure.itemHeight = self.menu_picture_height() as u32;
+                return Some(1);
+            }
+        }
         if msg == WM_DRAWITEM {
             let draw = unsafe { &mut *(lparam as *mut DRAWITEMSTRUCT) };
+            if draw.CtlType == ODT_MENU && draw.itemData == EMPTY_PICTURE {
+                return Some(1);
+            }
             // Without the space that WM_MEASUREITEM added below.
             let space = draw.rcItem.bottom - draw.rcItem.top - self.drawn_icon_height.get();
             if draw.CtlType == ODT_MENU && self.drawn_icon_height.get() > 0 && space > 0 {
@@ -6233,9 +6246,21 @@ impl App {
         for position in 0..unsafe { GetMenuItemCount(menu) }.max(0) as u32 {
             let mut info: MENUITEMINFOW = unsafe { std::mem::zeroed() };
             info.cbSize = size_of::<MENUITEMINFOW>() as u32;
-            info.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_BITMAP;
+            info.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_BITMAP | MIIM_DATA;
             let found = unsafe { GetMenuItemInfoW(menu, position, 1, &mut info) } != 0;
             if !found || info.fType & (MFT_SEPARATOR | MFT_OWNERDRAW) != 0 {
+                continue;
+            }
+            // Beside an item that can't be picked, Windows draws an empty picture as a grey block.
+            // So the app says that it will draw one itself, and `menu_message` draws nothing.
+            let grey = info.fState & MFS_GRAYED != 0;
+            if info.hbmpItem.is_null() && grey && info.fState & MFS_CHECKED == 0 {
+                if info.dwItemData == 0 {
+                    info.fMask = MIIM_BITMAP | MIIM_DATA;
+                    info.hbmpItem = HBMMENU_CALLBACK;
+                    info.dwItemData = EMPTY_PICTURE;
+                    unsafe { SetMenuItemInfoW(menu, position, 1, &info) };
+                }
                 continue;
             }
             let (pixels, width) = if info.hbmpItem.is_null() {
@@ -6244,7 +6269,7 @@ impl App {
                     true => Mark::Tick,
                     false => Mark::None,
                 };
-                let color = if info.fState & MFS_GRAYED != 0 {
+                let color = if grey {
                     unsafe { GetSysColor(COLOR_GRAYTEXT) }
                 } else {
                     MenuIcons::colors().0
@@ -6280,11 +6305,6 @@ impl App {
                 // The rest of a new bitmap is see-through.
                 let start = bits.add(width * above);
                 std::slice::from_raw_parts_mut(start, pixels.len()).copy_from_slice(&pixels);
-                // Windows takes a picture without any alpha for a solid one, and draws a grey
-                // block beside an item that can't be picked. This can't be seen.
-                if pixels.iter().all(|&pixel| pixel == 0) {
-                    *bits = 0x0100_0000;
-                }
                 info.fMask = MIIM_BITMAP;
                 info.hbmpItem = picture;
                 SetMenuItemInfoW(menu, position, 1, &info);
