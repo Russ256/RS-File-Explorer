@@ -236,6 +236,7 @@ const MENU_NEW_WINDOW: i32 = 10;
 const MENU_PIN: i32 = 11;
 const MENU_TERMINAL: i32 = 12;
 const MENU_LOCATION: i32 = 13;
+const MENU_RUN_AS_ADMIN: i32 = 14;
 /// The space above and below the icons of menus, which sets their items apart.
 const MENU_ICON_MARGIN: f32 = 3.0;
 
@@ -5624,11 +5625,24 @@ impl App {
 
     /// Opens a file with its usual app, or runs it if it is a program.
     fn open_file(&self, path: &Path) {
+        self.shell_execute(path, w!("open"));
+    }
+
+    /// "Run as administrator": Windows asks for permission first. For a shortcut, it runs the
+    /// program that it leads to.
+    fn run_as_admin(&self, target: Target) {
+        if let Some(path) = self.target_path(target) {
+            self.shell_execute(&path, w!("runas"));
+        }
+    }
+
+    /// Has Windows do one of the things that a file's type has, by its name in the registry.
+    fn shell_execute(&self, path: &Path, verb: PCWSTR) {
         let path = wide_path(path);
         unsafe {
             ShellExecuteW(
                 self.main,
-                w!("open"),
+                verb,
                 path.as_ptr(),
                 null(),
                 null(),
@@ -6641,6 +6655,7 @@ impl App {
         let new_menu = self.new_menu_for(target);
         *self.new_menu.borrow_mut() = new_menu.clone();
         let open_icon = self.open_icon(target, open_with.as_deref());
+        let can_run_as_admin = self.can_run_as_admin(target, open_with.as_deref());
         let glyph = MenuPicture::Glyph;
         let mut menu_icons = MenuIcons::new(self.icon_size());
         let command = unsafe {
@@ -6665,6 +6680,11 @@ impl App {
                     if GetMenuItemCount(menu) > 1 {
                         menu_icons.add_unmarked(menu, 1, glyph(w!("\u{E7AC}")), true);
                     }
+                }
+                if can_run_as_admin {
+                    let text = w!("Ru&n as administrator");
+                    let shield = glyph(w!("\u{E7EF}"));
+                    menu_icons.append(menu, MENU_RUN_AS_ADMIN, text, shield, true);
                 }
                 if in_results {
                     let text = w!("Open file &location");
@@ -6765,6 +6785,7 @@ impl App {
         match (command, target) {
             (MENU_OPEN, Target::Tree(item)) => self.select_tree_item(item),
             (MENU_OPEN, Target::Item(index)) => self.activate(index),
+            (MENU_RUN_AS_ADMIN, _) => self.run_as_admin(target),
             (MENU_LOCATION, Target::Item(index)) => self.open_location(index),
             (MENU_OPEN, Target::Quick(index)) => self.open_quick_link(index),
             (MENU_OPEN, Target::Home) => self.go_home(),
@@ -6886,32 +6907,43 @@ impl App {
         }
     }
 
+    /// The extension, with its dot, of the file that opening a target opens: for a shortcut, that
+    /// of the file it leads to, which `open_with` has. None if the target isn't a file.
+    fn opened_extension(&self, target: Target, open_with: Option<&OpenWith>) -> Option<String> {
+        let Target::Item(index) = target else {
+            return None;
+        };
+        let entries = self.entries.borrow();
+        let entry = entries.get(index as usize).filter(|e| !e.is_dir)?;
+        let extension = match open_with {
+            Some(open_with) => open_with.extension(),
+            None => fs_model::dotted_extension(entry.file_name()),
+        };
+        Some(extension.to_string())
+    }
+
+    /// Whether the right-click menu has "Run as administrator": for one program, a script such as
+    /// a .bat file, or a shortcut to either.
+    fn can_run_as_admin(&self, target: Target, open_with: Option<&OpenWith>) -> bool {
+        send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) <= 1
+            && (self.opened_extension(target, open_with))
+                .is_some_and(|extension| open_with::runs_as_admin(&extension))
+    }
+
     /// The icon for Open on the right-click menu, as `icon_size` rows of pixels ready for a menu:
     /// a file's is that of the app that opens it, and anything else has its own. None if the
     /// file's type has no app.
     fn open_icon(&self, target: Target, open_with: Option<&OpenWith>) -> Option<Vec<u32>> {
-        if let Target::Item(index) = target {
-            let (name, is_dir) = {
-                let entries = self.entries.borrow();
-                let entry = entries.get(index as usize)?;
-                (entry.file_name().to_string(), entry.is_dir)
-            };
-            if !is_dir {
-                // For a shortcut, `open_with` has the type of the file that it leads to.
-                let extension = match open_with {
-                    Some(open_with) => open_with.extension(),
-                    None => fs_model::dotted_extension(&name),
-                };
-                match open_with::opener(extension) {
-                    Opener::App(app) => {
-                        let icon = open_with::opener_icon(&app, self.icon_size())?;
-                        let pixels = self.menu_pixels(icon);
-                        unsafe { DeleteObject(icon) };
-                        return pixels;
-                    }
-                    Opener::Itself => {}
-                    Opener::None => return None,
+        if let Some(extension) = self.opened_extension(target, open_with) {
+            match open_with::opener(&extension) {
+                Opener::App(app) => {
+                    let icon = open_with::opener_icon(&app, self.icon_size())?;
+                    let pixels = self.menu_pixels(icon);
+                    unsafe { DeleteObject(icon) };
+                    return pixels;
                 }
+                Opener::Itself => {}
+                Opener::None => return None,
             }
         }
         let icon = match target {
