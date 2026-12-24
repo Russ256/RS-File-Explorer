@@ -23,11 +23,11 @@ On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **sk
 
 ```
 rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu
-cargo clippy --target x86_64-pc-windows-msvc            # needs no Windows linker
+cargo clippy --target x86_64-pc-windows-msvc            # needs llvm-rc (package llvm), but no Windows linker
 cargo build --release --target x86_64-pc-windows-gnu    # needs gcc-mingw-w64-x86-64; makes a runnable .exe
 ```
 
-There are no UI tests in the repository, and no workflow that checks pushes or pull requests. `.github/workflows/release.yml` is run by hand to publish a release (see `README.md`); it stamps the version typed in, so `Cargo.toml`'s isn't raised for a release.
+`.github/workflows/ci.yml` runs the formatting check, the unit tests and Clippy (for the Windows target, with warnings as errors) on pull requests and `main`; run the same before pushing. `claude-review.yml` has Claude review pull requests, and `claude.yml` answers `@claude` in comments. `.github/workflows/release.yml` is run by hand to publish a release (see `README.md`); it stamps the version typed in, so `Cargo.toml`'s isn't raised for a release.
 
 ### UI tests
 

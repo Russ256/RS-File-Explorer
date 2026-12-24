@@ -1,0 +1,41 @@
+# Checks the formatting, runs the unit tests, and checks the code for mistakes, the Windows
+# code too. It runs on Linux, which costs less than Windows and can do all of this.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # build.rs compiles the Windows resources with llvm-rc.
+      - name: Get what Clippy needs for Windows
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          sudo apt-get update -qq
+          sudo apt-get install -qq --no-install-recommends llvm
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      # Without the target, this would skip all the code that is only for Windows.
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings

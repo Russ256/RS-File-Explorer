@@ -42,7 +42,9 @@ pub fn parse_info(bytes: &[u8]) -> Option<(PathBuf, u64)> {
     };
     let raw = bytes.get(start..start + chars * 2)?;
     let units: Vec<u16> = raw
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
