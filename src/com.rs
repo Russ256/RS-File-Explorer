@@ -103,9 +103,11 @@ pub unsafe fn from_wide_ptr(text: *const u16) -> String {
     }
 }
 
-/// Reads and frees text that Windows allocated for us. None if it is null.
-pub unsafe fn take_text(text: PWSTR) -> Option<String> {
-    if text.is_null() {
+/// Calls something that hands out text, and reads and frees that. None if it fails: what it then
+/// leaves in place of the text can be anything.
+pub fn get_text(call: impl FnOnce(*mut PWSTR) -> HRESULT) -> Option<String> {
+    let mut text: PWSTR = null_mut();
+    if call(&mut text) < 0 || text.is_null() {
         return None;
     }
     unsafe {

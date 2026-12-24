@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, HRESULT, PWSTR, w};
 
-use crate::com::{Com, create, from_wide, get, method, take_text, wide, wide_path};
+use crate::com::{Com, create, from_wide, get, get_text, method, wide, wide_path};
 use crate::dnd;
 use crate::fs_model;
 
@@ -407,9 +407,7 @@ fn handler_text(app: &Com, index: usize) -> Option<String> {
     unsafe {
         let get: unsafe extern "system" fn(*mut c_void, *mut PWSTR) -> HRESULT =
             method(app.0, index);
-        let mut text: PWSTR = null_mut();
-        get(app.0, &mut text);
-        take_text(text)
+        get_text(|text| get(app.0, text))
     }
 }
 

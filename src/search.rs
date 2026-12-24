@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
 
-use crate::com::{Com, check, create, get, method, take_text, wide, wide_path};
+use crate::com::{Com, check, create, get, get_text, method, wide, wide_path};
 use crate::fs_model::{self, Entry};
 
 /// The argument that makes the app search instead of opening a window. What to search for and
@@ -358,9 +358,7 @@ fn find(text: &str, folder: &Path, mut each: impl FnMut(String) -> bool) -> Resu
             let found = Com(found);
             // IShellItem::GetDisplayName. It fails for what isn't a file, such as a mail.
             let name: GetName = method(found.0, 5);
-            let mut text: PWSTR = null_mut();
-            name(found.0, SIGDN_FILESYSPATH, &mut text);
-            let Some(path) = take_text(text) else {
+            let Some(path) = get_text(|text| name(found.0, SIGDN_FILESYSPATH, text)) else {
                 continue;
             };
             if !each(path) {

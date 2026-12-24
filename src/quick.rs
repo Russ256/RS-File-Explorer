@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
 
-use crate::com::{Com, get, method, take_text, wide_path};
+use crate::com::{Com, get, get_text, method, wide_path};
 use crate::fs_model;
 use crate::jump_list;
 use crate::recycle;
@@ -59,9 +59,7 @@ impl Item {
         unsafe {
             let get: unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT =
                 method(self.0.0, 5);
-            let mut text: PWSTR = null_mut();
-            get(self.0.0, kind, &mut text);
-            take_text(text)
+            get_text(|text| get(self.0.0, kind, text))
         }
     }
 
@@ -314,9 +312,8 @@ pub fn unpin(owner: HWND, path: &Path) -> bool {
 pub fn watch(window: HWND, message: u32) -> u32 {
     unsafe {
         // The list is kept in a file in this folder, which is written whoever changes it.
-        let mut recent: PWSTR = null_mut();
-        SHGetKnownFolderPath(&FOLDERID_Recent, 0, null_mut(), &mut recent);
-        let Some(recent) = take_text(recent) else {
+        let recent = get_text(|text| SHGetKnownFolderPath(&FOLDERID_Recent, 0, null_mut(), text));
+        let Some(recent) = recent else {
             return 0;
         };
         let path = PathBuf::from(recent).join("AutomaticDestinations");

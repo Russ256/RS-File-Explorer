@@ -398,7 +398,10 @@ $picture.Dispose()
 
 $app = $null
 try {
-    $app = Start-Process $Exe -ArgumentList $folder -PassThru
+    # What it says if it panics is kept, to be shown if it stops by itself.
+    $complaints = [System.IO.Path]::GetTempFileName()
+    $app = Start-Process $Exe -ArgumentList $folder -PassThru -RedirectStandardError $complaints
+    $null = $app.Handle # without this, its exit code can't be read later
     Check 'the window opens' { $app.Refresh(); $app.MainWindowHandle -ne 0 }
     [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
     Check 'the folder is listed' { (Find-Item 'one.txt') -and (Find-Item 'Alpha') }
@@ -902,7 +905,15 @@ try {
         [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($table -join "`n") + "`n")
     }
     if ($app) {
-        if (-not $app.HasExited) { $app.Kill() }
+        if (-not $app.HasExited) {
+            $app.Kill()
+        } else {
+            Write-Host ('The app stopped by itself, with exit code 0x{0:X8}' -f $app.ExitCode)
+            Get-Content $complaints | Write-Host
+            Start-Sleep 5
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001 } -MaxEvents 3 -ErrorAction SilentlyContinue |
+                ForEach-Object { Write-Host $_.Message }
+        }
         $app.WaitForExit(5000) | Out-Null
     }
     Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
