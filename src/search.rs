@@ -26,9 +26,6 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, GetProcessId, INFINITE, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
-use windows_sys::Win32::System::Time::{
-    FileTimeToSystemTime, SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime,
-};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
@@ -394,26 +391,26 @@ fn name(item: &Com, kind: SIGDN) -> Option<String> {
 /// The line for an item that is inside a ZIP file or the like. None if it is something else.
 fn archived(item: &Com) -> Option<String> {
     type GetAttributes = unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> HRESULT;
+    type GetTime =
+        unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut FILETIME) -> HRESULT;
     type GetNumber =
         unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut u64) -> HRESULT;
     let path = name(item, SIGDN_DESKTOPABSOLUTEPARSING)?;
     fs_model::archive_of(Path::new(&path))?;
     let item = item.query(&IID_ISHELLITEM2).ok()?;
-    let (mut attributes, mut size) = (0, 0);
+    let (mut attributes, mut time, mut size) = (0, FILETIME::default(), 0);
     unsafe {
-        // IShellItem::GetAttributes and IShellItem2::GetUInt64. What an item doesn't have
-        // stays 0.
+        // IShellItem::GetAttributes, and IShellItem2's GetFileTime and GetUInt64. What an item
+        // doesn't have stays 0.
         let get_attributes: GetAttributes = method(item.0, 6);
         get_attributes(item.0, SFGAO_FOLDER | SFGAO_STREAM, &mut attributes);
-        let get_number: GetNumber = method(item.0, 18);
+        let get_time: GetTime = method(item.0, 15);
+        get_time(item.0, &DATE_MODIFIED, &mut time);
+        let get_number: GetNumber = method(item.0, 19);
         get_number(item.0, &SIZE, &mut size);
     }
     // An archive in the archive is both.
     let is_dir = attributes & (SFGAO_FOLDER | SFGAO_STREAM) == SFGAO_FOLDER;
-    Some(fs_model::archived_line(
-        &path,
-        is_dir,
-        size,
-        modified(&item),
-    ))
+    let time = u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    Some(fs_model::archived_line(&path, is_dir, size, time))
 }
