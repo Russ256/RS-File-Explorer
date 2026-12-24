@@ -1153,6 +1153,7 @@ try {
     Check 'folders open in the same window at first' {
         [Native]::OptionButton('Open each folder in the sa&me window')[3] -eq 1
     }
+    Save-Screen '18-general-same'
     Click-OptionButton 'Open each folder in its own &window'
     Save-Screen '18-general'
     Send-Keys '{ENTER}'
@@ -1163,8 +1164,7 @@ try {
         "$explorers" -eq "$((Get-ItemProperty "$explorerKey\CabinetState").Settings)"
     }
     Click-Item 'page.html' # not the selected one, which a click would start naming
-    Send-Keys '{HOME}' # the list may be scrolled down
-    Click-Item 'Alpha'
+    Send-Keys '{HOME}' # to Alpha
     Send-Keys '{ENTER}'
     Check 'a folder opens in a window of its own' {
         Get-Process $name | Where-Object { $_.Id -ne $app.Id -and $_.MainWindowTitle -like '*Alpha - *' }
@@ -1179,8 +1179,7 @@ try {
     Send-Keys '{ENTER}'
 
     Click-Item 'one.txt'
-    Send-Keys '{HOME}' # the list may be scrolled down
-    Click-Item 'Alpha'
+    Send-Keys '{HOME}' # to Alpha
     Send-Keys '{ENTER}'
     Check 'open a folder' { Find-Item 'Inner' }
     Save-Screen '5-inner-folder'

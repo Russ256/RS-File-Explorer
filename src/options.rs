@@ -13,6 +13,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
@@ -24,6 +25,11 @@ const VIEW_TAB: PCWSTR = 3 as PCWSTR;
 const LIST: i32 = 100;
 const SAME_WINDOW: i32 = 110;
 const OWN_WINDOW: i32 = 111;
+/// The picture beside those two, and the icons of shell32.dll that Explorer has there: one window
+/// for the first, and several for the second.
+const PICTURE: i32 = 112;
+const ONE_WINDOW_ICON: PCWSTR = 184 as PCWSTR;
+const WINDOWS_ICON: PCWSTR = 185 as PCWSTR;
 /// The place in `Options::ticks` of the choice between those two. The rest are on the View tab.
 const OWN_WINDOW_BIT: isize = 12;
 /// Where a dialog has room for a number of ours, which windows-sys doesn't say.
@@ -563,6 +569,23 @@ fn read_list(list: HWND) -> isize {
     bits
 }
 
+/// Sets the picture beside the choice of window on the General tab, or takes it away.
+fn show_picture(page: HWND, own_window: Option<bool>) {
+    unsafe {
+        let icon = own_window.map_or(null_mut(), |own| {
+            let name = if own { WINDOWS_ICON } else { ONE_WINDOW_ICON };
+            let size = GetSystemMetricsForDpi(SM_CXICON, GetDpiForWindow(page));
+            let shell = GetModuleHandleW(w!("shell32.dll"));
+            LoadImageW(shell, name, IMAGE_ICON, size, size, 0)
+        });
+        let set = (STM_SETIMAGE, IMAGE_ICON as usize, icon as isize);
+        let old = SendDlgItemMessageW(page, PICTURE, set.0, set.1, set.2);
+        if old != 0 {
+            DestroyIcon(old as HICON);
+        }
+    }
+}
+
 /// Posted to a tab when a tick may have changed, for when the list is done with the click or key.
 const WM_TICKED: u32 = WM_APP;
 
@@ -578,6 +601,7 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                     let own = bits >> OWN_WINDOW_BIT & 1 != 0;
                     let picked = if own { OWN_WINDOW } else { SAME_WINDOW };
                     CheckRadioButton(page, SAME_WINDOW, OWN_WINDOW, picked);
+                    show_picture(page, Some(own));
                 } else {
                     fill_list(list, bits);
                 }
@@ -586,9 +610,17 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
             }
             // Makes Apply available if there is something to apply.
             WM_TICKED | WM_COMMAND => {
-                let changed = read_page(page).0 != GetWindowLongPtrW(page, DWLP_USER);
+                let bits = read_page(page).0;
+                if list.is_null() {
+                    show_picture(page, Some(bits != 0));
+                }
+                let changed = bits != GetWindowLongPtrW(page, DWLP_USER);
                 let message = if changed { PSM_CHANGED } else { PSM_UNCHANGED };
                 SendMessageW(sheet, message, page as usize, 0);
+                1
+            }
+            WM_DESTROY if list.is_null() => {
+                show_picture(page, None);
                 1
             }
             WM_NOTIFY => {

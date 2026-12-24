@@ -19,8 +19,8 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows_sys::Win32::UI::Shell::{
-    SHCreateItemFromParsingName, SHELLSTATEA, SHGetSetSettings, SIIGBF, SIIGBF_ICONONLY,
-    SIIGBF_RESIZETOFIT, SIIGBF_SCALEUP, SSF_ICONSONLY,
+    SHCreateItemFromParsingName, SHGetSetSettings, SIIGBF, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    SIIGBF_SCALEUP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows_sys::core::{GUID, HRESULT};
@@ -124,13 +124,10 @@ impl Pictures {
     /// Sets whether to show icons only, never thumbnails.
     pub fn set_icons_only(&self, icons_only: bool) {
         if self.icons_only.replace(icons_only) != icons_only {
-            // Windows' code in this process remembers the setting, and makes no thumbnails until
-            // it is told of the change this way.
-            let mut state = SHELLSTATEA {
-                _bitfield2: i32::from(icons_only) << 4, // fIconsOnly
-                ..Default::default()
-            };
-            unsafe { SHGetSetSettings(&mut state, SSF_ICONSONLY, 1) };
+            // Windows' code in this process remembers File Explorer's settings, and makes no
+            // thumbnails until it reads them again. This only asks it to: giving it the new
+            // value would also write the others that it remembers, which may be out of date.
+            unsafe { SHGetSetSettings(null_mut(), 0, 1) };
             self.clear();
         }
     }
