@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
+use windows_sys::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HBITMAP};
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, WIN32_FIND_DATAW};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, STGM_READ,
@@ -207,7 +207,8 @@ impl OpenWith {
             icons.push((command, app_icon(app, self.icon_size)));
         }
         let store = format!("shell:AppsFolder\\{STORE_APP}");
-        icons.push((STORE, icon_of(&store, self.icon_size)));
+        // As an icon only, it would be a white one that hardly shows.
+        icons.push((STORE, icon_of(&store, self.icon_size, SIIGBF_RESIZETOFIT)));
         for (command, icon) in icons {
             let Some(icon) = icon else { continue };
             unsafe {
@@ -419,14 +420,14 @@ fn app_icon(app: &Object, size: i32) -> Option<HBITMAP> {
     // IAssocHandler::GetName
     let name = handler_text(app, 3)?;
     if name.contains('\\') {
-        icon_of(&name, size)
+        icon_of(&name, size, SIIGBF_ICONONLY)
     } else {
-        icon_of(&format!("shell:AppsFolder\\{name}"), size)
+        icon_of(&format!("shell:AppsFolder\\{name}"), size, SIIGBF_ICONONLY)
     }
 }
 
 /// The icon of anything the shell has a name for. The caller deletes it.
-fn icon_of(name: &str, size: i32) -> Option<HBITMAP> {
+fn icon_of(name: &str, size: i32, how: SIIGBF) -> Option<HBITMAP> {
     unsafe {
         let mut item = Object(null_mut());
         SHCreateItemFromParsingName(
@@ -447,8 +448,18 @@ fn icon_of(name: &str, size: i32) -> Option<HBITMAP> {
         ) -> HRESULT = method(item.0, 3);
         let mut icon: HBITMAP = null_mut();
         let square = SIZE { cx: size, cy: size };
-        let made = get_image(item.0, square, SIIGBF_ICONONLY, &mut icon);
-        (made >= 0 && !icon.is_null()).then_some(icon)
+        let made = get_image(item.0, square, how, &mut icon);
+        if made < 0 || icon.is_null() {
+            return None;
+        }
+        // Menus want the colours premultiplied, which these often aren't.
+        let mut info: BITMAP = std::mem::zeroed();
+        GetObjectW(icon, size_of::<BITMAP>() as i32, (&raw mut info).cast());
+        if info.bmBitsPixel == 32 && !info.bmBits.is_null() {
+            let count = (info.bmWidth * info.bmHeight.abs()) as usize;
+            fs_model::premultiply(std::slice::from_raw_parts_mut(info.bmBits.cast(), count));
+        }
+        Some(icon)
     }
 }
 
