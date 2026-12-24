@@ -156,7 +156,7 @@ const GROUP_ARROW: f32 = 10.5;
 /// each column they are, and how far from the left and top of its group a heading's text has
 /// its space.
 const COLUMNS_TOP: f32 = 30.0;
-const COLUMN_INDENT: f32 = 45.0;
+const COLUMN_INDENT: f32 = 30.0;
 const COLUMN_HEADING_LEFT: f32 = 6.0;
 const COLUMN_HEADING_TOP: f32 = 3.0;
 /// The dark blue of Explorer's group headings.
