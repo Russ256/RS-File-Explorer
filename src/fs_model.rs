@@ -483,9 +483,40 @@ impl Group {
         Group { rank, label }
     }
 
+    /// Puts groups of a column's items in order. Those with no value come first, and dates
+    /// go from old to new.
+    fn cmp_in(&self, other: &Group, column: Column) -> Ordering {
+        let place = |group: &Group| match group.rank {
+            u8::MAX => 0,
+            // Listed from new to old in the filters.
+            rank if column.is_date() => u8::MAX - rank,
+            rank => rank + 1,
+        };
+        place(self)
+            .cmp(&place(other))
+            .then_with(|| cmp_ignore_case(&self.label, &other.label))
+            .then_with(|| self.label.cmp(&other.label))
+    }
+
     /// For items that have no value in the column, such as a folder's size.
     fn unspecified() -> Group {
         Group::new(u8::MAX, "Unspecified")
+    }
+}
+
+/// Items next to each other in the contents pane that are in the same group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupRun {
+    pub label: String,
+    /// The index of the first.
+    pub start: usize,
+    pub count: usize,
+}
+
+impl GroupRun {
+    /// The index after the last.
+    pub fn end(&self) -> usize {
+        self.start + self.count
     }
 }
 
@@ -562,6 +593,37 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
             (8, "A long time ago")
         };
         Group::new(rank, label)
+    }
+
+    /// Brings items that are already sorted together by their groups in a column. Within a
+    /// group they stay in the order they were in.
+    pub fn sort_groups(&self, entries: &mut Vec<Entry>, column: Column, ascending: bool) {
+        let mut items: Vec<(Group, Entry)> = std::mem::take(entries)
+            .into_iter()
+            .map(|entry| (self.group(&entry, column), entry))
+            .collect();
+        items.sort_by(|(a, _), (b, _)| {
+            let order = a.cmp_in(b, column);
+            if ascending { order } else { order.reverse() }
+        });
+        entries.extend(items.into_iter().map(|(_, entry)| entry));
+    }
+
+    /// Where the groups are in items sorted by `sort_groups`.
+    pub fn runs(&self, entries: &[Entry], column: Column) -> Vec<GroupRun> {
+        let mut runs: Vec<GroupRun> = Vec::new();
+        for (start, entry) in entries.iter().enumerate() {
+            let label = self.group(entry, column).label;
+            match runs.last_mut() {
+                Some(run) if run.label == label => run.count += 1,
+                _ => runs.push(GroupRun {
+                    label,
+                    start,
+                    count: 1,
+                }),
+            }
+        }
+        runs
     }
 
     /// The choices to list in a column's filter: the groups that `entries` fall in, and
@@ -1832,6 +1894,73 @@ mod tests {
             labels(Column::Extension, &filters),
             [".log", ".md", ".txt", "Unspecified"]
         );
+    }
+
+    #[test]
+    fn items_are_brought_together_by_group() {
+        let days_ago = |name: &str, is_dir, size, days: i64| {
+            let time = (grouping().today - days) as u64 * 864_000_000_000 + 1;
+            entry(name, is_dir, size, time)
+        };
+        // As sorted by name, with folders first.
+        let items = [
+            days_ago("Apps", true, 0, 1),
+            days_ago("Zoo", true, 0, 0),
+            days_ago("a.txt", false, 1, 0),
+            days_ago("b.txt", false, 5 << 20, 400),
+            days_ago("c.txt", false, 2, 1),
+            entry("d.txt", false, 0, 0),
+        ];
+        let grouped = |column, ascending| {
+            let mut items = items.to_vec();
+            grouping().sort_groups(&mut items, column, ascending);
+            let runs = grouping().runs(&items, column);
+            // The runs cover every item, in order.
+            assert_eq!(runs.iter().map(|run| run.count).sum::<usize>(), items.len());
+            assert!(runs.windows(2).all(|pair| pair[0].end() == pair[1].start));
+            runs.into_iter()
+                .map(|run| {
+                    let names = names(&items[run.start..run.end()]).join(" ");
+                    format!("{}: {names}", run.label)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            grouped(Column::Modified, false),
+            [
+                "Today: Zoo a.txt",
+                "Yesterday: Apps c.txt",
+                "A long time ago: b.txt",
+                "Unspecified: d.txt",
+            ]
+        );
+        assert_eq!(
+            grouped(Column::Modified, true),
+            [
+                "Unspecified: d.txt",
+                "A long time ago: b.txt",
+                "Yesterday: Apps c.txt",
+                "Today: Zoo a.txt",
+            ]
+        );
+        assert_eq!(
+            grouped(Column::Size, false),
+            [
+                "Medium (1 - 128 MB): b.txt",
+                "Tiny (0 - 16 KB): a.txt c.txt",
+                "Empty (0 KB): d.txt",
+                "Unspecified: Apps Zoo",
+            ]
+        );
+        assert_eq!(
+            grouped(Column::Name, true),
+            ["A - H: Apps a.txt b.txt c.txt d.txt", "Q - Z: Zoo"]
+        );
+        assert_eq!(
+            grouped(Column::Type, false),
+            ["Text: a.txt b.txt c.txt d.txt", "File folder: Apps Zoo"]
+        );
+        assert_eq!(grouping().runs(&[], Column::Name), []);
     }
 
     #[test]

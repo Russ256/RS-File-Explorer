@@ -1,0 +1,288 @@
+//! Groups in the contents list, with a heading above each, as in Explorer.
+//!
+//! The list control only has documented support for groups when it holds its own items, and
+//! ours is virtual. Explorer's is too, and gets its groups through two interfaces of the
+//! control that are in no header file: IListView, which the control hands out, and
+//! IOwnerDataCallback, which we implement so that it can ask which items are in a group.
+//! If the control doesn't have them, the items are still in the order of their groups.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+use windows_sys::core::{GUID, HRESULT};
+
+use crate::dnd::{IID_IUNKNOWN, method, same_guid};
+use crate::fs_model::GroupRun;
+
+/// Asks the list control for one of its interfaces.
+const LVM_QUERYINTERFACE: u32 = LVM_FIRST + 189;
+const IID_ILISTVIEW: GUID = GUID::from_u128(0xe5b16af2_3990_4681_a609_1f060cd14269);
+const IID_IOWNERDATACALLBACK: GUID = GUID::from_u128(0x44c09d56_8d3b_419d_a462_7b956b105b47);
+// Places in IListView's vtable.
+const ENSURE_ITEM_VISIBLE: usize = 48;
+const SET_OWNER_DATA_CALLBACK: usize = 112;
+
+/// The groups of a list. A group's id in the control is its index in `Callback::runs`.
+pub struct Groups {
+    list: HWND,
+    /// The control's IListView, or null if it has none. Kept until the app exits.
+    view: Cell<*mut c_void>,
+    callback: &'static Callback,
+}
+
+impl Groups {
+    pub fn new(list: HWND) -> Groups {
+        // The control holds on to it, and is there until the app exits.
+        let callback: &'static Callback = Box::leak(Box::new(Callback {
+            vtable: &CALLBACK_VTABLE,
+            runs: RefCell::new(Vec::new()),
+        }));
+        let mut view: *mut c_void = null_mut();
+        unsafe {
+            SendMessageW(
+                list,
+                LVM_QUERYINTERFACE,
+                &IID_ILISTVIEW as *const _ as usize,
+                &mut view as *mut _ as isize,
+            );
+            if !view.is_null() {
+                let set: unsafe extern "system" fn(*mut c_void, *const Callback) -> HRESULT =
+                    method(view, SET_OWNER_DATA_CALLBACK);
+                if set(view, callback) < 0 {
+                    view = null_mut();
+                }
+            }
+        }
+        Groups {
+            list,
+            view: Cell::new(view),
+            callback,
+        }
+    }
+
+    /// Whether the list has groups now.
+    pub fn shown(&self) -> bool {
+        !self.callback.runs.borrow().is_empty()
+    }
+
+    /// Puts the list's items in these groups, or in none. Those that were collapsed stay so
+    /// if `keep_collapsed`. The list's item count must be set afterwards.
+    pub fn show(&self, runs: Vec<GroupRun>, keep_collapsed: bool) {
+        if self.view.get().is_null() || (runs.is_empty() && !self.shown()) {
+            return;
+        }
+        let collapsed = if keep_collapsed {
+            self.collapsed()
+        } else {
+            Vec::new()
+        };
+        self.send(LVM_ENABLEGROUPVIEW, 0, 0);
+        self.send(LVM_REMOVEALLGROUPS, 0, 0);
+        // The control asks about them as soon as it has them.
+        *self.callback.runs.borrow_mut() = runs.clone();
+        for (id, run) in runs.iter().enumerate() {
+            let text = format!("{} ({})", run.label, run.count);
+            let mut text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            let mut group: LVGROUP = unsafe { std::mem::zeroed() };
+            group.cbSize = size_of::<LVGROUP>() as u32;
+            group.mask = LVGF_HEADER | LVGF_GROUPID | LVGF_STATE | LVGF_ITEMS;
+            group.pszHeader = text.as_mut_ptr();
+            group.iGroupId = id as i32;
+            group.cItems = run.count as u32;
+            group.stateMask = LVGS_COLLAPSIBLE | LVGS_COLLAPSED;
+            group.state = LVGS_COLLAPSIBLE;
+            if collapsed.contains(&run.label) {
+                group.state |= LVGS_COLLAPSED;
+            }
+            // -1 puts it after the others.
+            self.send(LVM_INSERTGROUP, usize::MAX, &group as *const _ as isize);
+        }
+        if !runs.is_empty() {
+            self.send(LVM_ENABLEGROUPVIEW, 1, 0);
+        }
+    }
+
+    /// The labels of the groups that are collapsed.
+    fn collapsed(&self) -> Vec<String> {
+        let runs = self.callback.runs.borrow().clone();
+        let state = |id| self.send(LVM_GETGROUPSTATE, id, LVGS_COLLAPSED as isize) as u32;
+        runs.into_iter()
+            .enumerate()
+            .filter(|&(id, _)| state(id) & LVGS_COLLAPSED != 0)
+            .map(|(_, run)| run.label)
+            .collect()
+    }
+
+    /// An item as the control's newer calls know it: by its index and its group's.
+    fn place(&self, index: i32) -> LVITEMINDEX {
+        LVITEMINDEX {
+            iItem: index,
+            iGroup: self.callback.group_of(index).unwrap_or(0),
+        }
+    }
+
+    /// Part of an item's place in the list (one of the `LVIR_` values).
+    pub fn item_rect(&self, index: i32, part: u32) -> RECT {
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        rect.left = part as i32;
+        let to = &mut rect as *mut _ as isize;
+        if self.shown() {
+            let place = self.place(index);
+            self.send(LVM_GETITEMINDEXRECT, &place as *const _ as usize, to);
+        } else {
+            self.send(LVM_GETITEMRECT, index as usize, to);
+        }
+        rect
+    }
+
+    /// Scrolls an item into sight.
+    pub fn ensure_visible(&self, index: usize) {
+        if !self.shown() {
+            self.send(LVM_ENSUREVISIBLE, index, 0);
+            return;
+        }
+        let view = self.view.get();
+        unsafe {
+            let ensure: unsafe extern "system" fn(*mut c_void, LVITEMINDEX, i32) -> HRESULT =
+                method(view, ENSURE_ITEM_VISIBLE);
+            ensure(view, self.place(index as i32), 0);
+        }
+    }
+
+    fn send(&self, msg: u32, wparam: usize, lparam: isize) -> isize {
+        unsafe { SendMessageW(self.list, msg, wparam, lparam) }
+    }
+}
+
+/// Our IOwnerDataCallback. It is never freed, so it doesn't count its references.
+#[repr(C)]
+struct Callback {
+    vtable: &'static CallbackVtable,
+    runs: RefCell<Vec<GroupRun>>,
+}
+
+impl Callback {
+    fn group_of(&self, index: i32) -> Option<i32> {
+        let index = usize::try_from(index).ok()?;
+        let group = self.runs.borrow().partition_point(|run| run.end() <= index);
+        (group < self.runs.borrow().len()).then_some(group as i32)
+    }
+
+    fn item_at(&self, group: i32, position: i32) -> Option<i32> {
+        let runs = self.runs.borrow();
+        let run = runs.get(usize::try_from(group).ok()?)?;
+        let position = usize::try_from(position).ok()?;
+        (position < run.count).then_some((run.start + position) as i32)
+    }
+}
+
+#[repr(C)]
+struct CallbackVtable {
+    query_interface:
+        unsafe extern "system" fn(*const Callback, *const GUID, *mut *const c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*const Callback) -> u32,
+    release: unsafe extern "system" fn(*const Callback) -> u32,
+    get_item_position: unsafe extern "system" fn(*const Callback, i32, *mut POINT) -> HRESULT,
+    set_item_position: unsafe extern "system" fn(*const Callback, i32, POINT) -> HRESULT,
+    get_item_in_group: unsafe extern "system" fn(*const Callback, i32, i32, *mut i32) -> HRESULT,
+    get_item_group: unsafe extern "system" fn(*const Callback, i32, i32, *mut i32) -> HRESULT,
+    get_item_group_count: unsafe extern "system" fn(*const Callback, i32, *mut i32) -> HRESULT,
+    on_cache_hint: unsafe extern "system" fn(*const Callback, LVITEMINDEX, LVITEMINDEX) -> HRESULT,
+}
+
+static CALLBACK_VTABLE: CallbackVtable = CallbackVtable {
+    query_interface,
+    add_ref: count_ref,
+    release: count_ref,
+    get_item_position,
+    set_item_position,
+    get_item_in_group,
+    get_item_group,
+    get_item_group_count,
+    on_cache_hint,
+};
+
+unsafe extern "system" fn query_interface(
+    this: *const Callback,
+    iid: *const GUID,
+    out: *mut *const c_void,
+) -> HRESULT {
+    unsafe {
+        let known = [IID_IUNKNOWN, IID_IOWNERDATACALLBACK];
+        let found = known.iter().any(|known| same_guid(&*iid, known));
+        *out = if found { this.cast() } else { null() };
+        if found { S_OK } else { E_NOINTERFACE }
+    }
+}
+
+unsafe extern "system" fn count_ref(_this: *const Callback) -> u32 {
+    1
+}
+
+// Items can't be put anywhere by hand.
+unsafe extern "system" fn get_item_position(
+    _this: *const Callback,
+    _index: i32,
+    _position: *mut POINT,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "system" fn set_item_position(
+    _this: *const Callback,
+    _index: i32,
+    _position: POINT,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+/// Answers one of the control's questions.
+unsafe fn answer(to: *mut i32, found: Option<i32>) -> HRESULT {
+    match found {
+        Some(value) => {
+            unsafe { *to = value };
+            S_OK
+        }
+        None => E_INVALIDARG,
+    }
+}
+
+/// The item that is `position` items into a group.
+unsafe extern "system" fn get_item_in_group(
+    this: *const Callback,
+    group: i32,
+    position: i32,
+    index: *mut i32,
+) -> HRESULT {
+    unsafe { answer(index, (*this).item_at(group, position)) }
+}
+
+/// The group an item is in. An item could be in several, but ours are in one.
+unsafe extern "system" fn get_item_group(
+    this: *const Callback,
+    index: i32,
+    _occurrence: i32,
+    group: *mut i32,
+) -> HRESULT {
+    unsafe { answer(group, (*this).group_of(index)) }
+}
+
+unsafe extern "system" fn get_item_group_count(
+    _this: *const Callback,
+    _index: i32,
+    count: *mut i32,
+) -> HRESULT {
+    unsafe { answer(count, Some(1)) }
+}
+
+unsafe extern "system" fn on_cache_hint(
+    _this: *const Callback,
+    _first: LVITEMINDEX,
+    _last: LVITEMINDEX,
+) -> HRESULT {
+    S_OK
+}

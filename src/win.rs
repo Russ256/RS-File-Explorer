@@ -46,8 +46,10 @@ use windows_sys::core::{GUID, PCWSTR, w};
 use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
-    self, Column, Columns, DropAction, Entry, Filters, Group, Grouping, History, PinChoice, View,
+    self, Column, Columns, DropAction, Entry, Filters, Group, GroupRun, Grouping, History,
+    PinChoice, View,
 };
+use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
 use crate::options::{self, Options};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
@@ -398,6 +400,9 @@ struct App {
     file_icons: RefCell<HashMap<String, i32>>,
     /// The column the contents pane is sorted by, and whether it is ascending.
     sort: Cell<(Column, bool)>,
+    /// The column it is grouped by, if any, and whether the groups are in ascending order.
+    group_by: Cell<Option<(Column, bool)>>,
+    groups: Groups,
     /// The Back/Forward/Up/Refresh buttons.
     toolbar: HWND,
     options: Cell<Options>,
@@ -1729,7 +1734,7 @@ impl App {
 
     /// The Sort button's menu: every column, shown or not, and the two directions, with a
     /// dot by the ones in use. As in Explorer, only the first columns are on the menu itself,
-    /// and the others are under More.
+    /// and the others are under More. Group by has the same choices for the groups.
     fn sort_menu(&self) {
         // Finishes a name being typed, as sorting moves the items.
         unsafe { SetFocus(self.list) };
@@ -1739,6 +1744,12 @@ impl App {
         const FIRST: usize = 3;
         const ASCENDING: usize = COLUMNS + 1;
         const DESCENDING: usize = COLUMNS + 2;
+        // For grouping, the columns come after this, by number.
+        const GROUP: usize = 100;
+        const GROUP_NONE: usize = GROUP + COLUMNS;
+        const GROUP_ASCENDING: usize = GROUP + COLUMNS + 1;
+        const GROUP_DESCENDING: usize = GROUP + COLUMNS + 2;
+        let group_by = self.group_by.get();
         let picked = unsafe {
             let menu = CreatePopupMenu();
             let more = CreatePopupMenu();
@@ -1767,12 +1778,57 @@ impl App {
                 direction as u32,
                 MF_BYCOMMAND,
             );
+            let groups = CreatePopupMenu();
+            for column in Column::ALL {
+                let id = GROUP + column as usize;
+                AppendMenuW(groups, MF_STRING, id, wide(column.title()).as_ptr());
+            }
+            AppendMenuW(groups, MF_STRING, GROUP_NONE, w!("(&None)"));
+            let used = group_by.map_or(GROUP_NONE, |(column, _)| GROUP + column as usize);
+            let (first, last) = (GROUP as u32, GROUP_NONE as u32);
+            CheckMenuRadioItem(groups, first, last, used as u32, MF_BYCOMMAND);
+            AppendMenuW(groups, MF_SEPARATOR, 0, null());
+            let grey = if group_by.is_none() { MF_GRAYED } else { 0 };
+            AppendMenuW(groups, MF_STRING | grey, GROUP_ASCENDING, w!("&Ascending"));
+            AppendMenuW(
+                groups,
+                MF_STRING | grey,
+                GROUP_DESCENDING,
+                w!("&Descending"),
+            );
+            if let Some((_, ascending)) = group_by {
+                let direction = if ascending {
+                    GROUP_ASCENDING
+                } else {
+                    GROUP_DESCENDING
+                };
+                CheckMenuRadioItem(
+                    groups,
+                    GROUP_ASCENDING as u32,
+                    GROUP_DESCENDING as u32,
+                    direction as u32,
+                    MF_BYCOMMAND,
+                );
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_POPUP, groups as usize, w!("&Group by"));
             self.drop_menu(CMD_SORT, menu)
         };
         match picked {
             0 => {}
             ASCENDING => self.sort_by(by, true),
             DESCENDING => self.sort_by(by, false),
+            GROUP_NONE => self.set_group_by(None),
+            GROUP_ASCENDING | GROUP_DESCENDING => {
+                let ascending = picked == GROUP_ASCENDING;
+                self.set_group_by(group_by.map(|(column, _)| (column, ascending)));
+            }
+            GROUP.. => {
+                let column = Column::ALL[picked - GROUP];
+                if group_by.is_none_or(|(used, _)| used != column) {
+                    self.set_group_by(Some((column, !column.starts_descending())));
+                }
+            }
             // The column it is already sorted by keeps its direction.
             _ => {
                 let column = Column::ALL[picked - 1];
@@ -2220,6 +2276,9 @@ impl App {
         };
         let entries = self.prepare_entries(entries);
         let count = entries.len();
+        let runs = self.group_runs(&entries);
+        // Groups collapsed in another folder don't matter to this one.
+        let same_folder = recycle::same_path(&self.current.borrow(), &path);
         // Replacing the list frees the previous folder's entries.
         *self.entries.borrow_mut() = entries;
         self.file_icons.borrow_mut().clear();
@@ -2235,10 +2294,9 @@ impl App {
             &none as *const _ as isize,
         );
         self.fit_names();
+        self.groups.show(runs, same_folder);
         send(self.list, LVM_SETITEMCOUNT, count, 0);
-        if count > 0 {
-            send(self.list, LVM_ENSUREVISIBLE, 0, 0);
-        }
+        self.scroll_to_top();
         unsafe { InvalidateRect(self.list, null(), 1) };
         *self.crumbs.borrow_mut() = build_crumbs(&self.current.borrow());
         *self.address_error.borrow_mut() = error;
@@ -2391,7 +2449,14 @@ impl App {
         let focused = next(-1, LVNI_FOCUSED);
         // Where a Shift+click selects from.
         let mark = send(self.list, LVM_GETSELECTIONMARK, 0, 0);
-        let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0);
+        let in_rows = matches!(self.view.get(), View::Details | View::Content);
+        let old_count = self.entries.borrow().len();
+        let top = if in_rows && old_count > 0 {
+            self.first_in_sight(old_count)
+        } else {
+            0
+        };
+        let top_place = self.item_rect(top as i32, LVIR_BOUNDS).top;
 
         let new_place = fs_model::new_positions(&self.entries.borrow(), &entries);
         let moved = |index: isize| {
@@ -2410,8 +2475,11 @@ impl App {
             }
         }
         let count = entries.len();
+        let runs = self.group_runs(&entries);
         *self.entries.borrow_mut() = entries;
         self.fit_names();
+        send(self.list, WM_SETREDRAW, 0, 0);
+        self.groups.show(runs, true);
         send(
             self.list,
             LVM_SETITEMCOUNT,
@@ -2447,15 +2515,12 @@ impl App {
 
         // Keep the same item at the top, unless the list was scrolled all the way up. The
         // views that aren't in rows stay scrolled where they were.
-        if top > 0 && matches!(self.view.get(), View::Details | View::Content) {
-            let wanted = moved(top).map_or(top, |i| i as isize);
-            let now = send(self.list, LVM_GETTOPINDEX, 0, 0);
-            let mut row: RECT = unsafe { std::mem::zeroed() };
-            row.left = LVIR_BOUNDS as i32;
-            send(self.list, LVM_GETITEMRECT, 0, &mut row as *mut _ as isize);
-            let distance = (wanted - now) * (row.bottom - row.top) as isize;
-            send(self.list, LVM_SCROLL, 0, distance);
+        if top > 0 && count > 0 {
+            let wanted = moved(top as isize).unwrap_or(top).min(count - 1);
+            let distance = self.item_rect(wanted as i32, LVIR_BOUNDS).top - top_place;
+            send(self.list, LVM_SCROLL, 0, distance as isize);
         }
+        send(self.list, WM_SETREDRAW, 1, 0);
         unsafe { InvalidateRect(self.list, null(), 1) };
         self.update_status();
     }
@@ -3105,12 +3170,34 @@ impl App {
         }
     }
 
-    fn sort_entries(&self, entries: &mut [Entry]) {
+    /// Puts items in the order to show them in: by group, if they are grouped, and sorted
+    /// within each.
+    fn sort_entries(&self, entries: &mut Vec<Entry>) {
         let (by, ascending) = self.sort.get();
         let kinds = self.kinds.borrow();
         fs_model::sort_entries(entries, by, ascending, |e| {
             kinds[e.kind as usize].type_name.as_str()
         });
+        if let Some((column, ascending)) = self.grouped_by(entries) {
+            self.grouping(&kinds)
+                .sort_groups(entries, column, ascending);
+        }
+    }
+
+    /// How to group these items. Drives aren't grouped, as they have none of the columns.
+    fn grouped_by(&self, entries: &[Entry]) -> Option<(Column, bool)> {
+        let drives = entries
+            .first()
+            .is_some_and(|entry| fs_model::is_drive_root(&entry.name));
+        self.group_by.get().filter(|_| !drives)
+    }
+
+    /// The groups that items sorted by `sort_entries` are in. None if they aren't grouped.
+    fn group_runs(&self, entries: &[Entry]) -> Vec<GroupRun> {
+        self.grouped_by(entries).map_or(Vec::new(), |(column, _)| {
+            let kinds = self.kinds.borrow();
+            self.grouping(&kinds).runs(entries, column)
+        })
     }
 
     /// A click on a column header: sort by that column, or flip the order if it already is.
@@ -3129,11 +3216,25 @@ impl App {
     }
 
     fn sort_by(&self, by: Column, ascending: bool) {
-        if self.sort.replace((by, ascending)) == (by, ascending) {
-            return;
+        if self.sort.replace((by, ascending)) != (by, ascending) {
+            self.order_changed();
         }
-        let mut entries = std::mem::take(&mut *self.entries.borrow_mut());
+    }
+
+    /// Groups the contents by a column, in ascending or descending order, or not at all.
+    fn set_group_by(&self, group_by: Option<(Column, bool)>) {
+        if self.group_by.replace(group_by) != group_by {
+            self.order_changed();
+            self.scroll_to_top();
+        }
+    }
+
+    /// Puts the items in order again after the sorting or grouping changed.
+    fn order_changed(&self) {
+        let mut entries = self.entries.borrow().clone();
         self.sort_entries(&mut entries);
+        let count = entries.len();
+        let runs = self.group_runs(&entries);
         *self.entries.borrow_mut() = entries;
         self.update_headings();
 
@@ -3145,6 +3246,10 @@ impl App {
             usize::MAX,
             &none as *const _ as isize,
         );
+        if self.groups.shown() || !runs.is_empty() {
+            self.groups.show(runs, true);
+            send(self.list, LVM_SETITEMCOUNT, count, LVSICF_NOSCROLL as isize);
+        }
         unsafe { InvalidateRect(self.list, null(), 1) };
     }
 
@@ -3215,9 +3320,7 @@ impl App {
         let mut all = self.entries.borrow().clone();
         all.append(&mut self.filtered_out.borrow_mut());
         let entries = self.filter_entries(all);
-        if !self.entries.borrow().is_empty() {
-            send(self.list, LVM_ENSUREVISIBLE, 0, 0);
-        }
+        self.scroll_to_top();
         self.replace_entries(entries);
         self.update_headings();
     }
@@ -3411,8 +3514,19 @@ impl App {
         change();
         if keep >= 0 {
             // Scrolling back up to it from the end leaves it at the top.
-            send(self.list, LVM_ENSUREVISIBLE, count - 1, 0);
-            send(self.list, LVM_ENSUREVISIBLE, keep as usize, 0);
+            self.groups.ensure_visible(count - 1);
+            self.groups.ensure_visible(keep as usize);
+        }
+    }
+
+    /// Scrolls the list all the way up, to the first group's heading if it has groups.
+    fn scroll_to_top(&self) {
+        if self.entries.borrow().is_empty() {
+            return;
+        }
+        self.groups.ensure_visible(0);
+        if self.groups.shown() {
+            send(self.list, WM_VSCROLL, SB_TOP as usize, 0);
         }
     }
 
@@ -3614,11 +3728,7 @@ impl App {
 
     /// Part of an item's place in the list (one of the `LVIR_` values).
     fn item_rect(&self, index: i32, part: u32) -> RECT {
-        let mut rc: RECT = unsafe { std::mem::zeroed() };
-        rc.left = part as i32;
-        let rect = &mut rc as *mut _ as isize;
-        send(self.list, LVM_GETITEMRECT, index as usize, rect);
-        rc
+        self.groups.item_rect(index, part)
     }
 
     /// Lays out an item in the tiles or content view.
@@ -4461,7 +4571,7 @@ impl App {
                 index,
                 &item as *const _ as isize,
             );
-            send(self.list, LVM_ENSUREVISIBLE, index, 0);
+            self.groups.ensure_visible(index);
         }
     }
 
@@ -4858,13 +4968,7 @@ impl App {
                     send(self.tree, TVM_GETITEMRECT, 1, &mut rc as *mut _ as isize);
                 }
                 Target::Item(index) => {
-                    rc.left = LVIR_BOUNDS as i32;
-                    send(
-                        self.list,
-                        LVM_GETITEMRECT,
-                        index as usize,
-                        &mut rc as *mut _ as isize,
-                    );
+                    rc = self.item_rect(index, LVIR_BOUNDS);
                 }
                 Target::Quick(_) => {
                     unsafe { *(&mut rc as *mut RECT as *mut HTREEITEM) = quick_item };
@@ -5420,7 +5524,8 @@ impl App {
                 Some(0)
             }
             (ID_LIST, NM_CUSTOMDRAW) => {
-                let draw = unsafe { &(*(hdr as *const NMLVCUSTOMDRAW)).nmcd };
+                let list_draw = unsafe { &*(hdr as *const NMLVCUSTOMDRAW) };
+                let draw = &list_draw.nmcd;
                 let view = self.view.get();
                 let index = draw.dwItemSpec as i32;
                 if draw.dwDrawStage == CDDS_PREPAINT
@@ -5430,6 +5535,10 @@ impl App {
                     // A scroll bar can go without the list telling anyone. Not now, as the
                     // list is in the middle of drawing.
                     unsafe { PostMessageW(self.main, WM_FIT_CONTENT, 0, 0) };
+                }
+                if list_draw.dwItemType == LVCDI_GROUP && draw.dwDrawStage != CDDS_PREPAINT {
+                    // A group's heading, which the list draws. The number is the group's.
+                    return Some(CDRF_DODEFAULT as isize);
                 }
                 Some(match draw.dwDrawStage {
                     CDDS_PREPAINT if view.picture_size().is_some() => CDRF_NOTIFYITEMDRAW,
@@ -6792,6 +6901,8 @@ pub fn run() {
             kind_by_ext: RefCell::new(HashMap::new()),
             file_icons: RefCell::new(HashMap::new()),
             sort: Cell::new((Column::Name, true)),
+            group_by: Cell::new(None),
+            groups: Groups::new(list),
             toolbar,
             command_bar,
             options: Cell::new(options),
