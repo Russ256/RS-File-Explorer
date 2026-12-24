@@ -43,15 +43,16 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 /// filled in by options.rs, are WS_CHILD, WS_VISIBLE, WS_BORDER, WS_TABSTOP, TVS_FULLROWSELECT
 /// and TVS_SHOWSELALWAYS.
 const OPTIONS_DIALOG: &str = r#"
-2 DIALOGEX 0, 0, 240, 232
+2 DIALOGEX 0, 0, 240, 188
 STYLE 0x80C808C8
 CAPTION "Options"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
     LTEXT "&Advanced settings:", -1, 7, 7, 226, 10
-    CONTROL "", 100, "SysTreeView32", 0x50811020, 7, 19, 226, 186
-    DEFPUSHBUTTON "OK", 1, 129, 211, 50, 14
-    PUSHBUTTON "Cancel", 2, 183, 211, 50, 14
+    CONTROL "", 100, "SysTreeView32", 0x50811020, 7, 19, 226, 142
+    DEFPUSHBUTTON "OK", 1, 75, 167, 50, 14
+    PUSHBUTTON "Cancel", 2, 129, 167, 50, 14
+    PUSHBUTTON "A&pply", 101, 183, 167, 50, 14
 END
 "#;
 

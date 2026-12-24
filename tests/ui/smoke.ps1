@@ -97,6 +97,17 @@ public static class Native {
         return parts.ToArray();
     }
 
+    // The middle of a button of the Options dialog, and whether it can be clicked, or null.
+    public static int[] OptionButton(string text) {
+        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Options");
+        IntPtr button = box == IntPtr.Zero ? box : FindWindowExW(box, IntPtr.Zero, "Button", text);
+        if (button == IntPtr.Zero) return null;
+        RECT rect;
+        GetWindowRect(button, out rect);
+        return new int[] { (rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2, IsWindowEnabled(button) ? 1 : 0 };
+    }
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+
     public static bool HasStatusBar(IntPtr main) {
         return IsWindowVisible(FindWindowExW(main, IntPtr.Zero, "msctls_statusbar32", null));
     }
@@ -370,10 +381,8 @@ function Set-Setting([string] $name, $value, [string] $key = 'Advanced') {
     }
 }
 
-# Clicks items of the list in the Options dialog, and then OK.
-function Pick-Options([string[]] $names, [string] $shot) {
-    Click-Button 'See more'
-    Click-Menu 'Options'
+# Clicks items of the list in the Options dialog.
+function Click-Options([string[]] $names) {
     foreach ($name in $names) {
         if (-not (Wait-For { [Native]::OptionRows() | Where-Object Name -eq $name })) {
             Save-Screen 'missing-option'
@@ -382,6 +391,13 @@ function Pick-Options([string[]] $names, [string] $shot) {
         $row = [Native]::OptionRows() | Where-Object Name -eq $name
         Click-At ($row.Left + $row.Width / 2) ($row.Top + $row.Height / 2)
     }
+}
+
+# Opens Options, clicks items of its list, and then OK.
+function Pick-Options([string[]] $names, [string] $shot) {
+    Click-Button 'See more'
+    Click-Menu 'Options'
+    Click-Options $names
     if ($shot) { Save-Screen $shot }
     Send-Keys '{ENTER}'
 }
@@ -1033,7 +1049,9 @@ try {
     $shell = New-Object -ComObject Shell.Application
     $shell.Windows() | ForEach-Object { $_.Left = 0; $_.Top = 0; $_.Width = 900; $_.Height = 700 }
     Start-Sleep 1
-    Save-Screen '17-explorer-beside-it'
+    [Native]::SetForegroundWindow([IntPtr]@($shell.Windows())[0].HWND) | Out-Null
+    Start-Sleep 1
+    Save-Screen '17-explorer-with-them'
     $shell.Windows() | ForEach-Object { $_.Quit() }
     [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
     Start-Sleep 1
@@ -1054,6 +1072,31 @@ try {
     Pick-Options @('Show the Quick access panel')
     Check 'and they can be turned on again' { (Get-ItemProperty $own).QuickAccess -eq 1 }
 
+    # Apply, which leaves the dialog open.
+    Click-Button 'See more'
+    Click-Menu 'Options'
+    Check 'Apply is greyed at first' { [Native]::OptionButton('A&pply')[2] -eq 0 }
+    Click-Options 'Show status bar'
+    Check 'a change makes it available' { [Native]::OptionButton('A&pply')[2] -eq 1 }
+    Click-Options 'Show status bar'
+    Check 'and undoing the change greys it again' { [Native]::OptionButton('A&pply')[2] -eq 0 }
+    Click-Options 'Show status bar'
+    $x, $y = [Native]::OptionButton('A&pply')
+    Click-At $x $y
+    Check 'Apply applies the change with the dialog open' {
+        -not [Native]::HasStatusBar($app.MainWindowHandle) -and (Get-Setting 'ShowStatusBar') -eq 0 -and
+            [Native]::OptionButton('A&pply')[2] -eq 0
+    }
+    Save-Screen '17-applied'
+    Click-Options 'Hide extensions for known file types'
+    Send-Keys '{ESC}'
+    Check 'Cancel leaves what was applied, and drops the rest' {
+        $null -eq [Native]::OptionButton('A&pply') -and (Get-Setting 'ShowStatusBar') -eq 0 -and
+            (Get-Setting 'HideFileExt') -eq 0 -and (Find-Item 'one.txt')
+    }
+
+    Click-Item 'one.txt'
+    Send-Keys '{HOME}' # the list may be scrolled down
     Click-Item 'Alpha'
     Send-Keys '{ENTER}'
     Check 'open a folder' { Find-Item 'Inner' }

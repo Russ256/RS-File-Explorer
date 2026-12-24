@@ -66,7 +66,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Close a search | Click the ✕ in the search box once it has finished or was stopped (or press Esc in the box), or Close search, which is on the toolbar while there are results, or the folder in the address bar or tree, or go back. Back also returns to the results after opening a folder from them, and to an earlier search after a new one |
 | Find where a search result is | Right-click it and pick Open file location: goes to its folder and selects it there |
 | Delete | Right-click and pick Delete, or press the Delete key. Items go to the Recycle Bin |
-| Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options. Most of them are [shared with File Explorer](#settings-shared-with-file-explorer) |
+| Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options. OK applies what was changed and closes the box, Apply leaves it open. Most of them are [shared with File Explorer](#settings-shared-with-file-explorer) |
 | See the app's version | Click ⋯ at the end of the toolbar and pick About |
 | Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
 | Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut |
@@ -105,7 +105,8 @@ open window (for the icons on the desktop, press F5 there):
 - **Always show icons, never thumbnails**, in the views with big pictures.
 - **Decrease space between items (compact view)**, which is also under View, Show.
 - **Display the full path in the title bar**, in place of the folder's name.
-- **Hide empty drives**, such as a card reader with no card in it.
+- **Hide empty drives**, such as a card reader with no card in it. After
+  putting one in, press F5 to show the drive.
 - **Hide extensions for known file types**. Windows has this on until it is turned off. The types
   are those Windows says; some, such as `.dll`, always show their extension, and shortcuts never
   do. Renaming a file whose extension is hidden keeps the extension.

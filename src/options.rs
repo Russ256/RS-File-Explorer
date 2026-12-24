@@ -13,6 +13,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
@@ -21,6 +22,9 @@ use crate::fs_model::{Columns, HiddenItems, SearchOptions, View, Widths};
 // These match the dialog's layout in build.rs.
 const DIALOG: PCWSTR = 2 as PCWSTR;
 const LIST: i32 = 100;
+const APPLY: i32 = 101;
+/// Where a dialog has room for a number of ours, which windows-sys doesn't say.
+const DWLP_USER: i32 = 2 * size_of::<isize>() as i32;
 
 /// The list in the dialog, laid out like Advanced settings in Explorer's Folder Options, whose
 /// words the shared ones have. Each has its place in `Options::ticks`, or None for a heading.
@@ -119,6 +123,15 @@ impl Options {
             unsafe { PostMessageW(HWND_BROADCAST, changed_message(), 0, 0) };
         }
         saved
+    }
+
+    /// The same options, but with those in the dialog's list as they are ticked in it, given
+    /// what `WM_OPTIONS_PICKED` came with.
+    pub fn with_ticks(mut self, bits: isize) -> Options {
+        for (on, bit) in self.ticks().into_iter().zip(0..) {
+            *on = bits >> bit & 1 != 0;
+        }
+        self
     }
 
     /// What the dialog has a tick box for, in the order that `LISTED` counts in.
@@ -423,28 +436,26 @@ pub fn changed_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("RsFileExplorerOptionsChanged")) }
 }
 
-/// What the dialog ends with if OK was clicked, with a bit for each box that is ticked.
-const OK_BIT: isize = 1 << 16;
+/// Sent to the window that shows the dialog when OK or Apply is clicked with something changed.
+/// `wparam` has a bit for each box that is ticked (see `Options::with_ticks`).
+pub const WM_OPTIONS_PICKED: u32 = WM_APP + 15;
 
-/// Shows the Options dialog over `owner`. Returns what was picked, or None if cancelled.
-pub fn show_dialog(owner: HWND, mut options: Options) -> Option<Options> {
-    // The dialog is given the bits too.
+/// Shows the Options dialog over `owner`, until it is closed.
+pub fn show_dialog(owner: HWND, mut options: Options) {
     let ticked = options.ticks().into_iter().zip(0..);
     let bits: isize = ticked.map(|(on, bit)| isize::from(*on) << bit).sum();
-    // It ends with 0 if cancelled.
-    let result = unsafe {
-        DialogBoxParamW(
-            GetModuleHandleW(null()),
-            DIALOG,
-            owner,
-            Some(dialog_proc),
-            bits,
-        )
-    };
-    for (on, bit) in options.ticks().into_iter().zip(0..) {
-        *on = result >> bit & 1 != 0;
+    let app = unsafe { GetModuleHandleW(null()) };
+    unsafe { DialogBoxParamW(app, DIALOG, owner, Some(dialog_proc), bits) };
+}
+
+/// Has the window use what is ticked, if that isn't what it was last given.
+fn apply(dialog: HWND, list: HWND) {
+    let bits = read_list(list);
+    unsafe {
+        if SetWindowLongPtrW(dialog, DWLP_USER, bits) != bits {
+            SendMessageW(GetParent(dialog), WM_OPTIONS_PICKED, bits as usize, 0);
+        }
     }
-    (result > 0).then_some(options)
 }
 
 /// Ticks an item of the dialog's list, or takes its tick away.
@@ -512,6 +523,10 @@ fn read_list(list: HWND) -> isize {
     bits
 }
 
+/// Posted to the dialog when a tick may have changed, for when the list is done with the click
+/// or key.
+const WM_TICKED: u32 = WM_APP;
+
 unsafe extern "system" fn dialog_proc(
     dialog: HWND,
     msg: u32,
@@ -523,11 +538,22 @@ unsafe extern "system" fn dialog_proc(
         match msg {
             WM_INITDIALOG => {
                 fill_list(list, lparam);
+                // What the window has, to compare with.
+                SetWindowLongPtrW(dialog, DWLP_USER, lparam);
+                EnableWindow(GetDlgItem(dialog, APPLY), 0);
                 1
             }
             WM_COMMAND => match (wparam & 0xFFFF) as i32 {
                 IDOK => {
-                    EndDialog(dialog, OK_BIT | read_list(list));
+                    apply(dialog, list);
+                    EndDialog(dialog, 0);
+                    1
+                }
+                APPLY => {
+                    apply(dialog, list);
+                    // A greyed button can't keep the keyboard.
+                    SetFocus(list);
+                    EnableWindow(GetDlgItem(dialog, APPLY), 0);
                     1
                 }
                 IDCANCEL => {
@@ -536,6 +562,11 @@ unsafe extern "system" fn dialog_proc(
                 }
                 _ => 0,
             },
+            WM_TICKED => {
+                let changed = read_list(list) != GetWindowLongPtrW(dialog, DWLP_USER);
+                EnableWindow(GetDlgItem(dialog, APPLY), changed as i32);
+                1
+            }
             WM_NOTIFY if wparam == LIST as usize => {
                 let refuse = match (*(lparam as *const NMHDR)).code {
                     // A click on the text ticks it too, as in Explorer. The list itself only
@@ -549,6 +580,11 @@ unsafe extern "system" fn dialog_proc(
                         if item != 0 && hit.flags & TVHT_ONITEMLABEL != 0 {
                             set_tick(list, item, !is_ticked(list, item));
                         }
+                        PostMessageW(dialog, WM_TICKED, 0, 0);
+                        false
+                    }
+                    TVN_KEYDOWN => {
+                        PostMessageW(dialog, WM_TICKED, 0, 0);
                         false
                     }
                     // The headings can't be closed,

@@ -59,7 +59,7 @@ use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
 use crate::new_menu::NewMenu;
 use crate::open_with::{self, OpenWith, Opener};
-use crate::options::{self, ExplorerSettings, Options};
+use crate::options::{self, ExplorerSettings, Options, WM_OPTIONS_PICKED};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, QuickLink};
 use crate::recycle;
@@ -3567,16 +3567,12 @@ impl App {
 
     // ---- Options ----
 
-    /// Options, on the See more menu: shows the dialog, and applies and saves what was picked.
+    /// Options, on the See more menu: shows the dialog, which sends `WM_OPTIONS_PICKED` for
+    /// what is picked in it.
     fn show_options(&self) {
         let focus = unsafe { GetFocus() };
-        // The dialog hands back the other options as they were when it was opened.
-        self.save_column_widths();
-        let picked = options::show_dialog(self.main, self.options.get());
+        options::show_dialog(self.main, self.options.get());
         unsafe { SetFocus(focus) };
-        if let Some(picked) = picked {
-            self.change_options(picked);
-        }
     }
 
     /// About, on the See more menu: shows the app's version, which is `Cargo.toml`'s or, in a
@@ -7091,6 +7087,11 @@ impl App {
                 }
             }
             WM_NEW_ITEM => self.show_new_item(),
+            WM_OPTIONS_PICKED => {
+                // The other options are saved with them.
+                self.save_column_widths();
+                self.change_options(self.options.get().with_ticks(wparam as isize));
+            }
             WM_UPDATE_STATUS => self.update_status(),
             WM_COLUMNS_DRAGGED => self.columns_dragged(),
             WM_FIT_CONTENT => self.fit_content(),
