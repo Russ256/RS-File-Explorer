@@ -32,6 +32,8 @@ const IID_IOWNERDATACALLBACK: GUID = GUID::from_u128(0x44c09d56_8d3b_419d_a462_7
 // Places in IListView's vtable.
 const ENSURE_ITEM_VISIBLE: usize = 48;
 const SET_OWNER_DATA_CALLBACK: usize = 112;
+/// How far above the highest item the control scrolls to, in pixels.
+const TOP_MARGIN: i32 = 2;
 
 /// The groups of a list. A group's id in the control is its index in `Callback::runs`.
 pub struct Groups {
@@ -50,6 +52,7 @@ impl Groups {
             vtable: &CALLBACK_VTABLE,
             runs: RefCell::new(Vec::new()),
             columns: RefCell::new(None),
+            lifts: Cell::new(0),
         }));
         let mut view: *mut c_void = null_mut();
         unsafe {
@@ -103,6 +106,27 @@ impl Groups {
         wanted
     }
 
+    /// Starts telling the control that the items in columns are where they would be without
+    /// headings above them and space on the left, or stops. When it works out how far it can
+    /// scroll, it scrolls to the highest and leftmost items, and would leave the headings out
+    /// of sight for good.
+    pub fn lift(&self, start: bool) {
+        let lifts = &self.callback.lifts;
+        // These can be inside one another, as when a scroll bar comes and changes the size.
+        lifts.set(if start {
+            lifts.get() + 1
+        } else {
+            lifts.get() - 1
+        });
+    }
+
+    /// Tells the control how many items there are.
+    pub fn set_count(&self, count: usize, flags: u32) {
+        self.lift(true);
+        self.send(LVM_SETITEMCOUNT, count, flags as isize);
+        self.lift(false);
+    }
+
     /// Puts the items, of which there are `count`, where `columns` has them. If not `moved`,
     /// only if that is somewhere else than before.
     pub fn arrange(&self, columns: GroupColumns, count: usize, moved: bool) {
@@ -119,6 +143,8 @@ impl Groups {
                 SetWindowLongPtrW(self.list, GWL_STYLE, style & !(LVS_AUTOARRANGE as isize));
             }
         }
+        let left = self.scrolled();
+        self.lift(true);
         // The last too, so that it knows how far the items go.
         let first = (count > 0).then_some(0);
         for index in count.checked_sub(1).into_iter().chain(first) {
@@ -126,6 +152,11 @@ impl Groups {
             let place = POINT { x, y };
             self.send(LVM_SETITEMPOSITION32, index, &place as *const _ as isize);
         }
+        // Only this makes it work out again how far it can scroll.
+        self.set_count(count, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+        self.lift(false);
+        // That can scroll to the end.
+        self.scroll_across(left);
         unsafe { InvalidateRect(self.list, null(), 1) };
     }
 
@@ -155,6 +186,17 @@ impl Groups {
         let group = columns.as_ref()?.heading_at(x + origin.x, y + origin.y)?;
         let runs = self.callback.runs.borrow();
         runs.get(group).map(|run| run.start..run.end())
+    }
+
+    /// How far the list is scrolled to the right, in the views with icons.
+    pub fn scrolled(&self) -> i32 {
+        self.origin().x
+    }
+
+    /// Scrolls the list to be that far to the right, or as near as it can be.
+    pub fn scroll_across(&self, left: i32) {
+        let distance = left - self.scrolled();
+        self.send(LVM_SCROLL, distance as usize, 0);
     }
 
     /// How far the list is scrolled, in the views with icons.
@@ -315,6 +357,13 @@ impl Groups {
     pub fn ensure_visible(&self, index: usize) {
         if !self.shown() {
             self.send(LVM_ENSUREVISIBLE, index, 0);
+            // The space before it too, which has the start of its group's heading over it.
+            let columns = self.callback.columns.borrow().clone();
+            if let Some(left) = columns.map(|columns| columns.column_left(index))
+                && self.scrolled() > left
+            {
+                self.scroll_across(left);
+            }
             return;
         }
         let view = self.view.get();
@@ -337,12 +386,20 @@ struct Callback {
     runs: RefCell<Vec<GroupRun>>,
     /// Where the items are, if the groups are in columns.
     columns: RefCell<Option<GroupColumns>>,
+    /// Not 0 while the control is told that they are elsewhere (`Groups::lift`).
+    lifts: Cell<u32>,
 }
 
 impl Callback {
     fn place(&self, index: i32) -> Option<(i32, i32)> {
         let index = usize::try_from(index).ok()?;
-        self.columns.borrow().as_ref().map(|c| c.place(index))
+        let columns = self.columns.borrow();
+        let columns = columns.as_ref()?;
+        if self.lifts.get() == 0 {
+            return Some(columns.place(index));
+        }
+        let (x, y) = columns.place_without_headings(index);
+        Some((x, y + TOP_MARGIN))
     }
 
     fn group_of(&self, index: i32) -> Option<i32> {

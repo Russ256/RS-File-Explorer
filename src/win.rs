@@ -152,9 +152,11 @@ const GROUP_ARROW_SPACE: f32 = 21.0;
 /// How far in the items under a group's heading are, except in the details view.
 const GROUP_INDENT: f32 = 14.0;
 const GROUP_ARROW: f32 = 10.5;
-/// In the list view, where groups are in columns: how far down the items start, and how far
-/// from the left and top of its group a heading's text has its space.
+/// In the list view, where groups are in columns: how far down the items start, how far in
+/// each column they are, and how far from the left and top of its group a heading's text has
+/// its space.
 const COLUMNS_TOP: f32 = 30.0;
+const COLUMN_INDENT: f32 = 46.0;
 const COLUMN_HEADING_LEFT: f32 = 6.0;
 const COLUMN_HEADING_TOP: f32 = 3.0;
 /// The dark blue of Explorer's group headings.
@@ -2429,7 +2431,7 @@ impl App {
         );
         self.fit_names();
         self.groups.show(runs, same_folder);
-        send(self.list, LVM_SETITEMCOUNT, count, 0);
+        self.groups.set_count(count, 0);
         self.arrange_columns(true);
         self.scroll_to_top();
         unsafe { InvalidateRect(self.list, null(), 1) };
@@ -2615,12 +2617,8 @@ impl App {
         self.fit_names();
         send(self.list, WM_SETREDRAW, 0, 0);
         self.groups.show(runs, true);
-        send(
-            self.list,
-            LVM_SETITEMCOUNT,
-            count,
-            (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize,
-        );
+        self.groups
+            .set_count(count, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
         self.arrange_columns(true);
 
         // The list keeps its selection by position, so it is only wrong if items moved.
@@ -3390,7 +3388,7 @@ impl App {
         );
         if self.groups.any() || !runs.is_empty() {
             self.groups.show(runs, true);
-            send(self.list, LVM_SETITEMCOUNT, count, LVSICF_NOSCROLL as isize);
+            self.groups.set_count(count, LVSICF_NOSCROLL);
             self.arrange_columns(true);
         }
         unsafe { InvalidateRect(self.list, null(), 1) };
@@ -3660,6 +3658,10 @@ impl App {
             // Scrolling back up to it from the end leaves it at the top.
             self.groups.ensure_visible(count - 1);
             self.groups.ensure_visible(keep as usize);
+            if keep == 0 {
+                // Its group's heading too.
+                self.scroll_to_top();
+            }
         }
     }
 
@@ -3793,6 +3795,11 @@ impl App {
         }
         self.name_width.set(0);
         self.fit_names();
+        if view == View::SmallIcons {
+            // Otherwise it can leave an item where it was before the widths were set.
+            let count = self.entries.borrow().len();
+            self.groups.set_count(count, LVSICF_NOSCROLL);
+        }
         self.arrange_columns(true);
         send(self.list, WM_SETREDRAW, 1, 0);
         // The scroll bars and headings may have come or gone too.
@@ -3882,8 +3889,10 @@ impl App {
         let sizes = ColumnSizes {
             item: self.name_width.get(),
             row: self.list_row(),
-            column_gap: self.px(10.0),
+            indent: if headings { self.px(COLUMN_INDENT) } else { 0 },
+            column_gap: 0,
             group_gap: self.px(1.0),
+            left: if headings { self.px(GROUP_INDENT) } else { 0 },
             top: if headings { self.px(COLUMNS_TOP) } else { 0 },
             width: client.right,
             height: client.bottom,
@@ -6328,9 +6337,22 @@ unsafe extern "system" fn list_proc(
                 SetWindowLongPtrW(list, GWL_STYLE, style & !(WS_HSCROLL as isize));
             }
         }
+        let lift = |start| APP.with(|cell| cell.get().map(|app| app.groups.lift(start)));
+        let scrolled = APP.with(|cell| {
+            let groups = &cell.get()?.groups;
+            (msg == WM_WINDOWPOSCHANGED && groups.in_columns()).then(|| groups.scrolled())
+        });
+        if msg == WM_SIZE {
+            lift(true);
+        }
         let result = DefSubclassProc(list, msg, wparam, lparam);
+        // The control can scroll to the end when it gets narrower.
+        if let Some(left) = scrolled {
+            APP.with(|cell| cell.get().map(|app| app.groups.scroll_across(left)));
+        }
         // Also sent when a scroll bar comes or goes.
         if msg == WM_SIZE {
+            lift(false);
             APP.with(|cell| {
                 if let Some(app) = cell.get() {
                     app.fit_content();

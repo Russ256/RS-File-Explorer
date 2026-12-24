@@ -532,13 +532,16 @@ impl GroupRun {
 /// The sizes that groups in columns are laid out by, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColumnSizes {
-    /// How wide an item is.
+    /// How wide an item is, and the space before it in its column.
     pub item: i32,
+    pub indent: i32,
     /// From the top of one item to the next.
     pub row: i32,
     /// Between columns of the same group, and between groups.
     pub column_gap: i32,
     pub group_gap: i32,
+    /// Before the first group.
+    pub left: i32,
     /// How far down the first item of a group is, below the heading.
     pub top: i32,
     /// The size of the pane, and how much of its height a scroll bar takes if one is needed.
@@ -548,7 +551,7 @@ pub struct ColumnSizes {
 }
 
 /// Groups side by side, each with its items in columns under its heading, as the list view
-/// has them. Places are from the top left of the first group.
+/// has them. Places are from the top left of the contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupColumns {
     sizes: ColumnSizes,
@@ -556,6 +559,9 @@ pub struct GroupColumns {
     rows: usize,
     /// The first item of each group, and the group's left and right.
     groups: Vec<(usize, i32, i32)>,
+    /// The left of the items in the last column of all, and how much further than their end
+    /// their group goes, if its heading is wider.
+    last_column: (i32, i32),
 }
 
 impl GroupColumns {
@@ -563,19 +569,24 @@ impl GroupColumns {
     pub fn new(runs: &[GroupRun], headings: &[i32], sizes: ColumnSizes) -> GroupColumns {
         let fit = |height: i32| {
             let rows = ((height - sizes.top) / sizes.row.max(1)).max(1) as usize;
-            let mut left = 0;
+            let mut left = sizes.left;
             let mut groups = Vec::with_capacity(runs.len());
+            let mut last_column = (0, 0);
             for (run, &heading) in runs.iter().zip(headings) {
                 let columns = run.count.div_ceil(rows).max(1) as i32;
-                let items = columns * (sizes.item + sizes.column_gap) - sizes.column_gap;
+                let column = sizes.indent + sizes.item + sizes.column_gap;
+                let items = columns * column - sizes.column_gap;
                 let right = left + items.max(heading);
                 groups.push((run.start, left, right));
+                let end = left + items;
+                last_column = (end - sizes.item, right - end);
                 left = right + sizes.group_gap;
             }
             GroupColumns {
                 sizes,
                 rows,
                 groups,
+                last_column,
             }
         };
         let whole = fit(sizes.height);
@@ -591,11 +602,36 @@ impl GroupColumns {
         let Some(&(start, left, _)) = after.checked_sub(1).and_then(|i| self.groups.get(i)) else {
             return (0, 0);
         };
-        let (column, row) = ((index - start) / self.rows, (index - start) % self.rows);
+        let ColumnSizes {
+            item, indent, row, ..
+        } = self.sizes;
+        let place = |n: usize| ((n - start) / self.rows, (n - start) % self.rows);
+        let (across, down) = place(index);
         (
-            left + column as i32 * (self.sizes.item + self.sizes.column_gap),
-            self.sizes.top + row as i32 * self.sizes.row,
+            left + indent + across as i32 * (indent + item + self.sizes.column_gap),
+            self.sizes.top + down as i32 * row,
         )
+    }
+
+    /// The left and top of an item if there were no headings, nor space before the first
+    /// group. The last still end where the last group does.
+    pub fn place_without_headings(&self, index: usize) -> (i32, i32) {
+        let (x, y) = self.place(index);
+        let (last, extra) = self.last_column;
+        let x = if x == self.sizes.left + self.sizes.indent {
+            0
+        } else if x == last {
+            x + extra
+        } else {
+            x
+        };
+        (x, y - self.sizes.top)
+    }
+
+    /// The left of the column an item is in, with the space before it.
+    pub fn column_left(&self, index: usize) -> i32 {
+        let left = self.place(index).0 - self.sizes.indent;
+        if left == self.sizes.left { 0 } else { left }
     }
 
     /// How far down the first items are.
@@ -2005,6 +2041,8 @@ mod tests {
             row: 20,
             column_gap: 10,
             group_gap: 1,
+            indent: 0,
+            left: 0,
             top: 30,
             width: 500,
             height: 95,
@@ -2030,6 +2068,24 @@ mod tests {
         let layout = GroupColumns::new(&runs, &[50, 120, 50], narrow);
         assert_eq!(layout.place(2), (110, 30));
         assert_eq!(layout.place(7), (442, 50));
+
+        // Space before the first group, and before the items in each column.
+        let inset = ColumnSizes {
+            item: 80,
+            indent: 20,
+            left: 14,
+            ..sizes
+        };
+        let layout = GroupColumns::new(&runs, &[50, 120, 150], inset);
+        assert_eq!(layout.place(0), (34, 30));
+        assert_eq!(layout.place(3), (144, 30));
+        assert_eq!(layout.place(7), (366, 50));
+        assert_eq!([0, 3].map(|index| layout.column_left(index)), [0, 124]);
+        // The last column's items end where its heading does.
+        assert_eq!(layout.spans().last(), Some((346, 496)));
+        assert_eq!(layout.place_without_headings(0), (0, 0));
+        assert_eq!(layout.place_without_headings(3), (144, 0));
+        assert_eq!(layout.place_without_headings(7), (416, 20));
 
         // There is always a row, even where none fits.
         let low = ColumnSizes { height: 5, ..sizes };
