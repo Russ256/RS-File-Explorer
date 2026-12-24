@@ -2107,6 +2107,7 @@ impl App {
         const OPTIONS: usize = 9;
         const CLEANUP: usize = 10;
         const OPTIMIZE: usize = 11;
+        const ABOUT: usize = 12;
         // Finishes a name being typed, which may change the selection and what can be undone.
         unsafe { SetFocus(self.list) };
         let selected = self.selected_target();
@@ -2175,7 +2176,10 @@ impl App {
                 glyph(w!("\u{E90F}")),
                 true,
             )],
-            vec![(OPTIONS, w!("&Options"), glyph(w!("\u{E713}")), true)],
+            vec![
+                (OPTIONS, w!("&Options"), glyph(w!("\u{E713}")), true),
+                (ABOUT, w!("A&bout"), glyph(w!("\u{E946}")), true),
+            ],
         ];
         let mut menu_icons = MenuIcons {
             size: self.px(icons::SIZE),
@@ -2221,6 +2225,7 @@ impl App {
             INVERT => self.invert_selection(),
             PROPERTIES => self.show_properties(target),
             OPTIONS => self.show_options(),
+            ABOUT => self.show_about(),
             _ => {}
         }
     }
@@ -2989,6 +2994,30 @@ impl App {
         unsafe { SetFocus(focus) };
         if let Some(picked) = picked {
             self.change_options(picked);
+        }
+    }
+
+    /// About, on the See more menu: shows the app's version, which is `Cargo.toml`'s or, in a
+    /// release, the one that release.yml put there.
+    fn show_about(&self) {
+        let focus = unsafe { GetFocus() };
+        let text = wide(concat!(
+            "RS File Explorer\nVersion ",
+            env!("CARGO_PKG_VERSION")
+        ));
+        let message = MSGBOXPARAMSW {
+            cbSize: size_of::<MSGBOXPARAMSW>() as u32,
+            hwndOwner: self.main,
+            hInstance: unsafe { GetModuleHandleW(null()) },
+            lpszText: text.as_ptr(),
+            lpszCaption: w!("About RS File Explorer"),
+            dwStyle: MB_OK | MB_USERICON,
+            lpszIcon: 1 as PCWSTR, // the app's icon (see build.rs)
+            ..Default::default()
+        };
+        unsafe {
+            MessageBoxIndirectW(&message);
+            SetFocus(focus);
         }
     }
 

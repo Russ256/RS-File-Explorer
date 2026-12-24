@@ -31,7 +31,7 @@ cargo build --release --target x86_64-pc-windows-gnu    # needs gcc-mingw-w64-x8
 
 ### UI tests
 
-The "Windows UI" workflow (`.github/workflows/windows-ui.yml`) builds every pull request on a real Windows Server 2025 desktop and runs `tests/ui/smoke.ps1`, which uses the app with the mouse and keyboard, checks the disk and the list after each step, and takes pictures. When a change can be seen or used, add steps for it to that script (`Click-Item`, `Send-Keys`, `Check`, `Save-Screen`) and look at the pictures. A click on the name of an item that is already selected starts a rename.
+The "Windows UI" workflow (`.github/workflows/windows-ui.yml`) builds every pull request on a real Windows Server 2025 desktop and runs `tests/ui/smoke.ps1`, which uses the app with the mouse and keyboard, checks the disk and the list after each step, and takes pictures. When a change can be seen or used, add steps for it to that script (`Click-Item`, `Click-SeeMore`, `Send-Keys`, `Check`, `Save-Screen`) and look at the pictures. A click on the name of an item that is already selected starts a rename.
 
 The pictures are the run's `shots` artifact. A cloud session can't download artifacts, so they are in the job's log too, as `SHOT <name> <base64 PNG>` lines: `gh api repos/Russ256/RS-File-Explorer/actions/jobs/<job id>/logs`.
 
@@ -73,7 +73,7 @@ Shell file operations, menus, message boxes and drags run message loops of their
 - The tree's one root is "This PC", which holds the drives. Its path is empty, so an empty `App::current` means that it is being shown. The list then holds the drives, as entries named by their roots (`C:\`), which can't be renamed, cut, copied or deleted (`can_delete`).
 - Tree items store no paths. `tree_item_path` rebuilds them from the item and its parents, and branches are read only when expanded. A drive's `lParam` is its letter; a folder's is whether it is hidden.
 - The Quick access panel (`App::quick`) is a second tree control, one level deep, above the main one. Its items' `lParam`s are indexes into `App::quick_links`, so `tree_item_path` doesn't work on them. The links are read on a thread of their own (`quick::start_reading`).
-- Options is on the toolbar's See more menu (`App::more_menu`).
+- Options and About are on the toolbar's See more menu (`App::more_menu`).
 - With `Options::navigation_pane` off, the tree and the Quick access panel are only hidden. They keep their items and selection, and navigating still goes through the tree, but don't give them the focus.
 - The rows' heights are Explorer's, measured, and depend on `Options::compact`. `App::size_rows` sets them. The list sizes its rows by its image list, so that makes `row_icons` again, with the icons at the same indexes.
 - The list, the tree and the Quick access panel share an image list of the app's own (`row_icons`), so system icon indexes must go through `row_icon` before they use them. Windows makes its own lists for the main monitor's scaling only; `add_system_icon` copies from them, shrinking a larger icon for other scalings.
