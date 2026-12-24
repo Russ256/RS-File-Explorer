@@ -85,8 +85,8 @@ impl Groups {
         // The control asks about them as soon as it has them.
         *self.callback.runs.borrow_mut() = runs.clone();
         for (id, run) in runs.iter().enumerate() {
-            let text = format!("{} ({})", run.label, run.count);
-            let mut text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            // Drawn by the window, but this is what screen readers say.
+            let mut text: Vec<u16> = run.label.encode_utf16().chain(Some(0)).collect();
             let mut group: LVGROUP = unsafe { std::mem::zeroed() };
             group.cbSize = size_of::<LVGROUP>() as u32;
             group.mask = LVGF_HEADER | LVGF_GROUPID | LVGF_STATE | LVGF_ITEMS;
@@ -109,12 +109,68 @@ impl Groups {
     /// The labels of the groups that are collapsed.
     fn collapsed(&self) -> Vec<String> {
         let runs = self.callback.runs.borrow().clone();
-        let state = |id| self.send(LVM_GETGROUPSTATE, id, LVGS_COLLAPSED as isize) as u32;
         runs.into_iter()
             .enumerate()
-            .filter(|&(id, _)| state(id) & LVGS_COLLAPSED != 0)
+            .filter(|&(id, _)| self.is_collapsed(id))
             .map(|(_, run)| run.label)
             .collect()
+    }
+
+    pub fn is_collapsed(&self, id: usize) -> bool {
+        self.send(LVM_GETGROUPSTATE, id, LVGS_COLLAPSED as isize) as u32 & LVGS_COLLAPSED != 0
+    }
+
+    /// Collapses a group, or opens it again.
+    pub fn toggle(&self, id: usize) {
+        let mut group: LVGROUP = unsafe { std::mem::zeroed() };
+        group.cbSize = size_of::<LVGROUP>() as u32;
+        group.mask = LVGF_STATE;
+        group.stateMask = LVGS_COLLAPSED;
+        if !self.is_collapsed(id) {
+            group.state = LVGS_COLLAPSED;
+        }
+        self.send(LVM_SETGROUPINFO, id, &group as *const _ as isize);
+    }
+
+    pub fn label(&self, id: usize) -> Option<String> {
+        let runs = self.callback.runs.borrow();
+        runs.get(id).map(|run| run.label.clone())
+    }
+
+    /// Where a group's heading is.
+    pub fn heading_rect(&self, id: usize) -> RECT {
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        rect.top = LVGGR_HEADER as i32;
+        self.send(LVM_GETGROUPRECT, id, &mut rect as *mut _ as isize);
+        rect
+    }
+
+    /// The group whose heading is at a height in the list. The headings are as wide as it is.
+    pub fn heading_at(&self, y: i32) -> Option<usize> {
+        let count = self.callback.runs.borrow().len();
+        (0..count).find(|&id| {
+            let rect = self.heading_rect(id);
+            (rect.top..rect.bottom).contains(&y)
+        })
+    }
+
+    /// The items, of `count`, that aren't in a collapsed group. Those have no place.
+    pub fn open_items(&self, count: usize) -> Vec<usize> {
+        let runs = self.callback.runs.borrow().clone();
+        if runs.is_empty() {
+            return (0..count).collect();
+        }
+        runs.iter()
+            .enumerate()
+            .filter(|&(id, _)| !self.is_collapsed(id))
+            .flat_map(|(_, run)| run.start..run.end())
+            .collect()
+    }
+
+    /// Whether an item is in a collapsed group.
+    pub fn is_hidden(&self, index: usize) -> bool {
+        let group = self.callback.group_of(index as i32);
+        group.is_some_and(|id| self.is_collapsed(id as usize))
     }
 
     /// An item as the control's newer calls know it: by its index and its group's.

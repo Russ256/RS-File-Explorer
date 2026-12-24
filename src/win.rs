@@ -140,6 +140,8 @@ const OPENING_SIZE: (f32, f32) = (1100.0, 700.0);
 const TILE_WIDTH: f32 = 250.0;
 const TILE_HEIGHT: f32 = 62.0;
 const CONTENT_HEIGHT: f32 = 50.0;
+/// Space for the arrow before a group's label.
+const GROUP_ARROW_SPACE: f32 = 28.0;
 /// Space around the parts of an item in those two views.
 const ITEM_PAD: f32 = 8.0;
 /// Width of the dates and sizes at the end of a row in the content view, and the width of
@@ -2517,8 +2519,10 @@ impl App {
         // views that aren't in rows stay scrolled where they were.
         if top > 0 && count > 0 {
             let wanted = moved(top as isize).unwrap_or(top).min(count - 1);
-            let distance = self.item_rect(wanted as i32, LVIR_BOUNDS).top - top_place;
-            send(self.list, LVM_SCROLL, 0, distance as isize);
+            if !self.groups.is_hidden(wanted) {
+                let distance = self.item_rect(wanted as i32, LVIR_BOUNDS).top - top_place;
+                send(self.list, LVM_SCROLL, 0, distance as isize);
+            }
         }
         send(self.list, WM_SETREDRAW, 1, 0);
         unsafe { InvalidateRect(self.list, null(), 1) };
@@ -3508,7 +3512,8 @@ impl App {
             keep = next(LVNI_SELECTED);
         }
         let count = self.entries.borrow().len();
-        if keep < 0 && count > 0 {
+        let hidden = keep >= 0 && self.groups.is_hidden(keep as usize);
+        if (keep < 0 || hidden) && count > 0 {
             keep = self.first_in_sight(count) as isize;
         }
         change();
@@ -3545,13 +3550,20 @@ impl App {
         } else {
             0
         };
+        let above = |index: i32| self.item_rect(index, LVIR_ICON).bottom <= top;
+        if self.groups.shown() {
+            // Items in collapsed groups aren't anywhere.
+            let open = self.groups.open_items(count);
+            let first = open.partition_point(|&index| above(index as i32));
+            return open.get(first).or(open.last()).copied().unwrap_or(0);
+        }
         let (mut low, mut high) = (0, count - 1);
         while low < high {
             let middle = (low + high) / 2;
-            if self.item_rect(middle as i32, LVIR_ICON).bottom > top {
-                high = middle;
-            } else {
+            if above(middle as i32) {
                 low = middle + 1;
+            } else {
+                high = middle;
             }
         }
         low
@@ -3887,6 +3899,73 @@ impl App {
             }
             RestoreDC(dc, saved);
         }
+    }
+
+    /// Draws a group's heading as Explorer does, with the arrow that collapses it on the left.
+    /// The list would put that on the right, after a line.
+    fn paint_group_heading(&self, draw: &NMLVCUSTOMDRAW) {
+        let id = draw.nmcd.dwItemSpec;
+        let Some(label) = self.groups.label(id) else {
+            return;
+        };
+        let rect = self.groups.heading_rect(id);
+        let dc = draw.nmcd.hdc;
+        let arrow = if self.groups.is_collapsed(id) {
+            w!("\u{E76C}")
+        } else {
+            w!("\u{E70D}")
+        };
+        let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+        unsafe {
+            let saved = SaveDC(dc);
+            let mut color = GetSysColor(COLOR_WINDOWTEXT);
+            let theme = OpenThemeData(self.list, w!("ListView"));
+            if theme != 0 {
+                // The highlight under the mouse or when selected, if there is one.
+                let state = draw.iStateId.max(LVGH_OPEN);
+                DrawThemeBackground(theme, dc, LVP_GROUPHEADER, state, &rect, null());
+                GetThemeColor(
+                    theme,
+                    LVP_GROUPHEADER,
+                    state,
+                    TMT_TEXTCOLOR as i32,
+                    &mut color,
+                );
+                CloseThemeData(theme);
+            }
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, color);
+            let mut place = rect;
+            place.right = place.left + self.px(GROUP_ARROW_SPACE);
+            SelectObject(dc, self.fonts.get().arrow);
+            DrawTextW(dc, arrow, -1, &mut place, format | DT_CENTER);
+            place.left = place.right;
+            place.right = rect.right - self.px(ITEM_PAD);
+            SelectObject(dc, self.fonts.get().text);
+            let format = format | DT_LEFT | DT_END_ELLIPSIS;
+            DrawTextW(dc, wide(&label).as_ptr(), -1, &mut place, format);
+            RestoreDC(dc, saved);
+        }
+    }
+
+    /// The mouse was pressed at a place in the list. If that is on a group's heading, the
+    /// arrow collapses or opens the group, and `None` is returned. Otherwise returns where to
+    /// tell the list it was: not over its own arrow at the right, which isn't drawn.
+    fn group_heading_click(&self, x: i32, y: i32) -> Option<i32> {
+        if !self.groups.shown() || self.view.get() == View::List {
+            return Some(x);
+        }
+        let Some(id) = self.groups.heading_at(y) else {
+            return Some(x);
+        };
+        let start = self.groups.heading_rect(id).left + self.px(GROUP_ARROW_SPACE);
+        if x < start {
+            unsafe { SetFocus(self.list) };
+            self.groups.toggle(id);
+            return None;
+        }
+        // The heading's label starts here.
+        Some(start + 1)
     }
 
     /// Draws an item's picture in the middle of `place`, in the views that have them. Until
@@ -5536,8 +5615,13 @@ impl App {
                     // list is in the middle of drawing.
                     unsafe { PostMessageW(self.main, WM_FIT_CONTENT, 0, 0) };
                 }
-                if list_draw.dwItemType == LVCDI_GROUP && draw.dwDrawStage != CDDS_PREPAINT {
-                    // A group's heading, which the list draws. The number is the group's.
+                if list_draw.dwItemType == LVCDI_GROUP {
+                    // A group's heading. The number is the group's.
+                    let before = matches!(draw.dwDrawStage, CDDS_PREPAINT | CDDS_ITEMPREPAINT);
+                    if before {
+                        self.paint_group_heading(list_draw);
+                        return Some(CDRF_SKIPDEFAULT as isize);
+                    }
                     return Some(CDRF_DODEFAULT as isize);
                 }
                 Some(match draw.dwDrawStage {
@@ -5868,6 +5952,21 @@ unsafe extern "system" fn list_proc(
                     PostMessageW(main, WM_FILTER_OPEN, index as usize, 0);
                 }
                 _ => {}
+            }
+        }
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+            let (x, y) = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+            // Not over the column headings, which are a window of their own.
+            let place = APP.with(|cell| match cell.get() {
+                Some(app) => app.group_heading_click(x, y),
+                None => Some(x),
+            });
+            let Some(place) = place else {
+                return 0;
+            };
+            if place != x {
+                let lparam = (lparam & !0xFFFF) | (place as u16 as isize);
+                return DefSubclassProc(list, msg, wparam, lparam);
             }
         }
         // The rows are as wide as the list in the content view, so it never needs to scroll
