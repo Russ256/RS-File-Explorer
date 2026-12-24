@@ -2433,10 +2433,13 @@ impl App {
 
     /// The Search options button's menu, with dots by where the results are from and by the
     /// filters in what was searched for. Picking another searches again, and is saved for later
-    /// searches.
+    /// searches. File contents and System files are Windows' own settings, shared with Explorer.
     fn search_options_menu(&self) {
         const SUBFOLDERS: usize = 1;
         const FOLDER_ONLY: usize = 2;
+        const FILE_CONTENTS: usize = 3;
+        const SYSTEM_FILES: usize = 4;
+        const INDEXED_LOCATIONS: usize = 5;
         // A hundred for each of `SEARCH_FILTERS`: not using it, and then its choices.
         const FILTER: usize = 100;
         // Finishes a name being typed.
@@ -2449,6 +2452,8 @@ impl App {
         } else {
             FOLDER_ONLY
         };
+        let contents = options::FILE_CONTENTS.is_on();
+        let system_files = options::SYSTEM_FILES.is_on();
         let mark = |on| if on { Mark::Dot } else { Mark::None };
         let mut menu_icons = MenuIcons {
             size: self.px(icons::SIZE),
@@ -2486,8 +2491,52 @@ impl App {
                 AppendMenuW(menu, MF_POPUP, choices as usize, title.as_ptr());
                 menu_icons.add(menu, 3 + i as u32, icon, Mark::None);
             }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let settings = [
+                (
+                    FILE_CONTENTS,
+                    w!("&File contents"),
+                    &icons::FILE_CONTENTS,
+                    contents,
+                ),
+                (
+                    SYSTEM_FILES,
+                    w!("S&ystem files"),
+                    &icons::SYSTEM_FILES,
+                    system_files,
+                ),
+            ];
+            for (position, (id, label, icon, on)) in (7..).zip(settings) {
+                let (checked, mark) = if on {
+                    (MF_CHECKED, Mark::Tick)
+                } else {
+                    (MF_UNCHECKED, Mark::None)
+                };
+                AppendMenuW(menu, MF_STRING | checked, id, label);
+                menu_icons.add(menu, position, icon, mark);
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let label = w!("C&hange indexed locations");
+            AppendMenuW(menu, MF_STRING, INDEXED_LOCATIONS, label);
+            menu_icons.add(menu, 10, &icons::INDEXED_LOCATIONS, Mark::None);
             self.drop_menu(CMD_SEARCH_OPTIONS, menu)
         };
+        let setting = match picked {
+            FILE_CONTENTS => Some((options::FILE_CONTENTS, !contents)),
+            SYSTEM_FILES => Some((options::SYSTEM_FILES, !system_files)),
+            _ => None,
+        };
+        if let Some((setting, on)) = setting {
+            // Not worth a message if it can't be changed: the tick shows that it wasn't.
+            if setting.set(on) {
+                self.reload();
+            }
+            return;
+        }
+        if picked == INDEXED_LOCATIONS {
+            self.run_windows_tool("control.exe", "/name Microsoft.IndexingOptions");
+            return;
+        }
         let mut options = options::load_search();
         let mut new = query.clone();
         match picked {

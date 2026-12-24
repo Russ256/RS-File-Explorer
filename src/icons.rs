@@ -161,6 +161,37 @@ pub const FILE_SIZE: Icon = plain(&[
     Line(12.5, 4.5, 12.5, 8.5),
 ]);
 
+/// A page with writing on it.
+pub const FILE_CONTENTS: Icon = plain(&[
+    Frame(2.5, 1.5, 13.5, 14.5, 1.5),
+    Line(5.0, 5.5, 11.0, 5.5),
+    Line(5.0, 8.5, 11.0, 8.5),
+    Line(5.0, 11.5, 9.0, 11.5),
+]);
+
+/// A cog.
+pub const SYSTEM_FILES: Icon = plain(&[
+    Frame(4.0, 4.0, 12.0, 12.0, 4.0),
+    Frame(6.5, 6.5, 9.5, 9.5, 1.5),
+    Line(8.0, 1.5, 8.0, 4.0),
+    Line(8.0, 12.0, 8.0, 14.5),
+    Line(1.5, 8.0, 4.0, 8.0),
+    Line(12.0, 8.0, 14.5, 8.0),
+    Line(3.4, 3.4, 5.2, 5.2),
+    Line(10.8, 10.8, 12.6, 12.6),
+    Line(3.4, 12.6, 5.2, 10.8),
+    Line(10.8, 5.2, 12.6, 3.4),
+]);
+
+/// A list being looked through.
+pub const INDEXED_LOCATIONS: Icon = plain(&[
+    Line(0.5, 2.5, 13.5, 2.5),
+    Line(0.5, 6.5, 5.0, 6.5),
+    Line(0.5, 10.5, 5.0, 10.5),
+    Frame(7.0, 5.5, 13.0, 11.5, 3.0),
+    Line(12.1, 10.6, 15.0, 13.5),
+]);
+
 pub fn for_view(view: View) -> Icon {
     match view {
         View::ExtraLargeIcons => plain(&[

@@ -545,6 +545,44 @@ try {
     Click-Button 'Close search'
     Check 'back from the filters' { Find-Item 'one.txt' }
 
+    # File contents and System files are Windows' own settings.
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Search'
+    Set-Content "$folder\inside.txt" 'zebraword'
+    Send-Keys '^f'
+    Send-Keys 'zebraword{ENTER}'
+    Start-Sleep 2
+    Check 'a search is not of what is in the files' { -not (Find-Item 'inside.txt') }
+    Click-Button 'Search options'
+    Click-Menu 'File contents'
+    Check 'File contents searches that too' { Find-Item 'inside.txt' }
+    Check 'and is the setting Explorer has' {
+        (Get-ItemProperty "$key\PrimaryProperties\UnindexedLocations").SearchOnly -eq 0
+    }
+    Click-Button 'Search options'
+    Save-Screen '13-search-contents'
+    Click-Menu 'File contents'
+    Check 'it can be turned off again' { -not (Find-Item 'inside.txt') }
+    Click-Button 'Search options'
+    Click-Menu 'System files'
+    Check 'System files is on until it is turned off' {
+        (Get-ItemProperty "$key\Preferences").SystemFolders -eq 0
+    }
+    Click-Button 'Search options'
+    Click-Menu 'System files'
+    Check 'and can be turned on again' {
+        (Get-ItemProperty "$key\Preferences").SystemFolders -eq 1
+    }
+    Click-Button 'Search options'
+    Click-Menu 'Change indexed locations'
+    $indexing = { Get-Process rundll32 -ErrorAction SilentlyContinue |
+            Where-Object MainWindowTitle -eq 'Indexing Options' }
+    Check 'Change indexed locations opens Indexing Options' { & $indexing }
+    Save-Screen '13-search-indexing'
+    & $indexing | Stop-Process
+    Start-Sleep 1
+    Click-Button 'Close search'
+    Remove-Item "$folder\inside.txt"
+
     # A long search is a process of its own, which stops when the search is left.
     $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
     Send-Keys '^l'
