@@ -11,6 +11,8 @@ mod dnd;
 #[cfg(windows)]
 mod filter;
 mod fs_model;
+#[cfg(windows)]
+mod groups;
 mod icons;
 #[cfg(windows)]
 mod new_menu;

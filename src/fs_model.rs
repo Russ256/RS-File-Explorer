@@ -492,9 +492,163 @@ impl Group {
         Group { rank, label }
     }
 
+    /// Puts groups of a column's items in order. Those with no value come first, and dates
+    /// go from old to new.
+    fn cmp_in(&self, other: &Group, column: Column) -> Ordering {
+        let place = |group: &Group| match group.rank {
+            u8::MAX => 0,
+            // Listed from new to old in the filters.
+            rank if column.is_date() => u8::MAX - rank,
+            rank => rank + 1,
+        };
+        place(self)
+            .cmp(&place(other))
+            .then_with(|| cmp_ignore_case(&self.label, &other.label))
+            .then_with(|| self.label.cmp(&other.label))
+    }
+
     /// For items that have no value in the column, such as a folder's size.
     fn unspecified() -> Group {
         Group::new(u8::MAX, "Unspecified")
+    }
+}
+
+/// Items next to each other in the contents pane that are in the same group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupRun {
+    pub label: String,
+    /// The index of the first.
+    pub start: usize,
+    pub count: usize,
+}
+
+impl GroupRun {
+    /// The index after the last.
+    pub fn end(&self) -> usize {
+        self.start + self.count
+    }
+}
+
+/// The sizes that groups in columns are laid out by, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnSizes {
+    /// How wide an item is, and the space before it in its column.
+    pub item: i32,
+    pub indent: i32,
+    /// From the top of one item to the next.
+    pub row: i32,
+    /// Between columns of the same group, and between groups.
+    pub column_gap: i32,
+    pub group_gap: i32,
+    /// Before the first group.
+    pub left: i32,
+    /// How far down the first item of a group is, below the heading.
+    pub top: i32,
+    /// The size of the pane, and how much of its height a scroll bar takes if one is needed.
+    pub width: i32,
+    pub height: i32,
+    pub scroll_bar: i32,
+}
+
+/// Groups side by side, each with its items in columns under its heading, as the list view
+/// has them. Places are from the top left of the contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupColumns {
+    sizes: ColumnSizes,
+    /// How many items a column holds.
+    rows: usize,
+    /// The first item of each group, and the group's left and right.
+    groups: Vec<(usize, i32, i32)>,
+    /// The left of the items in the last column of all, and how much further than their end
+    /// their group goes, if its heading is wider.
+    last_column: (i32, i32),
+}
+
+impl GroupColumns {
+    /// Lays out groups. `headings` is how wide the heading of each has to be.
+    pub fn new(runs: &[GroupRun], headings: &[i32], sizes: ColumnSizes) -> GroupColumns {
+        let fit = |height: i32| {
+            let rows = ((height - sizes.top) / sizes.row.max(1)).max(1) as usize;
+            let mut left = sizes.left;
+            let mut groups = Vec::with_capacity(runs.len());
+            let mut last_column = (0, 0);
+            for (run, &heading) in runs.iter().zip(headings) {
+                let columns = run.count.div_ceil(rows).max(1) as i32;
+                let column = sizes.indent + sizes.item + sizes.column_gap;
+                let items = columns * column - sizes.column_gap;
+                let right = left + items.max(heading);
+                groups.push((run.start, left, right));
+                let end = left + items;
+                last_column = (end - sizes.item, right - end);
+                left = right + sizes.group_gap;
+            }
+            GroupColumns {
+                sizes,
+                rows,
+                groups,
+                last_column,
+            }
+        };
+        let whole = fit(sizes.height);
+        match whole.groups.last() {
+            Some(&(_, _, right)) if right > sizes.width => fit(sizes.height - sizes.scroll_bar),
+            _ => whole,
+        }
+    }
+
+    /// The left and top of an item.
+    pub fn place(&self, index: usize) -> (i32, i32) {
+        let after = self.groups.partition_point(|&(start, ..)| start <= index);
+        let Some(&(start, left, _)) = after.checked_sub(1).and_then(|i| self.groups.get(i)) else {
+            return (0, 0);
+        };
+        let ColumnSizes {
+            item, indent, row, ..
+        } = self.sizes;
+        let place = |n: usize| ((n - start) / self.rows, (n - start) % self.rows);
+        let (across, down) = place(index);
+        (
+            left + indent + across as i32 * (indent + item + self.sizes.column_gap),
+            self.sizes.top + down as i32 * row,
+        )
+    }
+
+    /// The left and top of an item if there were no headings, nor space before the first
+    /// group. The last still end where the last group does.
+    pub fn place_without_headings(&self, index: usize) -> (i32, i32) {
+        let (x, y) = self.place(index);
+        let (last, extra) = self.last_column;
+        let x = if x == self.sizes.left + self.sizes.indent {
+            0
+        } else if x == last {
+            x + extra
+        } else {
+            x
+        };
+        (x, y - self.sizes.top)
+    }
+
+    /// The left of the column an item is in, with the space before it.
+    pub fn column_left(&self, index: usize) -> i32 {
+        let left = self.place(index).0 - self.sizes.indent;
+        if left == self.sizes.left { 0 } else { left }
+    }
+
+    /// How far down the first items are.
+    pub fn top(&self) -> i32 {
+        self.sizes.top
+    }
+
+    /// The left and right of each group.
+    pub fn spans(&self) -> impl Iterator<Item = (i32, i32)> {
+        self.groups.iter().map(|&(_, left, right)| (left, right))
+    }
+
+    /// The group whose heading is at a point.
+    pub fn heading_at(&self, x: i32, y: i32) -> Option<usize> {
+        let mut spans = self.spans();
+        let group = spans.position(|(left, right)| (left..right).contains(&x))?;
+        (0..self.sizes.top).contains(&y).then_some(group)
     }
 }
 
@@ -571,6 +725,37 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
             (8, "A long time ago")
         };
         Group::new(rank, label)
+    }
+
+    /// Brings items that are already sorted together by their groups in a column. Within a
+    /// group they stay in the order they were in.
+    pub fn sort_groups(&self, entries: &mut Vec<Entry>, column: Column, ascending: bool) {
+        let mut items: Vec<(Group, Entry)> = std::mem::take(entries)
+            .into_iter()
+            .map(|entry| (self.group(&entry, column), entry))
+            .collect();
+        items.sort_by(|(a, _), (b, _)| {
+            let order = a.cmp_in(b, column);
+            if ascending { order } else { order.reverse() }
+        });
+        entries.extend(items.into_iter().map(|(_, entry)| entry));
+    }
+
+    /// Where the groups are in items sorted by `sort_groups`.
+    pub fn runs(&self, entries: &[Entry], column: Column) -> Vec<GroupRun> {
+        let mut runs: Vec<GroupRun> = Vec::new();
+        for (start, entry) in entries.iter().enumerate() {
+            let label = self.group(entry, column).label;
+            match runs.last_mut() {
+                Some(run) if run.label == label => run.count += 1,
+                _ => runs.push(GroupRun {
+                    label,
+                    start,
+                    count: 1,
+                }),
+            }
+        }
+        runs
     }
 
     /// The choices to list in a column's filter: the groups that `entries` fall in, and
@@ -1841,6 +2026,139 @@ mod tests {
             labels(Column::Extension, &filters),
             [".log", ".md", ".txt", "Unspecified"]
         );
+    }
+
+    #[test]
+    fn groups_are_laid_out_in_columns() {
+        let run = |start, count| GroupRun {
+            label: String::new(),
+            start,
+            count,
+        };
+        let runs = [run(0, 5), run(5, 1), run(6, 2)];
+        let sizes = ColumnSizes {
+            item: 100,
+            row: 20,
+            column_gap: 10,
+            group_gap: 1,
+            indent: 0,
+            left: 0,
+            top: 30,
+            width: 500,
+            height: 95,
+            scroll_bar: 17,
+        };
+        // Three rows fit. The second group is as wide as its heading.
+        let layout = GroupColumns::new(&runs, &[50, 120, 50], sizes);
+        let spans: Vec<_> = layout.spans().collect();
+        assert_eq!(spans, [(0, 210), (211, 331), (332, 432)]);
+        let places: Vec<_> = (0..8).map(|index| layout.place(index)).collect();
+        assert_eq!(places[..4], [(0, 30), (0, 50), (0, 70), (110, 30)]);
+        assert_eq!(places[4..], [(110, 50), (211, 30), (332, 30), (332, 50)]);
+        assert_eq!(layout.heading_at(209, 29), Some(0));
+        assert_eq!(layout.heading_at(210, 29), None);
+        assert_eq!(layout.heading_at(332, 0), Some(2));
+        assert_eq!(layout.heading_at(332, 30), None);
+
+        // A scroll bar takes the room of the third row.
+        let narrow = ColumnSizes {
+            width: 431,
+            ..sizes
+        };
+        let layout = GroupColumns::new(&runs, &[50, 120, 50], narrow);
+        assert_eq!(layout.place(2), (110, 30));
+        assert_eq!(layout.place(7), (442, 50));
+
+        // Space before the first group, and before the items in each column.
+        let inset = ColumnSizes {
+            item: 80,
+            indent: 20,
+            left: 14,
+            ..sizes
+        };
+        let layout = GroupColumns::new(&runs, &[50, 120, 150], inset);
+        assert_eq!(layout.place(0), (34, 30));
+        assert_eq!(layout.place(3), (144, 30));
+        assert_eq!(layout.place(7), (366, 50));
+        assert_eq!([0, 3].map(|index| layout.column_left(index)), [0, 124]);
+        // The last column's items end where its heading does.
+        assert_eq!(layout.spans().last(), Some((346, 496)));
+        assert_eq!(layout.place_without_headings(0), (0, 0));
+        assert_eq!(layout.place_without_headings(3), (144, 0));
+        assert_eq!(layout.place_without_headings(7), (416, 20));
+
+        // There is always a row, even where none fits.
+        let low = ColumnSizes { height: 5, ..sizes };
+        let layout = GroupColumns::new(&runs, &[0; 3], low);
+        assert_eq!(layout.place(1), (110, 30));
+        assert_eq!(GroupColumns::new(&[], &[], sizes).place(3), (0, 0));
+    }
+
+    #[test]
+    fn items_are_brought_together_by_group() {
+        let days_ago = |name: &str, is_dir, size, days: i64| {
+            let time = (grouping().today - days) as u64 * 864_000_000_000 + 1;
+            entry(name, is_dir, size, time)
+        };
+        // As sorted by name, with folders first.
+        let items = [
+            days_ago("Apps", true, 0, 1),
+            days_ago("Zoo", true, 0, 0),
+            days_ago("a.txt", false, 1, 0),
+            days_ago("b.txt", false, 5 << 20, 400),
+            days_ago("c.txt", false, 2, 1),
+            entry("d.txt", false, 0, 0),
+        ];
+        let grouped = |column, ascending| {
+            let mut items = items.to_vec();
+            grouping().sort_groups(&mut items, column, ascending);
+            let runs = grouping().runs(&items, column);
+            // The runs cover every item, in order.
+            assert_eq!(runs.iter().map(|run| run.count).sum::<usize>(), items.len());
+            assert!(runs.windows(2).all(|pair| pair[0].end() == pair[1].start));
+            runs.into_iter()
+                .map(|run| {
+                    let names = names(&items[run.start..run.end()]).join(" ");
+                    format!("{}: {names}", run.label)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            grouped(Column::Modified, false),
+            [
+                "Today: Zoo a.txt",
+                "Yesterday: Apps c.txt",
+                "A long time ago: b.txt",
+                "Unspecified: d.txt",
+            ]
+        );
+        assert_eq!(
+            grouped(Column::Modified, true),
+            [
+                "Unspecified: d.txt",
+                "A long time ago: b.txt",
+                "Yesterday: Apps c.txt",
+                "Today: Zoo a.txt",
+            ]
+        );
+        assert_eq!(
+            grouped(Column::Size, false),
+            [
+                "Medium (1 - 128 MB): b.txt",
+                "Tiny (0 - 16 KB): a.txt c.txt",
+                "Empty (0 KB): d.txt",
+                "Unspecified: Apps Zoo",
+            ]
+        );
+        assert_eq!(
+            grouped(Column::Name, true),
+            ["A - H: Apps a.txt b.txt c.txt d.txt", "Q - Z: Zoo"]
+        );
+        assert_eq!(
+            grouped(Column::Type, false),
+            ["Text: a.txt b.txt c.txt d.txt", "File folder: Apps Zoo"]
+        );
+        assert_eq!(grouping().runs(&[], Column::Name), []);
     }
 
     #[test]

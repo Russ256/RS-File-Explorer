@@ -12,7 +12,8 @@ Under the address bar, a toolbar like Explorer's starts with New, which drops do
 menu of things to make in the folder being shown: a folder, a shortcut or a file. Next are
 buttons for Cut, Copy, Paste, Rename and Delete. They act on what is selected on the right
 (Paste, on the folder being shown), and are greyed when there is nothing for them to do. After a separator, Sort drops down a menu of
-the columns to sort by, and whether to go up or down. View, beside it, drops down Explorer's
+the columns to sort by, and whether to go up or down, and Group by, which puts the contents in
+groups by any of the columns. View, beside it, drops down Explorer's
 views: extra large, large, medium and small icons, list, details, tiles and content. Its
 Show menu has ticks for the navigation pane, which is the left-hand side, and for the compact
 view, which fits more items in both panes. After another separator, See more (the three dots)
@@ -62,6 +63,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Go up a level | The ↑ button, Alt+Up or Backspace |
 | Refresh | The ⟳ button or F5 |
 | Sort the contents | Click a column header; click again to reverse. Or click Sort on the toolbar and pick a column (most are under More, and it needn't be one that is shown), or Ascending or Descending; a dot marks the ones in use |
+| Group the contents | Click Sort on the toolbar, point at Group by and pick a column, shown or not. As in Explorer, each group ("Last week", "A - H", "Medium (1 - 128 MB)" and so on) has a heading; in the list view the groups are side by side, each in columns of its own under its heading. Click a heading to select what is in the group, or the arrow before it, which all views but the list have, to collapse or open the group. Ascending and Descending in the same menu turn the order of the groups round, the items in each stay sorted as before, and (None) takes the groups away. It applies to every folder in the window until it is closed, but not to the drives under This PC |
 | Change the view | Click View on the toolbar and pick one; a dot marks the one in use. Or press Ctrl+Shift+1 to 8, in the order of the menu, or hold Ctrl and turn the mouse wheel over the contents. The views with big icons, tiles and content show thumbnails of photos and other files that have them. The view applies to every folder in the window, and new windows start with the one picked last. The column headings are only in the details view; in the others, sort with the toolbar, and filters stay on until you go to another folder |
 | Filter the contents | Point at a column heading, click the arrow at its right-hand end and tick what to show, as in Explorer: types, sizes, dates ("Last week"), first letters and so on, whichever the folder has. Ticks in one column add to each other, and filters on several columns combine. A ✓ marks a filtered column's heading. Esc, or a click elsewhere, closes the list. Untick everything to clear a filter; going to another folder, or hiding the column, clears it too |
 | Choose the columns | Right-click the column headings and tick the ones to show: Date modified, Type, Size, Date created, Date accessed, File extension and Attributes. Name is always shown, as in Explorer. Drag a heading to move its column. The choice, order and widths are remembered and apply to every folder and open window |
