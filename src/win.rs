@@ -141,7 +141,10 @@ const TILE_WIDTH: f32 = 250.0;
 const TILE_HEIGHT: f32 = 62.0;
 const CONTENT_HEIGHT: f32 = 50.0;
 /// Space for the arrow before a group's label.
-const GROUP_ARROW_SPACE: f32 = 28.0;
+const GROUP_ARROW_SPACE: f32 = 21.0;
+const GROUP_ARROW: f32 = 10.5;
+/// The dark blue of Explorer's group headings.
+const GROUP_COLOR: COLORREF = 0x0087_321E;
 /// Space around the parts of an item in those two views.
 const ITEM_PAD: f32 = 8.0;
 /// Width of the dates and sizes at the end of a row in the content view, and the width of
@@ -268,6 +271,16 @@ struct CrumbBox {
     part: CrumbPart,
 }
 
+/// Where a group's heading was clicked.
+#[derive(Clone, Copy)]
+enum HeadingClick {
+    /// On the arrow. The list isn't told, as it would select the group.
+    Arrow,
+    /// Elsewhere. The list is told that it was at this distance from the left, on the label,
+    /// as it still has an arrow of its own at the right, which isn't drawn.
+    Label(i32),
+}
+
 /// What is drawn for an item in the tiles and content views, and where.
 struct ItemParts {
     bounds: RECT,
@@ -287,6 +300,8 @@ struct Fonts {
     icon: HFONT,
     arrow: HFONT,
     pin: HFONT,
+    /// And at that of the arrows before the groups.
+    group_arrow: HFONT,
 }
 
 impl Fonts {
@@ -316,13 +331,14 @@ impl Fonts {
                 arrow: create_icon_font(DROP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
                 // Bold, or the pin's needle comes out thinner than Explorer's.
                 pin: create_icon_font(PIN_SIZE * scale, FW_BOLD, ANTIALIASED_QUALITY),
+                group_arrow: create_icon_font(GROUP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
             }
         }
     }
 
     /// Deletes the fonts, once nothing uses them.
     fn delete(self) {
-        for font in [self.text, self.icon, self.arrow, self.pin] {
+        for font in [self.text, self.icon, self.arrow, self.pin, self.group_arrow] {
             unsafe { DeleteObject(font) };
         }
     }
@@ -405,6 +421,8 @@ struct App {
     /// The column it is grouped by, if any, and whether the groups are in ascending order.
     group_by: Cell<Option<(Column, bool)>>,
     groups: Groups,
+    /// Set while the mouse button is held down after a click on a group's heading.
+    heading_click: Cell<Option<HeadingClick>>,
     /// The Back/Forward/Up/Refresh buttons.
     toolbar: HWND,
     options: Cell<Options>,
@@ -3918,29 +3936,21 @@ impl App {
         let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
         unsafe {
             let saved = SaveDC(dc);
-            let mut color = GetSysColor(COLOR_WINDOWTEXT);
-            let theme = OpenThemeData(self.list, w!("ListView"));
-            if theme != 0 {
-                // The highlight under the mouse or when selected, if there is one.
-                let state = draw.iStateId.max(LVGH_OPEN);
-                DrawThemeBackground(theme, dc, LVP_GROUPHEADER, state, &rect, null());
-                GetThemeColor(
-                    theme,
-                    LVP_GROUPHEADER,
-                    state,
-                    TMT_TEXTCOLOR as i32,
-                    &mut color,
-                );
-                CloseThemeData(theme);
-            }
+            // Other colours are in use if the background isn't white, as with a contrast theme.
+            let color = if GetSysColor(COLOR_WINDOW) == 0x00FF_FFFF {
+                GROUP_COLOR
+            } else {
+                GetSysColor(COLOR_WINDOWTEXT)
+            };
             SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, color);
+            SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
             let mut place = rect;
             place.right = place.left + self.px(GROUP_ARROW_SPACE);
-            SelectObject(dc, self.fonts.get().arrow);
+            SelectObject(dc, self.fonts.get().group_arrow);
             DrawTextW(dc, arrow, -1, &mut place, format | DT_CENTER);
             place.left = place.right;
             place.right = rect.right - self.px(ITEM_PAD);
+            SetTextColor(dc, color);
             SelectObject(dc, self.fonts.get().text);
             let format = format | DT_LEFT | DT_END_ELLIPSIS;
             DrawTextW(dc, wide(&label).as_ptr(), -1, &mut place, format);
@@ -3948,24 +3958,25 @@ impl App {
         }
     }
 
-    /// The mouse was pressed at a place in the list. If that is on a group's heading, the
-    /// arrow collapses or opens the group, and `None` is returned. Otherwise returns where to
-    /// tell the list it was: not over its own arrow at the right, which isn't drawn.
-    fn group_heading_click(&self, x: i32, y: i32) -> Option<i32> {
+    /// The left button was pressed at a place in the list. If that is on a group's heading,
+    /// notes what to do when it is let go (see `heading_click`), and the arrow collapses or
+    /// opens the group.
+    fn press_heading(&self, x: i32, y: i32) {
+        self.heading_click.set(None);
         if !self.groups.shown() || self.view.get() == View::List {
-            return Some(x);
+            return;
         }
         let Some(id) = self.groups.heading_at(y) else {
-            return Some(x);
+            return;
         };
-        let start = self.groups.heading_rect(id).left + self.px(GROUP_ARROW_SPACE);
-        if x < start {
+        let label = self.groups.heading_rect(id).left + self.px(GROUP_ARROW_SPACE);
+        if x < label {
+            self.heading_click.set(Some(HeadingClick::Arrow));
             unsafe { SetFocus(self.list) };
             self.groups.toggle(id);
-            return None;
+        } else {
+            self.heading_click.set(Some(HeadingClick::Label(label + 1)));
         }
-        // The heading's label starts here.
-        Some(start + 1)
     }
 
     /// Draws an item's picture in the middle of `place`, in the views that have them. Until
@@ -5954,19 +5965,22 @@ unsafe extern "system" fn list_proc(
                 _ => {}
             }
         }
-        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
-            let (x, y) = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
-            // Not over the column headings, which are a window of their own.
-            let place = APP.with(|cell| match cell.get() {
-                Some(app) => app.group_heading_click(x, y),
-                None => Some(x),
+        let mut lparam = lparam;
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP) {
+            let click = APP.with(|cell| {
+                let app = cell.get()?;
+                if msg == WM_LBUTTONUP {
+                    return app.heading_click.take();
+                }
+                app.press_heading(lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+                app.heading_click.get()
             });
-            let Some(place) = place else {
-                return 0;
-            };
-            if place != x {
-                let lparam = (lparam & !0xFFFF) | (place as u16 as isize);
-                return DefSubclassProc(list, msg, wparam, lparam);
+            match click {
+                Some(HeadingClick::Arrow) => return 0,
+                Some(HeadingClick::Label(x)) => {
+                    lparam = (lparam & !0xFFFF) | x as u16 as isize;
+                }
+                None => {}
             }
         }
         // The rows are as wide as the list in the content view, so it never needs to scroll
@@ -7002,6 +7016,7 @@ pub fn run() {
             sort: Cell::new((Column::Name, true)),
             group_by: Cell::new(None),
             groups: Groups::new(list),
+            heading_click: Cell::new(None),
             toolbar,
             command_bar,
             options: Cell::new(options),
