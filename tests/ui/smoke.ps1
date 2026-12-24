@@ -479,6 +479,39 @@ try {
     }
     Save-Screen '13-search-closed'
 
+    # The filters of Search options go into the text.
+    Send-Keys '^f'
+    Send-Keys '*.*{ENTER}'
+    Check 'a search for everything' { (Find-Item 'picture.png') -and (Find-Item 'one.txt') }
+    Click-Button 'Search options'
+    Click-Menu 'Kind'
+    Save-Screen '13-search-kinds'
+    Click-Menu 'Picture'
+    Check 'Kind shows pictures only' { (Find-Item 'picture.png') -and -not (Find-Item 'one.txt') }
+    Click-Button 'Search options'
+    Click-Menu 'Size'
+    Click-Menu 'Tiny (0 - 16 KB)'
+    Check 'Size is added to it' {
+        $app.Refresh()
+        $app.MainWindowTitle -like '*kind:=picture size:tiny - *' -and
+            (Find-Item 'picture.png') -and -not (Find-Item 'one.txt')
+    }
+    Click-Button 'Search options'
+    Click-Menu 'Date modified'
+    Click-Menu 'Last year'
+    Check 'and Date modified' { -not [Native]::Rows($app.MainWindowHandle) }
+    Click-Button 'Search options'
+    Click-Menu 'Date modified'
+    Save-Screen '13-search-dates'
+    Click-Menu 'Today'
+    Check 'another date takes its place' {
+        $app.Refresh()
+        $app.MainWindowTitle -like '*size:tiny datemodified:today - *' -and (Find-Item 'picture.png')
+    }
+    Save-Screen '13-search-filtered'
+    Click-Button 'Close search'
+    Check 'back from the filters' { Find-Item 'one.txt' }
+
     # A long search is a process of its own, which stops when the search is left.
     $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
     Send-Keys '^l'

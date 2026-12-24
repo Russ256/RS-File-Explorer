@@ -49,7 +49,7 @@ use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
     self, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group, GroupColumns, GroupRun,
-    Grouping, History, PinChoice, View, Widths,
+    Grouping, History, PinChoice, SEARCH_FILTERS, View, Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -2425,11 +2425,13 @@ impl App {
         }
     }
 
-    /// The Search options button's menu, with a dot by where the results are from. Picking the
-    /// other searches again.
+    /// The Search options button's menu, with dots by where the results are from and by the
+    /// filters in what was searched for. Picking another searches again.
     fn search_options_menu(&self) {
         const SUBFOLDERS: usize = 1;
         const FOLDER_ONLY: usize = 2;
+        // A hundred for each of `SEARCH_FILTERS`.
+        const FILTER: usize = 100;
         // Finishes a name being typed.
         unsafe { SetFocus(self.list) };
         let Some(query) = self.place().search else {
@@ -2455,13 +2457,39 @@ impl App {
             menu_icons.add(menu, 1, &icons::CURRENT_FOLDER, mark(!query.subfolders));
             let (first, last) = (SUBFOLDERS as u32, FOLDER_ONLY as u32);
             CheckMenuRadioItem(menu, first, last, used as u32, MF_BYCOMMAND);
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let icons = [&icons::DATE_MODIFIED, &icons::KIND, &icons::FILE_SIZE];
+            for (i, (filter, icon)) in SEARCH_FILTERS.iter().zip(icons).enumerate() {
+                let choices = CreatePopupMenu();
+                let first = FILTER * (i + 1);
+                for (id, (label, _)) in (first..).zip(filter.choices) {
+                    AppendMenuW(choices, MF_STRING, id, wide(label).as_ptr());
+                }
+                if let Some(chosen) = filter.chosen(&query.text) {
+                    let last = first + filter.choices.len() - 1;
+                    let chosen = first + chosen;
+                    let [first, last, chosen] = [first, last, chosen].map(|id| id as u32);
+                    CheckMenuRadioItem(choices, first, last, chosen, MF_BYCOMMAND);
+                }
+                let title = wide(filter.title);
+                AppendMenuW(menu, MF_POPUP, choices as usize, title.as_ptr());
+                menu_icons.add(menu, 3 + i as u32, icon, Mark::None);
+            }
             self.drop_menu(CMD_SEARCH_OPTIONS, menu)
         };
-        if picked != 0 && picked != used {
-            self.start_search(Query {
+        let new = match picked {
+            0 => return,
+            SUBFOLDERS | FOLDER_ONLY => Query {
                 subfolders: picked == SUBFOLDERS,
-                ..query
-            });
+                ..query.clone()
+            },
+            _ => Query {
+                text: SEARCH_FILTERS[picked / FILTER - 1].choose(&query.text, picked % FILTER),
+                ..query.clone()
+            },
+        };
+        if new != query {
+            self.start_search(new);
         }
     }
 

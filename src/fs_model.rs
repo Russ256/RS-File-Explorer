@@ -6,6 +6,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::recycle;
@@ -1427,6 +1428,118 @@ pub fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     })
 }
 
+/// A part of the Search options menu that narrows a search. As in Explorer, what is picked goes
+/// into the text searched for, such as "size:tiny".
+pub struct SearchFilter {
+    pub title: &'static str,
+    /// What comes before the value in the text.
+    prefix: &'static str,
+    /// What the menu says, and the value for that.
+    pub choices: &'static [(&'static str, &'static str)],
+}
+
+pub const SEARCH_FILTERS: [SearchFilter; 3] = [
+    SearchFilter {
+        title: "&Date modified",
+        prefix: "datemodified:",
+        choices: &[
+            ("Today", "today"),
+            ("Yesterday", "yesterday"),
+            ("This week", "this week"),
+            ("Last week", "last week"),
+            ("This month", "this month"),
+            ("Last month", "last month"),
+            ("This year", "this year"),
+            ("Last year", "last year"),
+        ],
+    },
+    SearchFilter {
+        title: "&Kind",
+        prefix: "kind:",
+        choices: &[
+            ("Calendar", "=calendar"),
+            ("Communication", "=communication"),
+            ("Contact", "=contact"),
+            ("Document", "=document"),
+            ("E-mail", "=email"),
+            ("Feed", "=feed"),
+            ("Folder", "=folder"),
+            ("Game", "=game"),
+            ("Instant message", "=instant message"),
+            ("Journal", "=journal"),
+            ("Link", "=link"),
+            ("Movie", "=movie"),
+            ("Music", "=music"),
+            ("Note", "=note"),
+            ("Picture", "=picture"),
+            ("Playlist", "=playlist"),
+            ("Program", "=program"),
+            ("Recorded TV", "=recorded tv"),
+            ("Saved search", "=saved search"),
+            ("Task", "=task"),
+            ("Video", "=video"),
+            ("Web history", "=web history"),
+            ("Unknown", "=unknown"),
+        ],
+    },
+    SearchFilter {
+        title: "&Size",
+        prefix: "size:",
+        choices: &[
+            ("Empty (0 KB)", "empty"),
+            ("Tiny (0 - 16 KB)", "tiny"),
+            ("Small (16 KB - 1 MB)", "small"),
+            ("Medium (1 - 128 MB)", "medium"),
+            ("Large (128 MB - 1 GB)", "large"),
+            ("Huge (1 - 4 GB)", "huge"),
+            ("Gigantic (> 4 GB)", "gigantic"),
+        ],
+    },
+];
+
+impl SearchFilter {
+    /// Where the filter is in the text searched for, and which of the choices it is, if any.
+    fn find(&self, text: &str) -> Option<(Range<usize>, Option<usize>)> {
+        // The same length as the text, unlike with `to_lowercase`.
+        let lower = text.to_ascii_lowercase();
+        let starts = lower.match_indices(self.prefix).map(|(start, _)| start);
+        // Not the end of another word, such as "filesize:".
+        let start = starts
+            .into_iter()
+            .find(|&start| !lower[..start].ends_with(|c: char| c.is_alphanumeric() || c == '.'))?;
+        let value = &lower[start + self.prefix.len()..];
+        let is_choice = |choice: &str| {
+            let rest = value.strip_prefix(choice);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ')']))
+        };
+        let choice = self.choices.iter().position(|(_, value)| is_choice(value));
+        let length = match choice {
+            Some(choice) => self.choices[choice].1.len(),
+            // Something else that was typed: up to the end of the word, or of the quotes.
+            None => {
+                let quoted = value.find('"').filter(|&at| !value[..at].contains(' '));
+                let closed = quoted.and_then(|at| Some(at + value[at + 1..].find('"')? + 2));
+                closed.unwrap_or(value.find([' ', ')']).unwrap_or(value.len()))
+            }
+        };
+        Some((start..start + self.prefix.len() + length, choice))
+    }
+
+    /// Which of the choices is in the text searched for.
+    pub fn chosen(&self, text: &str) -> Option<usize> {
+        self.find(text)?.1
+    }
+
+    /// The text with a choice in it, instead of the one there was.
+    pub fn choose(&self, text: &str, choice: usize) -> String {
+        let filter = format!("{}{}", self.prefix, self.choices[choice].1);
+        match self.find(text) {
+            Some((place, _)) => format!("{}{filter}{}", &text[..place.start], &text[place.end..]),
+            None => format!("{} {filter}", text.trim_end()),
+        }
+    }
+}
+
 /// A saved search (a .search-ms file) that finds everything in a folder, but nothing in its
 /// subfolders.
 pub fn folder_only_search(folder: &Path) -> String {
@@ -1675,6 +1788,36 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         let (found, gone) = reread(&found, &gone, &[inner]);
         assert_eq!((found.len(), gone.len()), (1, 1));
+    }
+
+    #[test]
+    fn search_filters_go_into_the_text() {
+        let [date, kind, size] = &SEARCH_FILTERS;
+        let text = date.choose("report", 3);
+        assert_eq!(text, "report datemodified:last week");
+        let text = size.choose(&text, 1);
+        assert_eq!(text, "report datemodified:last week size:tiny");
+        assert_eq!((date.chosen(&text), kind.chosen(&text)), (Some(3), None));
+        // In the place of the one before it.
+        let text = date.choose(&text, 0);
+        assert_eq!(text, "report datemodified:today size:tiny");
+        assert_eq!(size.chosen(&text), Some(1));
+        assert_eq!(kind.choose("KIND:=Picture é", 0), "kind:=calendar é");
+        assert_eq!(kind.chosen("Kind:=Picture"), Some(14));
+        // What was typed can be something the menu doesn't have.
+        assert_eq!(size.chosen("size:>10MB a"), None);
+        assert_eq!(size.choose("size:>10MB a", 0), "size:empty a");
+        assert_eq!(
+            kind.choose("(kind:=\"web history\") b", 6),
+            "(kind:=folder) b"
+        );
+        // Other words that end the same.
+        assert_eq!(size.choose("filesize:1", 0), "filesize:1 size:empty");
+        for filter in &SEARCH_FILTERS {
+            for choice in 0..filter.choices.len() {
+                assert_eq!(filter.chosen(&filter.choose("a", choice)), Some(choice));
+            }
+        }
     }
 
     #[test]

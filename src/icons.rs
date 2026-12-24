@@ -133,6 +133,34 @@ pub const ALL_SUBFOLDERS: Icon = Icon {
     accent_to: 9.0,
 };
 
+/// A page of a calendar.
+pub const DATE_MODIFIED: Icon = plain(&[
+    Frame(1.5, 2.5, 14.5, 14.5, 1.5),
+    Line(1.5, 6.5, 14.5, 6.5),
+    Line(4.5, 1.0, 4.5, 4.0),
+    Line(11.5, 1.0, 11.5, 4.0),
+]);
+
+/// Things of different shapes.
+pub const KIND: Icon = plain(&[
+    Frame(1.5, 1.5, 6.5, 6.5, 0.5),
+    Frame(9.5, 1.5, 14.5, 6.5, 2.5),
+    Line(4.0, 9.5, 1.5, 14.5),
+    Line(4.0, 9.5, 6.5, 14.5),
+    Line(1.5, 14.5, 6.5, 14.5),
+    Line(9.5, 9.5, 14.5, 14.5),
+    Line(9.5, 14.5, 14.5, 9.5),
+]);
+
+/// A ruler.
+pub const FILE_SIZE: Icon = plain(&[
+    Frame(0.5, 4.5, 15.5, 11.5, 1.5),
+    Line(3.5, 4.5, 3.5, 7.5),
+    Line(6.5, 4.5, 6.5, 8.5),
+    Line(9.5, 4.5, 9.5, 7.5),
+    Line(12.5, 4.5, 12.5, 8.5),
+]);
+
 pub fn for_view(view: View) -> Icon {
     match view {
         View::ExtraLargeIcons => plain(&[
