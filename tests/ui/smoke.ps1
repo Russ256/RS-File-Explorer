@@ -75,6 +75,7 @@ public static class Native {
 }
 '@
 
+$script:passed = 0
 $script:failed = 0
 $script:report = @()
 New-Item -ItemType Directory -Force $Shots | Out-Null
@@ -105,14 +106,20 @@ function Wait-For([scriptblock] $condition, [int] $seconds = 8) {
     return $false
 }
 
+# Adds a row to the table on the run's summary page.
+function Add-Result([string] $result, [string] $what) {
+    $script:report += "| $result | $($what -replace '\s+', ' ' -replace '\|', '\|') |"
+}
+
 function Check([string] $what, [scriptblock] $condition) {
     if (Wait-For $condition) {
         Write-Host "PASS  $what"
-        $script:report += "| :white_check_mark: Passed | $what |"
+        $script:passed++
+        Add-Result ':white_check_mark: Passed' $what
     } else {
         Write-Host "FAIL  $what"
         $script:failed++
-        $script:report += "| :x: Failed | $what |"
+        Add-Result ':x: Failed' $what
         Save-Screen ('fail-' + ($what -replace '\W+', '-'))
     }
 }
@@ -230,13 +237,13 @@ try {
     Check 'still running' { -not $app.HasExited }
 } catch {
     $script:failed++
-    $script:report += "| :x: Stopped | $("$_" -replace '\s+', ' ' -replace '\|', '\|') (the tests after this didn't run) |"
+    Add-Result ':x: Stopped' "$_ (the tests after this didn't run)"
     throw
 } finally {
     # The table on the run's summary page.
     if ($env:GITHUB_STEP_SUMMARY) {
         $table = @('## App tests on Windows', '',
-            "$(@($script:report -like '*Passed*').Count) passed, $script:failed failed", '',
+            "$script:passed passed, $script:failed failed", '',
             '| Result | Test |', '| --- | --- |') + $script:report
         [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($table -join "`n") + "`n")
     }
