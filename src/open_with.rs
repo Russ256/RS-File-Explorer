@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{HMENU, SW_SHOWNORMAL};
 use windows_sys::core::{GUID, HRESULT};
 
-use crate::dnd::{self, method, release};
+use crate::dnd::{self, method, release, wide_path};
 
 /// Registered as the "Open With" context menu handler of all files.
 const CLSID_OPEN_WITH: GUID = GUID::from_u128(0x09799afb_ad67_11d1_abcd_00c04fc30936);
@@ -147,8 +147,7 @@ impl OpenWith {
 /// what the shortcut has stored, without looking for the file: Windows would ask whether to
 /// delete a shortcut whose file is gone, and wait for a network that can't be reached.
 fn shortcut_target(shortcut: &Path) -> *mut c_void {
-    use std::os::windows::ffi::OsStrExt;
-    let name: Vec<u16> = shortcut.as_os_str().encode_wide().chain(Some(0)).collect();
+    let name = wide_path(shortcut);
     let mut data = null_mut();
     unsafe {
         let mut link = Object(null_mut());

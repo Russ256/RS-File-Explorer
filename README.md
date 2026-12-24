@@ -8,9 +8,10 @@ The window is split in two:
 - **Right:** the contents of the selected folder, with name, date modified, type and size,
   or whichever columns you pick.
 
-Under the address bar, a toolbar like Explorer's has buttons for Cut, Copy, Paste, Rename and
-Delete. They act on what is selected on the right (Paste, on the folder being shown), and are
-greyed when there is nothing for them to do. After a separator, Sort drops down a menu of
+Under the address bar, a toolbar like Explorer's starts with New, which drops down Windows' own
+menu of things to make in the folder being shown: a folder, a shortcut or a file. Next are
+buttons for Cut, Copy, Paste, Rename and Delete. They act on what is selected on the right
+(Paste, on the folder being shown), and are greyed when there is nothing for them to do. After a separator, Sort drops down a menu of
 the columns to sort by, and whether to go up or down. View, beside it, drops down Explorer's
 views: extra large, large, medium and small icons, list, details, tiles and content. Its
 Show menu has ticks for the navigation pane, which is the left-hand side, and for the compact
@@ -41,6 +42,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Keep quick links apart from the tree | Clicking a folder's quick link also opens the tree to that folder and highlights it there. To leave the tree as it is and highlight only the link, click ⋯ on the toolbar, pick Options and untick Show a clicked link's folder in the tree too. On unless unticked, and remembered |
 | Open in a new window | Right-click a folder or drive (in the tree or the list) and pick Open in new window. The app can also be started with a folder to show, e.g. `rs-file-explorer.exe "D:\Photos"` |
 | Open a terminal in a folder | Right-click a folder or drive (in the tree, the list or Quick access), or empty space on the right for the folder being shown, and pick Open in Terminal. It opens Windows Terminal or, on a computer without it, Windows PowerShell |
+| Make a folder or file | Click New on the toolbar, or right-click empty space on the right and point at New, and pick Folder, Shortcut or a kind of file. The list is Windows' own, with the same kinds as in Explorer. Then type a name and press Enter. Ctrl+Shift+N makes a folder straight away. Undo sends a new folder or file, but not a shortcut, to the Recycle Bin |
 | Open a file | Double-click it, or press Enter; it opens in its usual app |
 | Open a file with another app | Right-click it and point at Open with: the submenu is Windows' own, with the same apps as in Explorer and Choose another app. As in Explorer, programs don't have it, a shortcut's is for the file it leads to, and it is for one file at a time |
 | Jump along the path | The address bar shows the path as parts, as in Explorer: click a drive or folder to go there, or the › after one to pick from its subfolders. A long path is shortened behind «, which lists the folders left out |
@@ -52,7 +54,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Copy as path | Right-click and pick Copy as path, click ⋯ on the toolbar and pick Copy path, or press Ctrl+Shift+C: puts the full path in quotes on the clipboard, one line per item, as Explorer does |
 | Drag and drop | Drag files and folders onto a folder in the tree or list, into the folder being shown, or to and from Explorer and other apps. As in Explorer, it moves within a drive and copies between drives; hold Ctrl to copy or Shift to move. The drag shows large icons with "Move to" or "Copy to" and the folder name under them. Hovering on a closed tree folder opens it, and dragging near the top or bottom edge scrolls. Undo reverses a drop made here |
 | Rename | F2, Rename in the right-click menu, or click the name of a selected item; type the new name and press Enter (Esc cancels) |
-| Undo | Ctrl+Z, or Undo in the right-click menu or under ⋯ on the toolbar: reverses the last delete, copy, move or rename, one at a time |
+| Undo | Ctrl+Z, or Undo in the right-click menu or under ⋯ on the toolbar: reverses the last delete, copy, move, rename or new item, one at a time |
 | Redo | Ctrl+Y, or Redo under ⋯ on the toolbar: does again what was last undone, one at a time, until something new is done |
 | See Properties | Right-click a file, folder or drive and pick Properties (or press Alt+Enter). Properties is also under ⋯ on the toolbar |
 | Clean up or optimize a drive | Select it under This PC, or go to it and select nothing, then click ⋯ on the toolbar and pick Cleanup or Optimize. They open Windows' own Disk Cleanup, for that drive, and Optimize Drives, which lists them all. Network drives and discs have neither, and USB sticks and cards only Optimize |

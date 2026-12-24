@@ -50,6 +50,7 @@ use crate::fs_model::{
     self, Column, Columns, DropAction, Entry, Filters, Group, Grouping, History, PinChoice, View,
 };
 use crate::icons::{self, Icon, Mark};
+use crate::new_menu::NewMenu;
 use crate::open_with::OpenWith;
 use crate::options::{self, Options};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
@@ -121,6 +122,9 @@ const CMD_VIEW: i32 = 117;
 const CMD_SEPARATOR: i32 = 118;
 const CMD_MORE_SEPARATOR: i32 = 119;
 const CMD_MORE: i32 = 120;
+const CMD_NEW: i32 = 121;
+/// The gap after New.
+const CMD_NEW_SEPARATOR: i32 = 122;
 /// Height of the bar holding the buttons and address box, and width of one button, at 100%.
 const BAR_HEIGHT: f32 = 30.0;
 const BUTTON_WIDTH: f32 = 34.0;
@@ -169,8 +173,10 @@ const WM_QUICK_READ: u32 = WM_APP + 11;
 /// Posted to ourselves when the content view's rows aren't as wide as the list. (Number 12
 /// is in pictures.rs.)
 const WM_FIT_CONTENT: u32 = WM_APP + 13;
+/// Posted to ourselves when something was made from the New menu (see `App::new_item`).
+const WM_NEW_ITEM: u32 = WM_APP + 14;
 
-// The right-click menu's commands. "Open with" has its own, from 1000 up.
+// The right-click menu's commands. "Open with" has its own, from 1000 up, and New from 2000.
 const MENU_OPEN: i32 = 1;
 const MENU_PROPERTIES: i32 = 2;
 const MENU_DELETE: i32 = 3;
@@ -207,6 +213,9 @@ enum UndoAction {
     Move { moves: Vec<(PathBuf, PathBuf)> },
     /// A rename: (old path, new path).
     Rename { from: PathBuf, to: PathBuf },
+    /// Something made from the New menu and, once that is undone, the time (FILETIME) just
+    /// before it went to the Recycle Bin.
+    Create { path: PathBuf, deleted: u64 },
 }
 
 impl UndoAction {
@@ -216,6 +225,7 @@ impl UndoAction {
             UndoAction::Copy { .. } => w!("&Undo Copy\tCtrl+Z"),
             UndoAction::Move { .. } => w!("&Undo Move\tCtrl+Z"),
             UndoAction::Rename { .. } => w!("&Undo Rename\tCtrl+Z"),
+            UndoAction::Create { .. } => w!("&Undo New\tCtrl+Z"),
         }
     }
 }
@@ -439,6 +449,10 @@ struct App {
     dragged_out: RefCell<Vec<PathBuf>>,
     /// "Open with" on the right-click menu, while that is open: it is sent the menu's messages.
     open_with: RefCell<Option<Rc<OpenWith>>>,
+    /// The New menu, while it or the right-click menu is open: it is sent the menu's messages.
+    new_menu: RefCell<Option<Rc<NewMenu>>>,
+    /// What was last made from it, until the window shows it, and whether to ask for its name.
+    new_item: RefCell<Option<(PathBuf, bool)>>,
     /// The shell's change notifications for the folder being shown and the one holding it
     /// (0 if there are none).
     watches: Cell<[u32; 2]>,
@@ -1627,6 +1641,7 @@ impl App {
         let selected = in_folder && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0;
         let can_paste = in_folder && unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0;
         for (command, enabled) in [
+            (CMD_NEW, in_folder),
             (CMD_CUT, selected),
             (CMD_COPY, selected),
             (CMD_PASTE, can_paste),
@@ -1695,9 +1710,9 @@ impl App {
         rc
     }
 
-    /// Draws what is on the Sort or View button, over the background the toolbar gives it: an
-    /// icon, the word and an arrow, as in Explorer. A toolbar draws all its text in one font, and
-    /// these need three.
+    /// Draws what is on the New, Sort or View button, over the background the toolbar gives it:
+    /// an icon, the word and an arrow, as in Explorer. A toolbar draws all its text in one font,
+    /// and these need three.
     fn paint_drop_button(&self, draw: &NMCUSTOMDRAW, glyph: PCWSTR, text: PCWSTR) {
         let color = if draw.uItemState & CDIS_DISABLED != 0 {
             COLOR_GRAYTEXT
@@ -1788,9 +1803,95 @@ impl App {
         }
     }
 
+    /// The New button's menu. It is Windows' own, and so runs what is picked from it.
+    fn show_new_menu(&self) {
+        // Finishes a name being typed.
+        unsafe { SetFocus(self.list) };
+        let Some(new_menu) = self.new_menu_for(Target::CurrentFolder) else {
+            return;
+        };
+        unsafe {
+            // It comes as a submenu.
+            let menu = CreatePopupMenu();
+            let submenu = new_menu.add_to(menu, 0);
+            if !submenu.is_null() {
+                *self.new_menu.borrow_mut() = Some(new_menu.clone());
+                let command = self.track_under(CMD_NEW, submenu);
+                new_menu.run(self.main, command);
+                self.new_menu.take();
+            }
+            DestroyMenu(menu);
+        }
+    }
+
+    /// Windows' New menu, if the target is somewhere to make things: a folder being shown.
+    fn new_menu_for(&self, target: Target) -> Option<Rc<NewMenu>> {
+        let Target::CurrentFolder = target else {
+            return None;
+        };
+        NewMenu::new(&self.target_path(target)?, on_new_item).map(Rc::new)
+    }
+
+    /// Ctrl+Shift+N: makes a folder in the one being shown.
+    fn new_folder(&self) {
+        if let Some(new_menu) = self.new_menu_for(Target::CurrentFolder) {
+            new_menu.make_folder(self.main);
+        }
+    }
+
+    /// Shows what was just made from the New menu, and starts naming it.
+    fn show_new_item(&self) {
+        let Some((path, edit)) = self.new_item.take() else {
+            return;
+        };
+        if !path.exists() {
+            return;
+        }
+        // A shortcut isn't to be named here, as Windows' wizard goes on to do that, or removes
+        // it if cancelled. So there is no telling what Undo would have to take away.
+        if edit {
+            self.history.borrow_mut().did(UndoAction::Create {
+                path: path.clone(),
+                deleted: 0,
+            });
+        }
+        let folder = self.current.borrow().clone();
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        if !recycle::same_path(&folder, parent) {
+            return;
+        }
+        let Ok(entries) = self.read_folder(&folder, false) else {
+            return;
+        };
+        self.sync_branch(&folder, &entries);
+        self.replace_entries(self.prepare_entries(entries));
+        let name = name.to_string_lossy();
+        let mut index = self.select_entry(&name);
+        if index.is_none() && !self.filters.borrow().is_empty() {
+            // The filters leave it out, but it has to be seen to be named.
+            self.clear_filters();
+            self.apply_filters();
+            index = self.select_entry(&name);
+        }
+        if let Some(index) = index
+            && edit
+        {
+            self.start_rename(Target::Item(index as i32));
+        }
+    }
+
     /// Shows a menu under one of the toolbar's buttons, and destroys it. Returns the command
     /// picked, or 0 if none was.
     fn drop_menu(&self, under: i32, menu: HMENU) -> usize {
+        let command = self.track_under(under, menu);
+        unsafe { DestroyMenu(menu) };
+        command
+    }
+
+    /// `drop_menu`, without destroying the menu.
+    fn track_under(&self, under: i32, menu: HMENU) -> usize {
         let mut button = self.command_rect(under);
         unsafe {
             MapWindowPoints(
@@ -1812,7 +1913,6 @@ impl App {
                 null(),
             );
             send(tooltips, TTM_ACTIVATE, 1, 0);
-            DestroyMenu(menu);
             // A click on the button while its menu is open closes the menu, and would then
             // get to the button and open it again.
             let mut msg: MSG = std::mem::zeroed();
@@ -4213,7 +4313,7 @@ impl App {
         unsafe { SHFileOperationW(&mut op) };
     }
 
-    /// Ctrl+Z: undoes the most recent delete, copy, move or rename.
+    /// Ctrl+Z: undoes the most recent delete, copy, move, rename or new item.
     fn undo(&self) {
         let Some(action) = self.history.borrow_mut().take_done() else {
             return;
@@ -4255,6 +4355,13 @@ impl App {
                 moves.retain(|(was, now)| was.exists() && !now.exists());
                 (!moves.is_empty()).then_some(UndoAction::Move { moves })
             }
+            UndoAction::Create { path, .. } => match self.recycle_again(vec![path.clone()]) {
+                Some(UndoAction::Delete { since, .. }) => Some(UndoAction::Create {
+                    path,
+                    deleted: since,
+                }),
+                _ => None,
+            },
         };
         if let Some(action) = undone {
             self.history.borrow_mut().undid(action);
@@ -4269,23 +4376,10 @@ impl App {
         };
         let can_repeat = |(from, to): &(PathBuf, PathBuf)| from.exists() && !to.exists();
         let done = match action {
-            UndoAction::Delete { mut paths, .. } => {
-                paths.retain(|p| p.exists());
-                if paths.is_empty() {
-                    return;
-                }
-                let action = self.recycle(&paths);
-                let current = self.current.borrow().clone();
-                let gone = |p: &PathBuf| !p.exists() && current.starts_with(p);
-                if paths.iter().any(gone) {
-                    self.leave_missing_folder(&current);
-                }
-                let folders = paths
-                    .iter()
-                    .filter_map(|p| p.parent())
-                    .map(Path::to_path_buf);
-                self.folders_changed(folders.collect(), &[]);
-                action
+            UndoAction::Delete { paths, .. } => self.recycle_again(paths),
+            UndoAction::Create { path, deleted } => {
+                let restored = self.restore_deleted(std::slice::from_ref(&path), deleted);
+                (!restored.is_empty()).then_some(UndoAction::Create { path, deleted })
             }
             UndoAction::Rename { from, to } => self
                 .rename_back(&from, &to)
@@ -4302,6 +4396,27 @@ impl App {
         if let Some(action) = done {
             self.history.borrow_mut().redid(action);
         }
+    }
+
+    /// Sends items that are still there to the Recycle Bin for Undo or Redo, wherever they are,
+    /// and updates the panes.
+    fn recycle_again(&self, mut paths: Vec<PathBuf>) -> Option<UndoAction> {
+        paths.retain(|p| p.exists());
+        if paths.is_empty() {
+            return None;
+        }
+        let action = self.recycle(&paths);
+        let current = self.current.borrow().clone();
+        let gone = |p: &PathBuf| !p.exists() && current.starts_with(p);
+        if paths.iter().any(gone) {
+            self.leave_missing_folder(&current);
+        }
+        let folders = paths
+            .iter()
+            .filter_map(|p| p.parent())
+            .map(Path::to_path_buf);
+        self.folders_changed(folders.collect(), &[]);
+        action
     }
 
     /// Renames an item for Undo or Redo, unless it is gone or the name has been taken. Returns
@@ -4451,23 +4566,25 @@ impl App {
         notify_changed(to.parent().unwrap_or(to));
 
         // Select the renamed item in the list, if it's in the folder being shown.
-        let index = self
-            .entries
-            .borrow()
-            .iter()
-            .position(|e| Some(e.name.as_str()) == to.file_name().and_then(|n| n.to_str()));
-        if let Some(index) = index {
-            let mut item: LVITEMW = unsafe { std::mem::zeroed() };
-            item.state = LVIS_SELECTED | LVIS_FOCUSED;
-            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-            send(
-                self.list,
-                LVM_SETITEMSTATE,
-                index,
-                &item as *const _ as isize,
-            );
-            send(self.list, LVM_ENSUREVISIBLE, index, 0);
+        if let Some(name) = to.file_name().and_then(|n| n.to_str()) {
+            self.select_entry(name);
         }
+    }
+
+    /// Selects only the item with this name, if the list shows it, and scrolls to it. Returns
+    /// its index.
+    fn select_entry(&self, name: &str) -> Option<usize> {
+        let index = self.entries.borrow().iter().position(|e| e.name == name)?;
+        let state = LVIS_SELECTED | LVIS_FOCUSED;
+        for (index, state) in [(usize::MAX, 0), (index, state)] {
+            let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+            item.state = state;
+            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            let item = &item as *const _ as isize;
+            send(self.list, LVM_SETITEMSTATE, index, item);
+        }
+        send(self.list, LVM_ENSUREVISIBLE, index, 0);
+        Some(index)
     }
 
     // ---- Copy, cut and paste ----
@@ -4896,6 +5013,8 @@ impl App {
         let is_folder = self.folder_of(target).is_some();
         let open_with = self.open_with_for(target).map(Rc::new);
         *self.open_with.borrow_mut() = open_with.clone();
+        let new_menu = self.new_menu_for(target);
+        *self.new_menu.borrow_mut() = new_menu.clone();
         let command = unsafe {
             let menu = CreatePopupMenu();
             let add_terminal = || {
@@ -4964,6 +5083,10 @@ impl App {
                 AppendMenuW(menu, MF_STRING, MENU_UNDO as usize, last.menu_text());
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
+            if let Some(new_menu) = &new_menu {
+                new_menu.add_to(menu, GetMenuItemCount(menu) as u32);
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
             AppendMenuW(menu, MF_STRING, MENU_PROPERTIES as usize, w!("P&roperties"));
             let command = TrackPopupMenu(
                 menu,
@@ -4978,6 +5101,10 @@ impl App {
                 open_with.run(self.main, command);
             }
             self.open_with.take();
+            if let Some(new_menu) = &new_menu {
+                new_menu.run(self.main, command.max(0) as usize);
+            }
+            self.new_menu.take();
             DestroyMenu(menu);
             command
         };
@@ -5476,6 +5603,7 @@ impl App {
                 match unsafe { (*(hdr as *const NMTOOLBARW)).iItem } {
                     CMD_VIEW => self.view_menu(),
                     CMD_MORE => self.more_menu(),
+                    CMD_NEW => self.show_new_menu(),
                     _ => self.sort_menu(),
                 }
                 Some(TBDDRET_DEFAULT as isize)
@@ -5483,6 +5611,7 @@ impl App {
             (_, NM_CUSTOMDRAW) if unsafe { (*hdr).hwndFrom } == self.command_bar => {
                 let draw = unsafe { &(*(hdr as *const NMTBCUSTOMDRAW)).nmcd };
                 let button = match draw.dwItemSpec as i32 {
+                    CMD_NEW => Some((w!("\u{ECC8}"), NEW_TEXT)),
                     CMD_SORT => Some((w!("\u{E8CB}"), SORT_TEXT)),
                     CMD_VIEW => Some((w!("\u{E8FD}"), VIEW_TEXT)),
                     _ => None,
@@ -5607,8 +5736,14 @@ impl App {
             }
             WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR => {
                 let open_with = self.open_with.borrow().clone();
-                return open_with?.handle(msg, wparam, lparam);
+                let handled = open_with.and_then(|menu| menu.handle(msg, wparam, lparam));
+                if handled.is_some() {
+                    return handled;
+                }
+                let new_menu = self.new_menu.borrow().clone();
+                return new_menu?.handle(msg, wparam, lparam);
             }
+            WM_NEW_ITEM => self.show_new_item(),
             WM_UPDATE_STATUS => self.update_status(),
             WM_COLUMNS_DRAGGED => self.columns_dragged(),
             WM_FIT_CONTENT => self.fit_content(),
@@ -6065,6 +6200,16 @@ fn drop_effect(action: DropAction) -> DROPEFFECT {
     }
 }
 
+/// Something was made from the New menu, which is still busy: show it once that is done.
+fn on_new_item(path: PathBuf, edit: bool) {
+    APP.with(|cell| {
+        if let Some(app) = cell.get() {
+            *app.new_item.borrow_mut() = Some((path, edit));
+            unsafe { PostMessageW(app.main, WM_NEW_ITEM, 0, 0) };
+        }
+    });
+}
+
 /// OLE's calls about drags over the tree and list, passed to the app.
 fn on_drop_event(pane: HWND, event: DropEvent) -> DROPEFFECT {
     APP.with(|cell| {
@@ -6351,12 +6496,14 @@ fn size_buttons(toolbar: HWND, width: f32, scale: f32) {
     send(toolbar, TB_SETBUTTONSIZE, 0, (button_h << 16) | button_w);
 }
 
-/// The words on the Sort and View buttons.
+/// The words on the New, Sort and View buttons.
+const NEW_TEXT: PCWSTR = w!("New");
 const SORT_TEXT: PCWSTR = w!("Sort");
 const VIEW_TEXT: PCWSTR = w!("View");
 
-/// Adds the Sort, View and See more buttons to the toolbar, with separators. `paint_drop_button`
-/// draws what is on the first two, and `size_drop_buttons` has to be called after this.
+/// Adds the New button at the start of the toolbar, and the Sort, View and See more buttons at
+/// its end, with separators. `paint_drop_button` draws what is on the first three, and
+/// `size_drop_buttons` has to be called after this.
 fn add_drop_buttons(toolbar: HWND) {
     let separator = |command| {
         let mut separator: TBBUTTON = unsafe { std::mem::zeroed() };
@@ -6388,10 +6535,17 @@ fn add_drop_buttons(toolbar: HWND) {
         buttons.len(),
         buttons.as_ptr() as isize,
     );
+    for (place, button) in [drop_button(CMD_NEW), separator(CMD_NEW_SEPARATOR)]
+        .iter()
+        .enumerate()
+    {
+        let button = button as *const _ as isize;
+        send(toolbar, TB_INSERTBUTTONW, place, button);
+    }
 }
 
-/// Gives the separators and the Sort and View buttons their widths, which differ from the other
-/// buttons'. `size_buttons` has to come before this.
+/// Gives the separators and the New, Sort and View buttons their widths, which differ from the
+/// other buttons'. `size_buttons` has to come before this.
 fn size_drop_buttons(toolbar: HWND, font: HFONT, scale: f32) {
     let px = |v: f32| (v * scale).round() as i32;
     let drop_width = |text| {
@@ -6403,6 +6557,8 @@ fn size_drop_buttons(toolbar: HWND, font: HFONT, scale: f32) {
             + px(DROP_ARROW)
     };
     for (command, width) in [
+        (CMD_NEW, drop_width(NEW_TEXT)),
+        (CMD_NEW_SEPARATOR, px(12.0)),
         (CMD_SEPARATOR, px(12.0)),
         (CMD_SORT, drop_width(SORT_TEXT)),
         (CMD_VIEW, drop_width(VIEW_TEXT)),
@@ -6845,6 +7001,8 @@ pub fn run() {
             drop_scrolled: Cell::new(None),
             dragged_out: RefCell::new(Vec::new()),
             open_with: RefCell::new(None),
+            new_menu: RefCell::new(None),
+            new_item: RefCell::new(None),
             watches: Cell::new([0; 2]),
             update_waiting: Cell::new(false),
             contents_changed: Cell::new(false),
@@ -6951,7 +7109,8 @@ pub fn run() {
                     continue;
                 }
             }
-            // Ctrl+Z (undo), Ctrl+Y (redo), Ctrl+A (select all), and Ctrl+C, Ctrl+X, Ctrl+V in the tree and list.
+            // Ctrl+Z (undo), Ctrl+Y (redo), Ctrl+A (select all), Ctrl+Shift+N (new folder), and
+            // Ctrl+C, Ctrl+X, Ctrl+V in the tree and list.
             if msg.message == WM_KEYDOWN && GetKeyState(VK_CONTROL as i32) < 0 {
                 let handled = APP.with(|cell| {
                     let app = cell.get()?;
@@ -6971,6 +7130,13 @@ pub fn run() {
                         }
                         b'A' if msg.wParam < 0x100 => {
                             app.select_all();
+                            Some(())
+                        }
+                        b'N' if msg.wParam < 0x100
+                            && GetKeyState(VK_SHIFT as i32) < 0
+                            && !app.items_in_use() =>
+                        {
+                            app.new_folder();
                             Some(())
                         }
                         // Explorer's shortcuts for its views.
