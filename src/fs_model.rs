@@ -396,7 +396,7 @@ impl Widths {
 
     pub fn to_bytes(self) -> [u8; Widths::BYTES] {
         let mut bytes = [0; Widths::BYTES];
-        for (pair, width) in bytes.chunks_exact_mut(2).zip(self.0) {
+        for (pair, width) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(self.0) {
             pair.copy_from_slice(&width.to_le_bytes());
         }
         bytes
