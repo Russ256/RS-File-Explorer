@@ -33,7 +33,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ### UI tests
 
-The "Windows UI" workflow (`.github/workflows/windows-ui.yml`) builds every pull request that changes more than `.md` files on a real Windows Server 2025 desktop and runs `tests/ui/smoke.ps1`, which uses the app with the mouse and keyboard, checks the disk and the list after each step, and takes pictures. When a change can be seen or used, add steps for it to that script (`Click-Item`, `Drag-Item`, `Click-Button`, `Click-Menu`, `Send-Keys`, `Open-Options`, `Click-Options`, `Check`, `Save-Screen`) and look at the pictures. A click on the name of an item that is already selected starts a rename.
+The "Windows UI" workflow (`.github/workflows/windows-ui.yml`) builds every pull request that changes more than `.md` files on a real Windows Server 2025 desktop and runs `tests/ui/smoke.ps1`, which uses the app with the mouse and keyboard, checks the disk and the list after each step, and takes pictures. A push that changes only `.md` files since the branch last passed skips it too. When a change can be seen or used, add steps for it to that script (`Click-Item`, `Drag-Item`, `Click-Button`, `Click-Menu`, `Send-Keys`, `Open-Options`, `Click-Options`, `Check`, `Save-Screen`) and look at the pictures. A click on the name of an item that is already selected starts a rename.
 
 This workflow and CI each list every test and its result on the run's summary page (`.github/test-report.awk` makes CI's table).
 
