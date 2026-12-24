@@ -2,7 +2,7 @@
 // Explorer's file lists), version information, and a manifest that turns on Common
 // Controls v6 (the modern look for the tree and list), DPI awareness for each
 // monitor (for the main one only, before Windows 10 version 1703) and long paths.
-// Also the layout of the Options dialog, shown by options.rs.
+// Also the layout of the tabs of the Folder Options dialog, shown by options.rs.
 //
 // Uses Microsoft's rc.exe from the Windows SDK with the MSVC toolchain, or windres with GNU.
 
@@ -38,21 +38,28 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 </assembly>
 "#;
 
-/// Resource id 2. The styles are WS_POPUP, WS_CAPTION, WS_SYSMENU, DS_MODALFRAME, DS_CENTER
-/// and DS_SHELLFONT, as numbers so that no SDK headers are needed. Those of the list, which is
-/// filled in by options.rs, are WS_CHILD, WS_VISIBLE, WS_BORDER, WS_TABSTOP, TVS_FULLROWSELECT
-/// and TVS_SHOWSELALWAYS.
-const OPTIONS_DIALOG: &str = r#"
-2 DIALOGEX 0, 0, 240, 188
-STYLE 0x80C808C8
-CAPTION "Options"
+/// Resource ids 2 and 3: the tabs of Folder Options, as in File Explorer. Windows makes the
+/// dialog around them. The styles are WS_CHILD, WS_DISABLED, WS_CAPTION (which names the tab) and
+/// DS_SHELLFONT, as numbers so that no SDK headers are needed. Those of the list, which is filled
+/// in by options.rs, are WS_CHILD, WS_VISIBLE, WS_BORDER, WS_TABSTOP, TVS_FULLROWSELECT and
+/// TVS_SHOWSELALWAYS.
+const OPTIONS_PAGES: &str = r#"
+2 DIALOGEX 0, 0, 240, 168
+STYLE 0x48C00048
+CAPTION "General"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+    GROUPBOX "Browse folders", -1, 7, 7, 226, 46
+    AUTORADIOBUTTON "Open each folder in the sa&me window", 110, 16, 20, 208, 12, 0x00030000
+    AUTORADIOBUTTON "Open each folder in its own &window", 111, 16, 35, 208, 12
+END
+3 DIALOGEX 0, 0, 240, 168
+STYLE 0x48C00048
+CAPTION "View"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
     LTEXT "&Advanced settings:", -1, 7, 7, 226, 10
     CONTROL "", 100, "SysTreeView32", 0x50811020, 7, 19, 226, 142
-    DEFPUSHBUTTON "OK", 1, 75, 167, 50, 14
-    PUSHBUTTON "Cancel", 2, 129, 167, 50, 14
-    PUSHBUTTON "A&pply", 101, 183, 167, 50, 14
 END
 "#;
 
@@ -67,7 +74,7 @@ fn main() {
         .set("FileDescription", "RS File Explorer")
         .set("ProductName", "RS File Explorer")
         .set_manifest(MANIFEST)
-        .append_rc_content(OPTIONS_DIALOG);
+        .append_rc_content(OPTIONS_PAGES);
     res.compile()
         .expect("couldn't compile the Windows resources (icon, manifest)");
 }

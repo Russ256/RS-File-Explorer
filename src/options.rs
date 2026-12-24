@@ -1,4 +1,4 @@
-//! The settings kept in the registry, and the Options dialog that changes some of them.
+//! The settings kept in the registry, and the Folder Options dialog that changes some of them.
 
 use std::ptr::{null, null_mut};
 
@@ -13,20 +13,23 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
 use crate::fs_model::{Columns, HiddenItems, SearchOptions, View, Widths};
 
 // These match the dialog's layout in build.rs.
-const DIALOG: PCWSTR = 2 as PCWSTR;
+const GENERAL: PCWSTR = 2 as PCWSTR;
+const VIEW_TAB: PCWSTR = 3 as PCWSTR;
 const LIST: i32 = 100;
-const APPLY: i32 = 101;
+const SAME_WINDOW: i32 = 110;
+const OWN_WINDOW: i32 = 111;
+/// The place in `Options::ticks` of the choice between those two. The rest are on the View tab.
+const OWN_WINDOW_BIT: isize = 12;
 /// Where a dialog has room for a number of ours, which windows-sys doesn't say.
 const DWLP_USER: i32 = 2 * size_of::<isize>() as i32;
 
-/// The list in the dialog, laid out like Advanced settings in Explorer's Folder Options, whose
+/// The list on the View tab, laid out like Advanced settings in Explorer's Folder Options, whose
 /// words the shared ones have. Each has its place in `Options::ticks`, or None for a heading.
 const LISTED: [(Option<isize>, PCWSTR); 14] = [
     (None, w!("Files and folders, shared with File Explorer")),
@@ -58,6 +61,7 @@ const KEY: PCWSTR = w!("Software\\RS File Explorer");
 const CALENDAR: PCWSTR = w!("FilterCalendar");
 const QUICK_ACCESS: PCWSTR = w!("QuickAccess");
 const LINK_IN_TREE: PCWSTR = w!("QuickAccessInTree");
+const OPEN_IN_OWN_WINDOW: PCWSTR = w!("OpenInOwnWindow");
 const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
 const COLUMNS: PCWSTR = w!("ColumnOrder");
 const WIDTHS: PCWSTR = w!("ColumnWidths");
@@ -80,6 +84,9 @@ pub struct Options {
     /// When a Quick access link is clicked, open the tree to its folder and highlight it
     /// there too. On unless turned off.
     pub link_in_tree: bool,
+    /// Open a folder from the contents pane in a window of its own. Off unless turned on.
+    /// Explorer has this too, but the two are separate.
+    pub own_window: bool,
     /// Show the pane on the left, with the Quick access links and the tree. On unless turned
     /// off, which is done from the View menu.
     pub navigation_pane: bool,
@@ -100,6 +107,7 @@ impl Options {
             calendar: number(CALENDAR).is_some_and(|value| value != 0),
             quick_access: number(QUICK_ACCESS).is_none_or(|value| value != 0),
             link_in_tree: number(LINK_IN_TREE).is_none_or(|value| value != 0),
+            own_window: number(OPEN_IN_OWN_WINDOW).is_some_and(|value| value != 0),
             navigation_pane: number(NAVIGATION_PANE).is_none_or(|value| value != 0),
             columns: number(COLUMNS).map_or(Columns::default(), Columns::from_bits),
             widths: read(WIDTHS, RRF_RT_REG_BINARY).map_or(Widths::default(), Widths::from_bytes),
@@ -112,10 +120,12 @@ impl Options {
         let calendar = u32::from(self.calendar).to_le_bytes();
         let quick_access = u32::from(self.quick_access).to_le_bytes();
         let link_in_tree = u32::from(self.link_in_tree).to_le_bytes();
+        let own_window = u32::from(self.own_window).to_le_bytes();
         let navigation_pane = u32::from(self.navigation_pane).to_le_bytes();
         let saved = write(CALENDAR, REG_DWORD, &calendar)
             && write(QUICK_ACCESS, REG_DWORD, &quick_access)
             && write(LINK_IN_TREE, REG_DWORD, &link_in_tree)
+            && write(OPEN_IN_OWN_WINDOW, REG_DWORD, &own_window)
             && write(NAVIGATION_PANE, REG_DWORD, &navigation_pane)
             && write(COLUMNS, REG_QWORD, &self.columns.bits().to_le_bytes())
             && write(WIDTHS, REG_BINARY, &self.widths.to_bytes());
@@ -125,25 +135,28 @@ impl Options {
         saved
     }
 
-    /// The same options, but with those in the dialog's list as they are ticked in it, given
-    /// what `WM_OPTIONS_PICKED` came with.
-    pub fn with_ticks(mut self, bits: isize) -> Options {
+    /// The same options, but with what was picked on a tab of the dialog, as
+    /// `WM_OPTIONS_PICKED` gives it.
+    pub fn with_picked(mut self, bits: isize, on_tab: isize) -> Options {
         for (on, bit) in self.ticks().into_iter().zip(0..) {
-            *on = bits >> bit & 1 != 0;
+            if on_tab >> bit & 1 != 0 {
+                *on = bits >> bit & 1 != 0;
+            }
         }
         self
     }
 
-    /// What the dialog has a tick box for, in the order that `LISTED` counts in.
-    fn ticks(&mut self) -> [&mut bool; 12] {
+    /// What can be picked in the dialog, in the order that `LISTED` counts in.
+    fn ticks(&mut self) -> [&mut bool; 13] {
         let [a, b, c, d, e, f, g, h, i] = self.explorer.all();
         let own = [
             &mut self.calendar,
             &mut self.quick_access,
             &mut self.link_in_tree,
+            &mut self.own_window,
         ];
-        let [j, k, l] = own;
-        [a, b, c, d, e, f, g, h, i, j, k, l]
+        let [j, k, l, m] = own;
+        [a, b, c, d, e, f, g, h, i, j, k, l, m]
     }
 }
 
@@ -436,29 +449,56 @@ pub fn changed_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("RsFileExplorerOptionsChanged")) }
 }
 
-/// Sent to the window that shows the dialog when OK or Apply is clicked with something changed.
-/// `wparam` has a bit for each box that is ticked (see `Options::with_ticks`).
+/// Sent to the window that shows the dialog when OK or Apply is clicked, for each tab with
+/// something changed. `wparam` has a bit for each option that is on, and `lparam` one for each
+/// that the tab has (see `Options::with_picked`).
 pub const WM_OPTIONS_PICKED: u32 = WM_APP + 15;
 
-/// Shows the Options dialog over `owner`, until it is closed.
+/// Shows the Folder Options dialog over `owner`, until it is closed.
 pub fn show_dialog(owner: HWND, mut options: Options) {
     let ticked = options.ticks().into_iter().zip(0..);
     let bits: isize = ticked.map(|(on, bit)| isize::from(*on) << bit).sum();
     let app = unsafe { GetModuleHandleW(null()) };
-    unsafe { DialogBoxParamW(app, DIALOG, owner, Some(dialog_proc), bits) };
+    let mut pages = [GENERAL, VIEW_TAB].map(|template| PROPSHEETPAGEW {
+        dwSize: size_of::<PROPSHEETPAGEW>() as u32,
+        hInstance: app,
+        Anonymous1: PROPSHEETPAGEW_0 {
+            pszTemplate: template,
+        },
+        pfnDlgProc: Some(page_proc),
+        lParam: bits,
+        ..Default::default()
+    });
+    let mut sheet = PROPSHEETHEADERW_V2 {
+        dwSize: size_of::<PROPSHEETHEADERW_V2>() as u32,
+        dwFlags: PSH_PROPSHEETPAGE | PSH_NOCONTEXTHELP,
+        hwndParent: owner,
+        hInstance: app,
+        pszCaption: w!("Folder Options"),
+        nPages: pages.len() as u32,
+        Anonymous3: PROPSHEETHEADERW_V2_2 {
+            ppsp: pages.as_mut_ptr(),
+        },
+        ..Default::default()
+    };
+    unsafe { PropertySheetW(&mut sheet) };
 }
 
-/// Has the window use what is ticked, if that isn't what it was last given.
-fn apply(dialog: HWND, list: HWND) {
-    let bits = read_list(list);
+/// The bits of the options that are on, on one tab, and of those that the tab has.
+fn read_page(page: HWND) -> (isize, isize) {
+    const OWN: isize = 1 << OWN_WINDOW_BIT;
     unsafe {
-        if SetWindowLongPtrW(dialog, DWLP_USER, bits) != bits {
-            SendMessageW(GetParent(dialog), WM_OPTIONS_PICKED, bits as usize, 0);
+        let list = GetDlgItem(page, LIST);
+        if list.is_null() {
+            let own = IsDlgButtonChecked(page, OWN_WINDOW) == BST_CHECKED;
+            (isize::from(own) << OWN_WINDOW_BIT, OWN)
+        } else {
+            (read_list(list), OWN - 1)
         }
     }
 }
 
-/// Ticks an item of the dialog's list, or takes its tick away.
+/// Ticks an item of the View tab's list, or takes its tick away.
 fn set_tick(list: HWND, item: HTREEITEM, on: bool) {
     // The pictures of the boxes are counted from 1.
     set_box(list, item, 1 + u32::from(on));
@@ -523,55 +563,48 @@ fn read_list(list: HWND) -> isize {
     bits
 }
 
-/// Posted to the dialog when a tick may have changed, for when the list is done with the click
-/// or key.
+/// Posted to a tab when a tick may have changed, for when the list is done with the click or key.
 const WM_TICKED: u32 = WM_APP;
 
-unsafe extern "system" fn dialog_proc(
-    dialog: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> isize {
+/// Handles the messages of both tabs. Each keeps the bits of what the window was last given.
+unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     unsafe {
-        let list = GetDlgItem(dialog, LIST);
+        let list = GetDlgItem(page, LIST);
+        let sheet = GetParent(page);
         match msg {
             WM_INITDIALOG => {
-                fill_list(list, lparam);
-                // What the window has, to compare with.
-                SetWindowLongPtrW(dialog, DWLP_USER, lparam);
-                EnableWindow(GetDlgItem(dialog, APPLY), 0);
+                let bits = (*(lparam as *const PROPSHEETPAGEW)).lParam;
+                if list.is_null() {
+                    let own = bits >> OWN_WINDOW_BIT & 1 != 0;
+                    let picked = if own { OWN_WINDOW } else { SAME_WINDOW };
+                    CheckRadioButton(page, SAME_WINDOW, OWN_WINDOW, picked);
+                } else {
+                    fill_list(list, bits);
+                }
+                SetWindowLongPtrW(page, DWLP_USER, read_page(page).0);
                 1
             }
-            WM_COMMAND => match (wparam & 0xFFFF) as i32 {
-                IDOK => {
-                    apply(dialog, list);
-                    EndDialog(dialog, 0);
-                    1
-                }
-                APPLY => {
-                    apply(dialog, list);
-                    // A greyed button can't keep the keyboard.
-                    SetFocus(list);
-                    EnableWindow(GetDlgItem(dialog, APPLY), 0);
-                    1
-                }
-                IDCANCEL => {
-                    EndDialog(dialog, 0);
-                    1
-                }
-                _ => 0,
-            },
-            WM_TICKED => {
-                let changed = read_list(list) != GetWindowLongPtrW(dialog, DWLP_USER);
-                EnableWindow(GetDlgItem(dialog, APPLY), changed as i32);
+            // Makes Apply available if there is something to apply.
+            WM_TICKED | WM_COMMAND => {
+                let changed = read_page(page).0 != GetWindowLongPtrW(page, DWLP_USER);
+                let message = if changed { PSM_CHANGED } else { PSM_UNCHANGED };
+                SendMessageW(sheet, message, page as usize, 0);
                 1
             }
-            WM_NOTIFY if wparam == LIST as usize => {
+            WM_NOTIFY => {
                 let refuse = match (*(lparam as *const NMHDR)).code {
+                    // OK or Apply was clicked.
+                    PSN_APPLY => {
+                        let (bits, on_tab) = read_page(page);
+                        if SetWindowLongPtrW(page, DWLP_USER, bits) != bits {
+                            let window = GetWindow(sheet, GW_OWNER);
+                            SendMessageW(window, WM_OPTIONS_PICKED, bits as usize, on_tab);
+                        }
+                        false
+                    }
                     // A click on the text ticks it too, as in Explorer. The list itself only
                     // sees to the boxes and the space bar.
-                    NM_CLICK | NM_DBLCLK => {
+                    NM_CLICK | NM_DBLCLK if wparam == LIST as usize => {
                         let mut hit: TVHITTESTINFO = std::mem::zeroed();
                         GetCursorPos(&mut hit.pt);
                         ScreenToClient(list, &mut hit.pt);
@@ -580,11 +613,11 @@ unsafe extern "system" fn dialog_proc(
                         if item != 0 && hit.flags & TVHT_ONITEMLABEL != 0 {
                             set_tick(list, item, !is_ticked(list, item));
                         }
-                        PostMessageW(dialog, WM_TICKED, 0, 0);
+                        PostMessageW(page, WM_TICKED, 0, 0);
                         false
                     }
                     TVN_KEYDOWN => {
-                        PostMessageW(dialog, WM_TICKED, 0, 0);
+                        PostMessageW(page, WM_TICKED, 0, 0);
                         false
                     }
                     // The headings can't be closed,
@@ -596,7 +629,7 @@ unsafe extern "system" fn dialog_proc(
                     }
                     _ => return 0,
                 };
-                SetWindowLongPtrW(dialog, DWLP_MSGRESULT as i32, refuse as isize);
+                SetWindowLongPtrW(page, DWLP_MSGRESULT as i32, refuse as isize);
                 1
             }
             _ => 0,

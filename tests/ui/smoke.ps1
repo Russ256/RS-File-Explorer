@@ -92,19 +92,37 @@ public static class Native {
     // The rows of the list in the Options dialog.
     public static Part[] OptionRows() {
         List<Part> parts = new List<Part>();
-        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Options");
-        if (box != IntPtr.Zero) AddParts(FindWindowExW(box, IntPtr.Zero, "SysTreeView32", null), parts);
+        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Folder Options");
+        IntPtr page = IntPtr.Zero;
+        while (box != IntPtr.Zero && (page = FindWindowExW(box, page, "#32770", null)) != IntPtr.Zero) {
+            IntPtr list = FindWindowExW(page, IntPtr.Zero, "SysTreeView32", null);
+            if (list != IntPtr.Zero && IsWindowVisible(list)) AddParts(list, parts);
+        }
         return parts.ToArray();
     }
 
-    // The middle of a button of the Options dialog, and whether it can be clicked, or null.
+    // The tabs of the Folder Options dialog.
+    public static Part[] OptionTabs() {
+        List<Part> parts = new List<Part>();
+        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Folder Options");
+        if (box != IntPtr.Zero) AddParts(FindWindowExW(box, IntPtr.Zero, "SysTabControl32", null), parts);
+        return parts.ToArray();
+    }
+
+    // The middle of a button of the Folder Options dialog or its tabs, whether it can be clicked
+    // and whether it is picked, or null.
     public static int[] OptionButton(string text) {
-        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Options");
-        IntPtr button = box == IntPtr.Zero ? box : FindWindowExW(box, IntPtr.Zero, "Button", text);
+        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Folder Options");
+        if (box == IntPtr.Zero) return null;
+        IntPtr button = FindWindowExW(box, IntPtr.Zero, "Button", text);
+        IntPtr page = IntPtr.Zero;
+        while (button == IntPtr.Zero && (page = FindWindowExW(box, page, "#32770", null)) != IntPtr.Zero)
+            button = FindWindowExW(page, IntPtr.Zero, "Button", text);
         if (button == IntPtr.Zero) return null;
         RECT rect;
         GetWindowRect(button, out rect);
-        return new int[] { (rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2, IsWindowEnabled(button) ? 1 : 0 };
+        return new int[] { (rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2, IsWindowEnabled(button) ? 1 : 0,
+            (int)SendMessageW(button, 0x00F0 /* BM_GETCHECK */, IntPtr.Zero, IntPtr.Zero) };
     }
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
 
@@ -381,7 +399,28 @@ function Set-Setting([string] $name, $value, [string] $key = 'Advanced') {
     }
 }
 
-# Clicks items of the list in the Options dialog.
+# Opens Folder Options at a tab.
+function Open-Options([string] $tab) {
+    Click-Button 'See more'
+    Click-Menu 'Options'
+    if (-not (Wait-For { [Native]::OptionTabs() | Where-Object Name -eq $tab })) {
+        Save-Screen 'missing-tab'
+        throw "No $tab tab in Folder Options, only: $([Native]::OptionTabs().Name -join ', ')"
+    }
+    $place = [Native]::OptionTabs() | Where-Object Name -eq $tab
+    Click-At ($place.Left + $place.Width / 2) ($place.Top + $place.Height / 2)
+}
+
+function Click-OptionButton([string] $text) {
+    if (-not (Wait-For { [Native]::OptionButton($text) })) {
+        Save-Screen 'missing-option-button'
+        throw "No $text in Folder Options"
+    }
+    $place = [Native]::OptionButton($text)
+    Click-At $place[0] $place[1]
+}
+
+# Clicks items of the list on the View tab.
 function Click-Options([string[]] $names) {
     foreach ($name in $names) {
         if (-not (Wait-For { [Native]::OptionRows() | Where-Object Name -eq $name })) {
@@ -395,8 +434,7 @@ function Click-Options([string[]] $names) {
 
 # Opens Options, clicks items of its list, and then OK.
 function Pick-Options([string[]] $names, [string] $shot) {
-    Click-Button 'See more'
-    Click-Menu 'Options'
+    Open-Options 'View'
     Click-Options $names
     if ($shot) { Save-Screen $shot }
     Send-Keys '{ENTER}'
@@ -1087,27 +1125,58 @@ try {
     Check 'and they can be turned on again' { (Get-ItemProperty $own).QuickAccess -eq 1 }
 
     # Apply, which leaves the dialog open.
-    Click-Button 'See more'
-    Click-Menu 'Options'
-    Check 'Apply is greyed at first' { [Native]::OptionButton('A&pply')[2] -eq 0 }
+    Open-Options 'View'
+    Check 'Apply is greyed at first' { [Native]::OptionButton('&Apply')[2] -eq 0 }
     Click-Options 'Show status bar'
-    Check 'a change makes it available' { [Native]::OptionButton('A&pply')[2] -eq 1 }
+    Check 'a change makes it available' { [Native]::OptionButton('&Apply')[2] -eq 1 }
     Click-Options 'Show status bar'
-    Check 'and undoing the change greys it again' { [Native]::OptionButton('A&pply')[2] -eq 0 }
+    Check 'and undoing the change greys it again' { [Native]::OptionButton('&Apply')[2] -eq 0 }
     Click-Options 'Show status bar'
-    $x, $y, $null = [Native]::OptionButton('A&pply')
-    Click-At $x $y
+    Click-OptionButton '&Apply'
     Check 'Apply applies the change with the dialog open' {
         -not [Native]::HasStatusBar($app.MainWindowHandle) -and (Get-Setting 'ShowStatusBar') -eq 0 -and
-            [Native]::OptionButton('A&pply')[2] -eq 0
+            [Native]::OptionButton('&Apply')[2] -eq 0
     }
     Save-Screen '17-applied'
     Click-Options 'Hide extensions for known file types'
     Send-Keys '{ESC}'
     Check 'Cancel leaves what was applied, and drops the rest' {
-        $null -eq [Native]::OptionButton('A&pply') -and (Get-Setting 'ShowStatusBar') -eq 0 -and
+        $null -eq [Native]::OptionButton('&Apply') -and (Get-Setting 'ShowStatusBar') -eq 0 -and
             (Get-Setting 'HideFileExt') -eq 0 -and (Find-Item 'one.txt')
     }
+
+    # Browse folders, which isn't shared with File Explorer.
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
+    Set-Setting 'ShowStatusBar' 1
+    $explorers = (Get-ItemProperty "$explorerKey\CabinetState" -ErrorAction SilentlyContinue).Settings
+    Open-Options 'General'
+    Check 'folders open in the same window at first' {
+        [Native]::OptionButton('Open each folder in the sa&me window')[3] -eq 1
+    }
+    Click-OptionButton 'Open each folder in its own &window'
+    Save-Screen '18-general'
+    Send-Keys '{ENTER}'
+    Check 'the app remembers that folders get their own window' {
+        (Get-ItemProperty $own).OpenInOwnWindow -eq 1
+    }
+    Check 'File Explorer keeps its own choice' {
+        "$explorers" -eq "$((Get-ItemProperty "$explorerKey\CabinetState").Settings)"
+    }
+    Click-Item 'one.txt'
+    Send-Keys '{HOME}' # the list may be scrolled down
+    Click-Item 'Alpha'
+    Send-Keys '{ENTER}'
+    Check 'a folder opens in a window of its own' {
+        Get-Process $name | Where-Object { $_.Id -ne $app.Id -and $_.MainWindowTitle -like '*Alpha - *' }
+    }
+    Check 'and the first window stays where it was' { Find-Item 'one.txt' }
+    Save-Screen '18-own-window'
+    Get-Process $name | Where-Object Id -ne $app.Id | Stop-Process
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    Start-Sleep 1
+    Open-Options 'General'
+    Click-OptionButton 'Open each folder in the sa&me window'
+    Send-Keys '{ENTER}'
 
     Click-Item 'one.txt'
     Send-Keys '{HOME}' # the list may be scrolled down

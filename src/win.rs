@@ -5089,7 +5089,8 @@ impl App {
         }
     }
 
-    /// Double-click or Enter on an item: go into a folder, or open a file with its usual app.
+    /// Double-click or Enter on an item: go into a folder, or open it in a window of its own if
+    /// the options say so, or open a file with its usual app.
     fn activate(&self, index: i32) {
         let Some((name, is_dir)) = self
             .entries
@@ -5099,7 +5100,9 @@ impl App {
         else {
             return;
         };
-        if is_dir {
+        if is_dir && self.options.get().own_window {
+            self.open_in_new_window(Target::Item(index));
+        } else if is_dir {
             let path = self.current.borrow().join(&name);
             self.go_to(&path);
         } else {
@@ -7102,7 +7105,7 @@ impl App {
             WM_OPTIONS_PICKED => {
                 // The other options are saved with them.
                 self.save_column_widths();
-                self.change_options(self.options.get().with_ticks(wparam as isize));
+                self.change_options(self.options.get().with_picked(wparam as isize, lparam));
             }
             WM_UPDATE_STATUS => self.update_status(),
             WM_COLUMNS_DRAGGED => self.columns_dragged(),
