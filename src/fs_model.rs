@@ -6,6 +6,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::recycle;
@@ -13,6 +14,8 @@ use crate::recycle;
 /// One item in a folder. Kept small on purpose: the contents pane holds one per item.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
+    /// The item's name in the folder, or for one that a search found, its full path. Either
+    /// can be joined to the path of the folder being shown to get the item's.
     pub name: String,
     pub is_dir: bool,
     /// Hidden, so shown faded when hidden items are shown at all.
@@ -31,6 +34,24 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The name without the path that a search result has. A drive's is all of "C:\\".
+    pub fn file_name(&self) -> &str {
+        match self.name.trim_end_matches('\\').rfind('\\') {
+            Some(slash) => &self.name[slash + 1..],
+            None => &self.name,
+        }
+    }
+
+    /// The path of the folder that a search result is in, or "" for other items.
+    pub fn folder(&self) -> &str {
+        match self.name.len() - self.file_name().len() {
+            0 => "",
+            // A drive's root keeps its backslash.
+            end if is_drive_root(&self.name[..end]) => &self.name[..end],
+            end => &self.name[..end - 1],
+        }
+    }
+
     /// The lower-case extension, or "" if there is none.
     pub fn extension(&self) -> String {
         self.extension_as_named().to_lowercase()
@@ -41,7 +62,7 @@ impl Entry {
         if self.is_dir {
             return "";
         }
-        Path::new(&self.name)
+        Path::new(self.file_name())
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or_default()
@@ -222,11 +243,13 @@ pub enum Column {
     Accessed = 5,
     Extension = 6,
     Attributes = 7,
+    /// The folder an item is in. Only search results have it.
+    Folder = 8,
 }
 
 impl Column {
     /// Every column, in the order they are shown and listed in the headings' menu.
-    pub const ALL: [Column; 8] = [
+    pub const ALL: [Column; 9] = [
         Column::Name,
         Column::Modified,
         Column::Type,
@@ -235,7 +258,14 @@ impl Column {
         Column::Accessed,
         Column::Extension,
         Column::Attributes,
+        Column::Folder,
     ];
+
+    /// The columns to choose from, which outside of a search leave out Folder path.
+    pub fn choices(searching: bool) -> &'static [Column] {
+        let count = Column::ALL.len() - usize::from(!searching);
+        &Column::ALL[..count]
+    }
 
     /// The heading, with the name Explorer gives it.
     pub fn title(self) -> &'static str {
@@ -248,13 +278,14 @@ impl Column {
             Column::Accessed => "Date accessed",
             Column::Extension => "File extension",
             Column::Attributes => "Attributes",
+            Column::Folder => "Folder path",
         }
     }
 
     /// The width it has until it is resized, at 100% scaling.
     fn default_width(self) -> u16 {
         match self {
-            Column::Name => 320,
+            Column::Name | Column::Folder => 320,
             Column::Size | Column::Attributes => 100,
             Column::Extension => 120,
             _ => 150,
@@ -324,6 +355,19 @@ impl Columns {
 
     pub fn contains(self, column: Column) -> bool {
         self.left_to_right().any(|c| c == column)
+    }
+
+    /// The columns to show for a search, or for a folder. Folder path is always there for a
+    /// search, after Name unless it was dragged elsewhere, and never otherwise.
+    pub fn for_search(self, searching: bool) -> Columns {
+        if searching == self.contains(Column::Folder) {
+            return self;
+        }
+        Columns::new(self.left_to_right().flat_map(|column| {
+            let kept = (column != Column::Folder).then_some(column);
+            let added = (searching && column == Column::Name).then_some(Column::Folder);
+            kept.into_iter().chain(added)
+        }))
     }
 
     /// With `column` added on the right if it wasn't shown, or hidden if it was.
@@ -458,7 +502,7 @@ pub fn sort_entries<'k>(
 ) {
     entries.sort_by(|a, b| {
         let column = match by {
-            Column::Name => cmp_ignore_case(&a.name, &b.name),
+            Column::Name => cmp_ignore_case(a.file_name(), b.file_name()),
             Column::Modified => a.modified.cmp(&b.modified),
             Column::Type => cmp_ignore_case(type_name(a), type_name(b)),
             Column::Size => a.size.cmp(&b.size),
@@ -468,12 +512,13 @@ pub fn sort_entries<'k>(
             Column::Attributes => {
                 attribute_letters(a.attributes).cmp(&attribute_letters(b.attributes))
             }
+            Column::Folder => cmp_ignore_case(a.folder(), b.folder()),
         };
         let column = if ascending { column } else { column.reverse() };
         b.is_dir
             .cmp(&a.is_dir)
             .then(column)
-            .then_with(|| cmp_ignore_case(&a.name, &b.name))
+            .then_with(|| cmp_ignore_case(a.file_name(), b.file_name()))
     });
 }
 
@@ -671,7 +716,7 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
     /// The choice in a column's filter that an item belongs to.
     pub fn group(&self, entry: &Entry, column: Column) -> Group {
         match column {
-            Column::Name => name_group(&entry.name),
+            Column::Name => name_group(entry.file_name()),
             Column::Modified | Column::Created | Column::Accessed => self.date_group(entry, column),
             Column::Type => Group::new(0, (self.type_name)(entry)),
             Column::Size if entry.is_dir => Group::unspecified(),
@@ -684,6 +729,7 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
                 letters if letters.is_empty() => Group::unspecified(),
                 letters => Group::new(0, letters),
             },
+            Column::Folder => Group::new(0, entry.folder()),
         }
     }
 
@@ -960,6 +1006,120 @@ fn filetimes(meta: &fs::Metadata) -> [u64; 3] {
     })
 }
 
+/// Makes the entry of an item from what the disk says of it, or None if it isn't to be listed.
+fn read_entry(
+    name: String,
+    mut meta: fs::Metadata,
+    path: impl FnOnce() -> PathBuf,
+    show_hidden: bool,
+) -> Option<Entry> {
+    // A link's own attributes count, not its target's: Windows hides the old folder
+    // names it keeps as links, such as "Documents and Settings", but not their targets.
+    let attributes = attributes(&meta);
+    let (hidden, visible) = visibility(attributes, show_hidden);
+    if !visible {
+        return None;
+    }
+    if meta.file_type().is_symlink() {
+        // Follow links and junctions so a link to a folder behaves like a folder.
+        meta = fs::metadata(path()).ok()?;
+    }
+    let [modified, created, accessed] = filetimes(&meta);
+    Some(Entry {
+        name,
+        is_dir: meta.is_dir(),
+        hidden,
+        size: if meta.is_dir() { 0 } else { meta.len() },
+        modified,
+        created,
+        accessed,
+        attributes,
+        kind: 0,
+    })
+}
+
+/// Reads an item that a search found, from its full path. None if it is gone or isn't to be
+/// listed.
+pub fn read_found(path: &Path, show_hidden: bool) -> Option<Entry> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let name = path.to_string_lossy().into_owned();
+    read_entry(name, meta, || path.to_path_buf(), show_hidden)
+}
+
+/// What is in a folder, by lowercase name.
+type Names = HashMap<String, fs::Metadata>;
+
+/// Reads what is in a folder: nothing if it is gone, or None if it can't be read.
+fn read_names(folder: &Path) -> Option<Names> {
+    let items = match fs::read_dir(folder) {
+        Ok(items) => items,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(Names::new()),
+        Err(_) => return None,
+    };
+    let read = |item: fs::DirEntry| {
+        let name = item.file_name().to_string_lossy().to_lowercase();
+        Some((name, item.metadata().ok()?))
+    };
+    Some(items.filter_map(Result::ok).filter_map(read).collect())
+}
+
+/// Brings search results up to date with the disk. `shown` are the results there were and
+/// `gone` those that had been deleted or moved; returns the same two. Only
+/// looks at what a change in the `changed` folders can have affected, and reads each of them
+/// once instead of asking about its items one by one.
+pub fn reread_found(
+    shown: Vec<Entry>,
+    gone: Vec<Entry>,
+    changed: &[PathBuf],
+    show_hidden: bool,
+) -> (Vec<Entry>, Vec<Entry>) {
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    // The changed folders, by lowercase path, and what is in them once that was needed.
+    let mut folders: HashMap<PathBuf, (&Path, Option<Option<Names>>)> = HashMap::new();
+    for folder in changed {
+        folders.insert(lower(folder), (folder, None));
+    }
+    let mut reread = |entry: &Entry, was_shown: bool| -> Option<Entry> {
+        let path = Path::new(&entry.name);
+        let key = lower(path);
+        // A changed folder has a new date itself.
+        let mut look = folders.contains_key(&key);
+        let mut inside = false;
+        for item in key.ancestors() {
+            let Some((folder, names)) = item.parent().and_then(|above| folders.get_mut(above))
+            else {
+                continue;
+            };
+            inside = true;
+            let Some(names) = names.get_or_insert_with(|| read_names(folder)) else {
+                look = true;
+                continue;
+            };
+            let name = item.file_name().unwrap_or_default().to_string_lossy();
+            // Without this item, nothing in it is there either.
+            let meta = names.get(name.as_ref())?;
+            if item == key && !look {
+                let name = entry.name.clone();
+                return read_entry(name, meta.clone(), || path.to_path_buf(), show_hidden);
+            }
+        }
+        if look || (inside && !was_shown) {
+            read_found(path, show_hidden)
+        } else {
+            was_shown.then(|| entry.clone())
+        }
+    };
+    let (mut found, mut lost) = (Vec::new(), Vec::new());
+    let shown = shown.into_iter().map(|entry| (entry, true));
+    for (entry, was_shown) in shown.chain(gone.into_iter().map(|entry| (entry, false))) {
+        match reread(&entry, was_shown) {
+            Some(entry) => found.push(entry),
+            None => lost.push(entry),
+        }
+    }
+    (found, lost)
+}
+
 /// Reads a folder. Hidden items are left out unless `show_hidden`.
 /// Folders come first, then everything is sorted by name, ignoring case.
 /// With `folders_only`, files are left out (used by the tree).
@@ -971,38 +1131,12 @@ pub fn read_folder(
     let mut entries = Vec::new();
     for item in fs::read_dir(path)?.filter_map(Result::ok) {
         // On Windows this metadata comes straight from the directory listing: no extra disk access.
-        let Ok(mut meta) = item.metadata() else {
+        let Ok(meta) = item.metadata() else {
             continue;
         };
-        // A link's own attributes count, not its target's: Windows hides the old folder
-        // names it keeps as links, such as "Documents and Settings", but not their targets.
-        let attributes = attributes(&meta);
-        let (hidden, visible) = visibility(attributes, show_hidden);
-        if !visible {
-            continue;
-        }
-        if meta.file_type().is_symlink() {
-            // Follow links and junctions so a link to a folder behaves like a folder.
-            match fs::metadata(item.path()) {
-                Ok(target) => meta = target,
-                Err(_) => continue,
-            }
-        }
-        if folders_only && !meta.is_dir() {
-            continue;
-        }
-        let [modified, created, accessed] = filetimes(&meta);
-        entries.push(Entry {
-            name: item.file_name().to_string_lossy().into_owned(),
-            is_dir: meta.is_dir(),
-            hidden,
-            size: if meta.is_dir() { 0 } else { meta.len() },
-            modified,
-            created,
-            accessed,
-            attributes,
-            kind: 0,
-        });
+        let name = item.file_name().to_string_lossy().into_owned();
+        let entry = read_entry(name, meta, || item.path(), show_hidden);
+        entries.extend(entry.filter(|entry| entry.is_dir || !folders_only));
     }
     sort_entries(&mut entries, Column::Name, true, |_| "");
     entries.shrink_to_fit();
@@ -1283,6 +1417,233 @@ pub fn parse_typed_path(text: &str, current: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(format!("{root}{}", parts.join("\\"))))
 }
 
+/// Where an item is once `from` was renamed to `to`: None if it isn't in there, nor is it.
+pub fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    // Joining an empty path would add a backslash.
+    Some(if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
+    })
+}
+
+/// A part of the Search options menu that narrows a search. As in Explorer, what is picked goes
+/// into the text searched for, such as "size:tiny".
+pub struct SearchFilter {
+    pub title: &'static str,
+    /// What the menu says for not using it.
+    pub any: &'static str,
+    /// What comes before the value in the text.
+    prefix: &'static str,
+    /// What the menu says, and the value for that.
+    pub choices: &'static [(&'static str, &'static str)],
+}
+
+pub const SEARCH_FILTERS: [SearchFilter; 3] = [
+    SearchFilter {
+        title: "&Date modified",
+        any: "Any date",
+        prefix: "datemodified:",
+        choices: &[
+            ("Today", "today"),
+            ("Yesterday", "yesterday"),
+            ("This week", "this week"),
+            ("Last week", "last week"),
+            ("This month", "this month"),
+            ("Last month", "last month"),
+            ("This year", "this year"),
+            ("Last year", "last year"),
+        ],
+    },
+    SearchFilter {
+        title: "&Kind",
+        any: "Any kind",
+        prefix: "kind:",
+        choices: &[
+            ("Calendar", "=calendar"),
+            ("Communication", "=communication"),
+            ("Contact", "=contact"),
+            ("Document", "=document"),
+            ("E-mail", "=email"),
+            ("Feed", "=feed"),
+            ("Folder", "=folder"),
+            ("Game", "=game"),
+            ("Instant message", "=instant message"),
+            ("Journal", "=journal"),
+            ("Link", "=link"),
+            ("Movie", "=movie"),
+            ("Music", "=music"),
+            ("Note", "=note"),
+            ("Picture", "=picture"),
+            ("Playlist", "=playlist"),
+            ("Program", "=program"),
+            ("Recorded TV", "=recorded tv"),
+            ("Saved search", "=saved search"),
+            ("Task", "=task"),
+            ("Video", "=video"),
+            ("Web history", "=web history"),
+            ("Unknown", "=unknown"),
+        ],
+    },
+    SearchFilter {
+        title: "&Size",
+        any: "Any size",
+        prefix: "size:",
+        choices: &[
+            ("Empty (0 KB)", "empty"),
+            ("Tiny (0 - 16 KB)", "tiny"),
+            ("Small (16 KB - 1 MB)", "small"),
+            ("Medium (1 - 128 MB)", "medium"),
+            ("Large (128 MB - 1 GB)", "large"),
+            ("Huge (1 - 4 GB)", "huge"),
+            ("Gigantic (> 4 GB)", "gigantic"),
+        ],
+    },
+];
+
+impl SearchFilter {
+    /// Where the filter is in the text searched for, and which of the choices it is, if any.
+    fn find(&self, text: &str) -> Option<(Range<usize>, Option<usize>)> {
+        // The same length as the text, unlike with `to_lowercase`.
+        let lower = text.to_ascii_lowercase();
+        let starts = lower.match_indices(self.prefix).map(|(start, _)| start);
+        // Not the end of another word, such as "filesize:".
+        let start = starts
+            .into_iter()
+            .find(|&start| !lower[..start].ends_with(|c: char| c.is_alphanumeric() || c == '.'))?;
+        let value = &lower[start + self.prefix.len()..];
+        let is_choice = |choice: &str| {
+            let rest = value.strip_prefix(choice);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ')']))
+        };
+        let choice = self.choices.iter().position(|(_, value)| is_choice(value));
+        let length = match choice {
+            Some(choice) => self.choices[choice].1.len(),
+            // Something else that was typed: up to the end of the word, or of the quotes.
+            None => {
+                let quoted = value.find('"').filter(|&at| !value[..at].contains(' '));
+                let closed = quoted.and_then(|at| Some(at + value[at + 1..].find('"')? + 2));
+                closed.unwrap_or(value.find([' ', ')']).unwrap_or(value.len()))
+            }
+        };
+        Some((start..start + self.prefix.len() + length, choice))
+    }
+
+    /// Which of the choices is in the text searched for.
+    pub fn chosen(&self, text: &str) -> Option<usize> {
+        self.find(text)?.1
+    }
+
+    /// The text with a choice in it, instead of the one there was.
+    pub fn choose(&self, text: &str, choice: usize) -> String {
+        let filter = format!("{}{}", self.prefix, self.choices[choice].1);
+        match self.find(text) {
+            Some((place, _)) => format!("{}{filter}{}", &text[..place.start], &text[place.end..]),
+            None => format!("{} {filter}", text.trim_end()),
+        }
+    }
+
+    /// The text without the filter.
+    pub fn remove(&self, text: &str) -> String {
+        let Some((place, _)) = self.find(text) else {
+            return text.to_owned();
+        };
+        let (before, after) = (
+            text[..place.start].trim_end(),
+            text[place.end..].trim_start(),
+        );
+        let space = if before.is_empty() || after.is_empty() {
+            ""
+        } else {
+            " "
+        };
+        format!("{before}{space}{after}")
+    }
+}
+
+/// What was last picked from the Search options menu, which later searches start with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SearchOptions {
+    pub subfolders: bool,
+    /// Which choice of each of `SEARCH_FILTERS`, if any.
+    pub choices: [Option<u8>; SEARCH_FILTERS.len()],
+}
+
+impl SearchOptions {
+    /// As one number, for the registry: a byte for each filter, then one for the subfolders.
+    pub fn to_bits(self) -> u32 {
+        let [date, kind, size] = self
+            .choices
+            .map(|choice| choice.map_or(0, |choice| choice + 1));
+        u32::from_le_bytes([date, kind, size, u8::from(!self.subfolders)])
+    }
+
+    /// Leaves out what this version doesn't have.
+    pub fn from_bits(bits: u32) -> SearchOptions {
+        let [date, kind, size, folder_only] = bits.to_le_bytes();
+        let mut choices = [date, kind, size].map(|choice| choice.checked_sub(1));
+        for (choice, filter) in choices.iter_mut().zip(&SEARCH_FILTERS) {
+            *choice = choice.filter(|&choice| usize::from(choice) < filter.choices.len());
+        }
+        SearchOptions {
+            subfolders: folder_only == 0,
+            choices,
+        }
+    }
+
+    /// The text to search for when `typed` was typed: with the filters picked before, except
+    /// where it has one of its own. `last` is the text of the results being shown. If all that
+    /// was done to that was to delete filters, they are forgotten.
+    pub fn apply(&mut self, typed: &str, last: Option<&str>) -> String {
+        let bare = |text: &str| {
+            let text = SEARCH_FILTERS
+                .iter()
+                .fold(text.to_owned(), |text, filter| filter.remove(&text));
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let last = last.filter(|last| bare(last) == bare(typed));
+        let mut text = typed.to_owned();
+        for (filter, choice) in SEARCH_FILTERS.iter().zip(&mut self.choices) {
+            let Some(picked) = *choice else {
+                continue;
+            };
+            if filter.find(typed).is_some() {
+                continue;
+            }
+            if last.is_some_and(|last| filter.find(last).is_some()) {
+                *choice = None;
+            } else {
+                text = filter.choose(&text, picked.into());
+            }
+        }
+        text
+    }
+}
+
+/// A saved search (a .search-ms file) that finds everything in a folder, but nothing in its
+/// subfolders.
+pub fn folder_only_search(folder: &Path) -> String {
+    let folder = folder.to_string_lossy();
+    // The other characters that XML has a use for can't be in a Windows path.
+    let folder = folder.replace('&', "&amp;");
+    format!(
+        "<?xml version=\"1.0\"?><persistedQuery version=\"1.0\">\
+        <viewInfo viewMode=\"details\" iconSize=\"16\"/>\
+        <query><kindList><kind name=\"item\"/></kindList>\
+        <scope><include path=\"{folder}\" nonRecursive=\"true\"/></scope></query>\
+        </persistedQuery>"
+    )
+}
+
+/// Leaves out the paths that are inside others of them, and so go wherever those do. Search
+/// results can have both.
+pub fn without_nested(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let all: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let alone = |path: &&PathBuf| !path.ancestors().skip(1).any(|above| all.contains(above));
+    paths.iter().filter(alone).cloned().collect()
+}
+
 /// Whether a path is a drive's root, such as "C:\\".
 pub fn is_drive_root(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', b'\\'] if letter.is_ascii_alphabetic())
@@ -1408,6 +1769,199 @@ pub fn is_quick_access_file(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_results_go_by_their_paths() {
+        let entry = |name: &str| Entry {
+            name: name.into(),
+            ..Entry::default()
+        };
+        for (name, file_name, folder) in [
+            ("a.txt", "a.txt", ""),
+            ("C:\\", "C:\\", ""),
+            ("C:\\a.txt", "a.txt", "C:\\"),
+            ("C:\\Work.old\\Plans", "Plans", "C:\\Work.old"),
+            ("\\\\pc\\share\\a.txt", "a.txt", "\\\\pc\\share"),
+        ] {
+            let entry = entry(name);
+            assert_eq!((entry.file_name(), entry.folder()), (file_name, folder));
+        }
+        assert_eq!(entry("C:\\Work.old\\Plans").extension(), "");
+
+        // By name whatever folder they are in, or by folder.
+        let mut found = ["C:\\b\\1.txt", "C:\\a\\3.txt", "C:\\a\\2.txt"].map(entry);
+        let mut sorted = |by| {
+            sort_entries(&mut found, by, true, |_| "");
+            found.each_ref().map(|e| e.file_name().to_owned()).concat()
+        };
+        assert_eq!(sorted(Column::Name), "1.txt2.txt3.txt");
+        assert_eq!(sorted(Column::Folder), "2.txt3.txt1.txt");
+    }
+
+    #[test]
+    fn a_search_adds_the_folder_column() {
+        use Column::*;
+        let shown = |columns: Columns| columns.left_to_right().collect::<Vec<_>>();
+        let columns = Columns::new([Size, Name, Type]);
+        let searching = columns.for_search(true);
+        assert_eq!(shown(searching), [Size, Name, Folder, Type]);
+        assert_eq!(searching.for_search(false), columns);
+        // It stays where it was dragged to.
+        let dragged = Columns::new([Folder, Name]);
+        assert_eq!(dragged.for_search(true), dragged);
+        assert_eq!(shown(dragged.for_search(false)), [Name]);
+        assert!(!Column::choices(false).contains(&Folder));
+        assert_eq!(Column::choices(true), Column::ALL);
+    }
+
+    #[test]
+    fn found_items_are_read_from_their_paths() {
+        let folder = std::env::temp_dir().join(format!("rsfe-found-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.txt");
+        fs::write(&file, "four").unwrap();
+        let found = read_found(&file, false).unwrap();
+        assert_eq!(Path::new(&found.name), file);
+        assert_eq!((found.is_dir, found.size), (false, 4));
+        assert!(read_found(&folder, false).unwrap().is_dir);
+        assert_eq!(read_found(&folder.join("gone.txt"), false), None);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn found_items_are_read_again_where_something_changed() {
+        let root = std::env::temp_dir().join(format!("rsfe-reread-{}", std::process::id()));
+        let inner = root.join("Sub").join("Inner");
+        fs::create_dir_all(&inner).unwrap();
+        let (top, deep) = (root.join("Top.txt"), inner.join("Deep.txt"));
+        fs::write(&top, "1").unwrap();
+        fs::write(&deep, "1").unwrap();
+        let read = |path: &PathBuf| read_found(path, false).unwrap();
+        let shown = vec![read(&top), read(&deep)];
+        let sizes = |entries: &[Entry]| entries.iter().map(|e| e.size).collect::<Vec<_>>();
+        let reread = |shown: &[Entry], gone: &[Entry], changed: &[PathBuf]| {
+            reread_found(shown.to_vec(), gone.to_vec(), changed, false)
+        };
+
+        // Only what is in the changed folder itself is looked at.
+        fs::write(&top, "22").unwrap();
+        fs::write(&deep, "22").unwrap();
+        let at_root = [root.clone()];
+        let (found, gone) = reread(&shown, &[], &at_root);
+        assert_eq!((sizes(&found), gone.len()), (vec![2, 1], 0));
+        let (found, _) = reread(&shown, &[], &[inner.clone(), root.clone()]);
+        assert_eq!(sizes(&found), [2, 2]);
+
+        // What was in a folder that is gone goes with it, and comes back with it.
+        let away = root.join("Away");
+        fs::rename(root.join("Sub"), &away).unwrap();
+        let (found, gone) = reread(&shown, &[], &at_root);
+        assert_eq!((found.len(), gone.len()), (1, 1));
+        assert_eq!(Path::new(&gone[0].name), deep);
+        fs::rename(&away, root.join("Sub")).unwrap();
+        // Not looked for after a change somewhere else.
+        let elsewhere = [std::env::temp_dir().join("rsfe-elsewhere")];
+        assert_eq!(reread(&found, &gone, &elsewhere).1.len(), 1);
+        let (found, gone) = reread(&found, &gone, &at_root);
+        assert_eq!((sizes(&found), gone.len()), (vec![2, 2], 0));
+
+        // The changed folder is gone itself.
+        fs::remove_dir_all(&root).unwrap();
+        let (found, gone) = reread(&found, &gone, &[inner]);
+        assert_eq!((found.len(), gone.len()), (1, 1));
+    }
+
+    #[test]
+    fn search_filters_go_into_the_text() {
+        let [date, kind, size] = &SEARCH_FILTERS;
+        let text = date.choose("report", 3);
+        assert_eq!(text, "report datemodified:last week");
+        let text = size.choose(&text, 1);
+        assert_eq!(text, "report datemodified:last week size:tiny");
+        assert_eq!((date.chosen(&text), kind.chosen(&text)), (Some(3), None));
+        // In the place of the one before it.
+        let text = date.choose(&text, 0);
+        assert_eq!(text, "report datemodified:today size:tiny");
+        assert_eq!(size.chosen(&text), Some(1));
+        assert_eq!(kind.choose("KIND:=Picture é", 0), "kind:=calendar é");
+        assert_eq!(kind.chosen("Kind:=Picture"), Some(14));
+        // What was typed can be something the menu doesn't have.
+        assert_eq!(size.chosen("size:>10MB a"), None);
+        assert_eq!(size.choose("size:>10MB a", 0), "size:empty a");
+        assert_eq!(
+            kind.choose("(kind:=\"web history\") b", 6),
+            "(kind:=folder) b"
+        );
+        // Other words that end the same.
+        assert_eq!(size.choose("filesize:1", 0), "filesize:1 size:empty");
+        for filter in &SEARCH_FILTERS {
+            for choice in 0..filter.choices.len() {
+                assert_eq!(filter.chosen(&filter.choose("a", choice)), Some(choice));
+            }
+        }
+    }
+
+    #[test]
+    fn search_filters_come_out_of_the_text() {
+        let [date, kind, size] = &SEARCH_FILTERS;
+        let text = "a datemodified:last week size:tiny";
+        assert_eq!(date.remove(text), "a size:tiny");
+        assert_eq!(size.remove(text), "a datemodified:last week");
+        assert_eq!(kind.remove(text), text);
+        assert_eq!(kind.remove("kind:=folder b"), "b");
+        assert_eq!(kind.remove("kind:=folder"), "");
+    }
+
+    #[test]
+    fn search_options_are_kept_for_later_searches() {
+        let start = SearchOptions::from_bits(0);
+        assert_eq!((start.subfolders, start.choices), (true, [None; 3]));
+        let picked = SearchOptions {
+            subfolders: false,
+            choices: [None, Some(14), Some(1)],
+        };
+        assert_eq!(SearchOptions::from_bits(picked.to_bits()), picked);
+        assert_eq!(SearchOptions::from_bits(0xFF_FFFF), start);
+
+        let mut options = picked;
+        assert_eq!(options.apply("a", None), "a kind:=picture size:tiny");
+        // Another search, with a size of its own.
+        let last = Some("a kind:=picture size:tiny");
+        assert_eq!(
+            options.apply("b size:huge", last),
+            "b size:huge kind:=picture"
+        );
+        assert_eq!(options, picked);
+        // The same search, with one of them deleted.
+        assert_eq!(options.apply("a size:tiny", last), "a size:tiny");
+        assert_eq!(options.choices, [None, None, Some(1)]);
+        assert_eq!(options.apply("c", Some("a size:tiny")), "c size:tiny");
+    }
+
+    #[test]
+    fn a_saved_search_can_hold_any_path() {
+        let search = folder_only_search(Path::new(r"C:\Q&A\Café's"));
+        assert!(search.contains(r#"<include path="C:\Q&amp;A\Café's" nonRecursive="true"/>"#));
+    }
+
+    #[test]
+    fn paths_follow_a_renamed_folder() {
+        let moved = |path: &str| moved_path(Path::new(path), Path::new("/a/b"), Path::new("/a/c"));
+        // As text, as a path is the same with a slash at its end.
+        let text = moved("/a/b").unwrap().to_string_lossy().into_owned();
+        assert_eq!(text, "/a/c");
+        assert_eq!(moved("/a/b/d.txt"), Some("/a/c/d.txt".into()));
+        assert_eq!(moved("/a/bb"), None);
+    }
+
+    #[test]
+    fn items_in_other_items_are_left_out() {
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            without_nested(paths(&["/a/b/c.txt", "/a/b", "/a/bb", "/d"])),
+            paths(&["/a/b", "/a/bb", "/d"])
+        );
+    }
 
     #[test]
     fn icons_shrink_without_dark_edges() {
@@ -1710,7 +2264,7 @@ mod tests {
         assert_eq!(shown(Columns::from_bits(0x3F33)), [Name, Type]);
         assert_eq!(shown(Columns::from_bits(u64::MAX)), [Name]);
         // Every column fits.
-        assert_eq!(shown(Columns::from_bits(0x8765_4321)), Column::ALL);
+        assert_eq!(shown(Columns::from_bits(0x9_8765_4321)), Column::ALL);
     }
 
     #[test]

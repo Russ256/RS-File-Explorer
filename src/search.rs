@@ -1,0 +1,346 @@
+//! Searching a folder, usually with everything in it, with the search that Explorer uses: what is typed
+//! is read by Windows' own query parser, and the results are the items of a search folder. Where
+//! Windows has an index it uses that, and elsewhere it goes through the files.
+//!
+//! Windows has no way to stop a search that is going through files, so each runs in a process of
+//! its own: the app itself, started with `ARG`. It writes the paths it finds to its output, and
+//! ends when its input is closed, which also happens if the app is. The parts of Windows that
+//! search never take up memory in the app this way.
+//!
+//! windows-sys has no COM interfaces, so they are called by vtable index, as in dnd.rs.
+
+use std::ffi::c_void;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, Command, Stdio};
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+use windows_sys::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
+
+use crate::dnd::{method, release};
+use crate::fs_model::{self, Entry};
+
+/// The argument that makes the app search instead of opening a window. What to search for and
+/// the folder come after it.
+pub const ARG: &str = "--search";
+/// The same, leaving out the folder's subfolders.
+pub const ARG_FOLDER_ONLY: &str = "--search-folder-only";
+
+/// The most results that are shown, as each takes some memory.
+const LIMIT: usize = 50_000;
+
+/// How a search ended.
+#[derive(Clone, Copy, PartialEq)]
+pub enum End {
+    Done,
+    /// There were more than `LIMIT` results.
+    CutShort,
+    Failed(HRESULT),
+}
+
+/// What a search has come up with since it was last asked.
+#[derive(Default)]
+pub struct News {
+    /// Each is named by its full path.
+    pub found: Vec<Entry>,
+    /// None while it is still going.
+    pub end: Option<End>,
+}
+
+/// A search that has been started. Dropping it stops it.
+pub struct Running {
+    news: Arc<Mutex<News>>,
+    /// Closed when dropped, which ends the process.
+    _input: Option<ChildStdin>,
+}
+
+impl Running {
+    /// Starts searching a folder, or every drive if its path is empty.
+    pub fn start(text: &str, folder: &Path, subfolders: bool, show_hidden: bool) -> Running {
+        let news = Arc::new(Mutex::new(News::default()));
+        let started = std::env::current_exe().and_then(|exe| {
+            Command::new(exe)
+                .arg(if subfolders { ARG } else { ARG_FOLDER_ONLY })
+                .arg(text)
+                .arg(folder)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+        });
+        let mut process = match started {
+            Ok(process) => process,
+            Err(_) => {
+                lock(&news).end = Some(End::Failed(E_FAIL));
+                return Running { news, _input: None };
+            }
+        };
+        let input = process.stdin.take();
+        let for_thread = news.clone();
+        let folder = folder.to_path_buf();
+        std::thread::spawn(move || {
+            let mut count = 0;
+            let mut end = None;
+            let output = process.stdout.take().map(BufReader::new);
+            for path in output.into_iter().flat_map(BufRead::lines) {
+                // Nobody is waiting for it any more.
+                if Arc::strong_count(&for_thread) == 1 {
+                    break;
+                }
+                let Ok(path) = path.map(PathBuf::from) else {
+                    break;
+                };
+                // The index can have items that are gone, and ones that aren't to be shown.
+                // Drives and the folder itself aren't in the folder.
+                let Some(entry) = fs_model::read_found(&path, show_hidden) else {
+                    continue;
+                };
+                if path == folder || fs_model::is_drive_root(&entry.name) {
+                    continue;
+                }
+                if count == LIMIT {
+                    end = Some(End::CutShort);
+                    break;
+                }
+                count += 1;
+                lock(&for_thread).found.push(entry);
+            }
+            if end.is_some() {
+                let _ = process.kill();
+            }
+            let id = process.id();
+            let result = process.wait().ok().and_then(|status| status.code());
+            // It does this itself, unless it was killed.
+            let _ = std::fs::remove_file(scope_file(id));
+            lock(&for_thread).end = end.or(Some(match result {
+                Some(0) => End::Done,
+                error => End::Failed(error.unwrap_or(E_FAIL)),
+            }));
+        });
+        Running {
+            news,
+            _input: input,
+        }
+    }
+
+    pub fn take(&self) -> News {
+        std::mem::take(&mut lock(&self.news))
+    }
+}
+
+fn lock(news: &Mutex<News>) -> std::sync::MutexGuard<'_, News> {
+    news.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The work of the process that is started for a search. Its exit code is 0, or the error.
+pub fn run(text: &str, folder: &Path, subfolders: bool) -> ! {
+    fn end(result: i32) -> ! {
+        let _ = std::fs::remove_file(scope_file(std::process::id()));
+        std::process::exit(result)
+    }
+    // Wait for the input to be closed.
+    std::thread::spawn(|| {
+        let _ = std::io::stdin().read(&mut [0]);
+        end(0);
+    });
+    unsafe {
+        // Windows shows that a program is starting until it asks for a message.
+        let mut message: MSG = std::mem::zeroed();
+        PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+    }
+    let mut output = std::io::stdout();
+    let each = |path| writeln!(output, "{path}").is_ok();
+    let result = if subfolders {
+        find(text, folder, each)
+    } else {
+        // Only a saved search can leave out the subfolders. This one finds everything in the
+        // folder, and is what is then searched.
+        let file = scope_file(std::process::id());
+        match std::fs::write(&file, fs_model::folder_only_search(folder)) {
+            Ok(()) => find(text, &file, each),
+            Err(_) => Err(E_FAIL),
+        }
+    };
+    end(result.err().unwrap_or(0))
+}
+
+/// Where the process with this id keeps the saved search it needs to leave out subfolders.
+fn scope_file(process: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("rs-file-explorer-{process}.search-ms"))
+}
+
+// ---- Windows' search ----
+
+const CLSID_SEARCH_FOLDER_ITEM_FACTORY: GUID =
+    GUID::from_u128(0x14010e02_bbbd_41f0_88e3_eda371216584);
+const IID_ISEARCHFOLDERITEMFACTORY: GUID = GUID::from_u128(0xa0ffbc28_5482_4366_be27_3e81e78e06c2);
+const CLSID_QUERY_PARSER_MANAGER: GUID = GUID::from_u128(0x5088b39a_29b4_4d9d_8245_4ee289222f66);
+const IID_IQUERYPARSERMANAGER: GUID = GUID::from_u128(0xa879e3c4_af77_44fb_8f37_ebd1487cf920);
+const IID_IQUERYPARSER: GUID = GUID::from_u128(0x2ebdee67_3505_43f8_9946_ea44abc8e5b0);
+const IID_ISHELLITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+const IID_ISHELLITEMARRAY: GUID = GUID::from_u128(0xb63ea76d_1f85_456f_a19c_48159efa858b);
+const IID_IENUMSHELLITEMS: GUID = GUID::from_u128(0x70629033_e363_4a28_a567_0db78006e6d7);
+/// "This PC", whose path is empty in the app.
+const THIS_PC: PCWSTR = w!("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+
+/// A COM object, released when dropped.
+struct Com(*mut c_void);
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe { release(self.0) };
+    }
+}
+
+/// Calls something that hands out a COM object.
+fn get(call: impl FnOnce(*mut *mut c_void) -> HRESULT) -> Result<Com, HRESULT> {
+    let mut object = null_mut();
+    match call(&mut object) {
+        error if error < 0 => Err(error),
+        _ if object.is_null() => Err(E_FAIL),
+        _ => Ok(Com(object)),
+    }
+}
+
+fn check(result: HRESULT) -> Result<(), HRESULT> {
+    if result < 0 { Err(result) } else { Ok(()) }
+}
+
+fn create(class: &GUID, kind: &GUID) -> Result<Com, HRESULT> {
+    get(|out| unsafe { CoCreateInstance(class, null_mut(), CLSCTX_INPROC_SERVER, kind, out) })
+}
+
+/// What was typed, as an ICondition: "report", "*.txt", "kind:picture date:last week".
+fn condition(text: &str) -> Result<Com, HRESULT> {
+    type CreateParser = unsafe extern "system" fn(
+        *mut c_void,
+        PCWSTR,
+        u16,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    type SetUp = unsafe extern "system" fn(*mut c_void, BOOL, BOOL, *mut c_void) -> HRESULT;
+    type Parse =
+        unsafe extern "system" fn(*mut c_void, PCWSTR, *mut c_void, *mut *mut c_void) -> HRESULT;
+    type GetQuery =
+        unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void) -> HRESULT;
+    type Resolve = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        *const SYSTEMTIME,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        let manager = create(&CLSID_QUERY_PARSER_MANAGER, &IID_IQUERYPARSERMANAGER)?;
+        let language = GetUserDefaultUILanguage();
+        // IQueryParserManager::CreateLoadedParser and InitializeOptions
+        let new: CreateParser = method(manager.0, 3);
+        let parser = get(|out| {
+            new(
+                manager.0,
+                w!("SystemIndex"),
+                language,
+                &IID_IQUERYPARSER,
+                out,
+            )
+        })?;
+        let set_up: SetUp = method(manager.0, 4);
+        // Not natural language, but with a wildcard after each word.
+        check(set_up(manager.0, FALSE, TRUE, parser.0))?;
+        // IQueryParser::Parse
+        let parse: Parse = method(parser.0, 3);
+        let solution = get(|out| parse(parser.0, text.as_ptr(), null_mut(), out))?;
+        // IQuerySolution::GetQuery, and Resolve to turn "yesterday" into a date
+        let query: GetQuery = method(solution.0, 7);
+        let parsed = get(|out| query(solution.0, out, null_mut()))?;
+        let mut now = std::mem::zeroed();
+        GetLocalTime(&mut now);
+        let resolve: Resolve = method(solution.0, 6);
+        get(|out| resolve(solution.0, parsed.0, 0, &now, out))
+    }
+}
+
+/// Finds the items in a folder and its subfolders, or in a saved search, and gives their paths to `each` until it
+/// returns false. An indexed folder takes a moment. Windows goes through others file by file,
+/// which can take minutes, and can't be told to stop.
+fn find(text: &str, folder: &Path, mut each: impl FnMut(String) -> bool) -> Result<(), HRESULT> {
+    type Set = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
+    type GetItem = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    type Bind = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const GUID,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    type Next = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> HRESULT;
+    type GetName = unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT;
+    let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let path = if path.len() > 1 {
+        path.as_ptr()
+    } else {
+        THIS_PC
+    };
+    unsafe {
+        let condition = condition(text)?;
+        let folder =
+            get(|out| SHCreateItemFromParsingName(path, null_mut(), &IID_ISHELLITEM, out))?;
+        let scope =
+            get(|out| SHCreateShellItemArrayFromShellItem(folder.0, &IID_ISHELLITEMARRAY, out))?;
+        let factory = create(
+            &CLSID_SEARCH_FOLDER_ITEM_FACTORY,
+            &IID_ISEARCHFOLDERITEMFACTORY,
+        )?;
+        let set_scope: Set = method(factory.0, 11);
+        check(set_scope(factory.0, scope.0))?;
+        let set_condition: Set = method(factory.0, 12);
+        check(set_condition(factory.0, condition.0))?;
+        let item: GetItem = method(factory.0, 13);
+        let results = get(|out| item(factory.0, &IID_ISHELLITEM, out))?;
+        // IShellItem::BindToHandler
+        let bind: Bind = method(results.0, 3);
+        let items = get(|out| {
+            bind(
+                results.0,
+                null_mut(),
+                &BHID_EnumItems,
+                &IID_IENUMSHELLITEMS,
+                out,
+            )
+        })?;
+        let next: Next = method(items.0, 3);
+        loop {
+            let mut found = null_mut();
+            let result = next(items.0, 1, &mut found, null_mut());
+            check(result)?;
+            if result != S_OK || found.is_null() {
+                return Ok(());
+            }
+            let found = Com(found);
+            // IShellItem::GetDisplayName. It fails for what isn't a file, such as a mail.
+            let name: GetName = method(found.0, 5);
+            let mut text: PWSTR = null_mut();
+            if name(found.0, SIGDN_FILESYSPATH, &mut text) < 0 || text.is_null() {
+                continue;
+            }
+            let length = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let path = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+            CoTaskMemFree(text.cast());
+            if !each(path) {
+                return Ok(());
+            }
+        }
+    }
+}

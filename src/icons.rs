@@ -1,5 +1,5 @@
-//! Icons on the menus of the View and See more buttons, which are drawn here so that they match Explorer's: the
-//! icon font has no glyphs like some of them, and none in two colours.
+//! Icons on the menus of the View, Search options and See more buttons, which are drawn here so
+//! that they match Explorer's: the icon font has no glyphs like some of them, and none in two colours.
 //!
 //! No Windows code: `draw` makes the pixels, and `win.rs` puts them on the menu.
 
@@ -109,6 +109,88 @@ pub const INVERT_SELECTION: Icon = Icon {
     ],
     accent_to: SIZE,
 };
+
+/// A folder.
+pub const CURRENT_FOLDER: Icon = plain(&[
+    Frame(1.5, 5.5, 14.5, 13.5, 1.5),
+    // Its tab.
+    Line(1.5, 7.0, 1.5, 4.0),
+    Line(1.5, 4.0, 3.0, 2.5),
+    Line(3.0, 2.5, 6.0, 2.5),
+    Line(6.0, 2.5, 9.0, 5.5),
+]);
+
+/// A folder with two others in it, as in a tree.
+pub const ALL_SUBFOLDERS: Icon = Icon {
+    strokes: &[
+        Frame(0.5, 0.5, 6.5, 4.5, 1.0),
+        Line(3.5, 4.5, 3.5, 13.5),
+        Line(3.5, 7.5, 9.5, 7.5),
+        Line(3.5, 13.5, 9.5, 13.5),
+        Frame(9.5, 5.5, 15.5, 9.5, 1.0),
+        Frame(9.5, 11.5, 15.5, 15.5, 1.0),
+    ],
+    accent_to: 9.0,
+};
+
+/// A page of a calendar.
+pub const DATE_MODIFIED: Icon = plain(&[
+    Frame(1.5, 2.5, 14.5, 14.5, 1.5),
+    Line(1.5, 6.5, 14.5, 6.5),
+    Line(4.5, 1.0, 4.5, 4.0),
+    Line(11.5, 1.0, 11.5, 4.0),
+]);
+
+/// Things of different shapes.
+pub const KIND: Icon = plain(&[
+    Frame(1.5, 1.5, 6.5, 6.5, 0.5),
+    Frame(9.5, 1.5, 14.5, 6.5, 2.5),
+    Line(4.0, 9.5, 1.5, 14.5),
+    Line(4.0, 9.5, 6.5, 14.5),
+    Line(1.5, 14.5, 6.5, 14.5),
+    Line(9.5, 9.5, 14.5, 14.5),
+    Line(9.5, 14.5, 14.5, 9.5),
+]);
+
+/// A ruler.
+pub const FILE_SIZE: Icon = plain(&[
+    Frame(0.5, 4.5, 15.5, 11.5, 1.5),
+    Line(3.5, 4.5, 3.5, 7.5),
+    Line(6.5, 4.5, 6.5, 8.5),
+    Line(9.5, 4.5, 9.5, 7.5),
+    Line(12.5, 4.5, 12.5, 8.5),
+]);
+
+/// A page with writing on it.
+pub const FILE_CONTENTS: Icon = plain(&[
+    Frame(2.5, 1.5, 13.5, 14.5, 1.5),
+    Line(5.0, 5.5, 11.0, 5.5),
+    Line(5.0, 8.5, 11.0, 8.5),
+    Line(5.0, 11.5, 9.0, 11.5),
+]);
+
+/// A cog.
+pub const SYSTEM_FILES: Icon = plain(&[
+    Frame(4.0, 4.0, 12.0, 12.0, 4.0),
+    Frame(6.5, 6.5, 9.5, 9.5, 1.5),
+    Line(8.0, 1.5, 8.0, 4.0),
+    Line(8.0, 12.0, 8.0, 14.5),
+    Line(1.5, 8.0, 4.0, 8.0),
+    Line(12.0, 8.0, 14.5, 8.0),
+    Line(3.4, 3.4, 5.2, 5.2),
+    Line(10.8, 10.8, 12.6, 12.6),
+    Line(3.4, 12.6, 5.2, 10.8),
+    Line(10.8, 5.2, 12.6, 3.4),
+]);
+
+/// A list being looked through.
+pub const INDEXED_LOCATIONS: Icon = plain(&[
+    Line(0.5, 2.5, 13.5, 2.5),
+    Line(0.5, 6.5, 5.0, 6.5),
+    Line(0.5, 10.5, 5.0, 10.5),
+    Frame(7.0, 5.5, 13.0, 11.5, 3.0),
+    Line(12.1, 10.6, 15.0, 13.5),
+]);
 
 pub fn for_view(view: View) -> Icon {
     match view {

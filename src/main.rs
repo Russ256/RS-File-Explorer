@@ -26,11 +26,20 @@ mod pictures;
 mod quick;
 mod recycle;
 #[cfg(windows)]
+mod search;
+#[cfg(windows)]
 mod win;
 
 #[cfg(windows)]
 fn main() {
-    win::run();
+    let args: Vec<_> = std::env::args_os().collect();
+    match args.as_slice() {
+        [_, arg, text, folder] if arg == search::ARG || arg == search::ARG_FOLDER_ONLY => {
+            let subfolders = arg == search::ARG;
+            search::run(&text.to_string_lossy(), folder.as_ref(), subfolders)
+        }
+        _ => win::run(),
+    }
 }
 
 #[cfg(not(windows))]

@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::fs_model::{Columns, View, Widths};
+use crate::fs_model::{Columns, SearchOptions, View, Widths};
 
 // These match the dialog's layout in build.rs.
 const DIALOG: PCWSTR = 2 as PCWSTR;
@@ -33,6 +33,7 @@ const COMPACT: PCWSTR = w!("CompactView");
 const COLUMNS: PCWSTR = w!("ColumnOrder");
 const WIDTHS: PCWSTR = w!("ColumnWidths");
 const VIEW: PCWSTR = w!("View");
+const SEARCH: PCWSTR = w!("SearchOptions");
 const SPLITTER: PCWSTR = w!("SplitterPosition");
 
 /// How wide the navigation pane is until the user drags the splitter, at 100% scaling.
@@ -117,6 +118,64 @@ pub fn save_view(view: View) {
     write(VIEW, REG_DWORD, &(view as u32).to_le_bytes());
 }
 
+/// What was last picked from Search options in any window. Read for each search, so the other
+/// windows use it too.
+pub fn load_search() -> SearchOptions {
+    let bits = read(SEARCH, RRF_RT_REG_DWORD).map_or(0, u32::from_le_bytes);
+    SearchOptions::from_bits(bits)
+}
+
+pub fn save_search(options: SearchOptions) {
+    // Not worth a message if it can't be saved: it still applies to this search.
+    write(SEARCH, REG_DWORD, &options.to_bits().to_le_bytes());
+}
+
+/// One of Windows' own search settings, which Explorer's Search options and Folder Options also
+/// change. The part of Windows that searches reads them itself, at the start of each search. They
+/// are for folders that aren't indexed.
+pub struct WindowsSetting {
+    key: PCWSTR,
+    name: PCWSTR,
+    on: u32,
+    off: u32,
+    /// When it was never changed.
+    default: bool,
+}
+
+/// Also look inside files.
+pub const FILE_CONTENTS: WindowsSetting = WindowsSetting {
+    key: w!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Search\\PrimaryProperties\\UnindexedLocations"
+    ),
+    // Only the names.
+    name: w!("SearchOnly"),
+    on: 0,
+    off: 1,
+    default: false,
+};
+
+/// Also look in Windows' and programs' own folders when searching the drive they are on.
+pub const SYSTEM_FILES: WindowsSetting = WindowsSetting {
+    key: w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Search\\Preferences"),
+    name: w!("SystemFolders"),
+    on: 1,
+    off: 0,
+    default: true,
+};
+
+impl WindowsSetting {
+    pub fn is_on(&self) -> bool {
+        read_from(self.key, self.name, RRF_RT_REG_DWORD)
+            .map_or(self.default, |value| u32::from_le_bytes(value) == self.on)
+    }
+
+    /// Returns false if it couldn't be changed.
+    pub fn set(&self, on: bool) -> bool {
+        let value = if on { self.on } else { self.off };
+        write_to(self.key, self.name, REG_DWORD, &value.to_le_bytes())
+    }
+}
+
 /// Where the splitter was last dragged to in any window, in pixels at this scale. Like the
 /// view, new windows start with it and those already open keep their own.
 pub fn load_splitter(scale: f32) -> i32 {
@@ -134,12 +193,21 @@ pub fn save_splitter(pixels: i32, scale: f32) {
 /// Reads a value of up to `N` bytes from the app's registry key, if it is there. The rest
 /// of the bytes are zero.
 fn read<const N: usize>(name: PCWSTR, kinds: REG_ROUTINE_FLAGS) -> Option<[u8; N]> {
+    read_from(KEY, name, kinds)
+}
+
+/// The same, from any of the user's keys.
+fn read_from<const N: usize>(
+    key: PCWSTR,
+    name: PCWSTR,
+    kinds: REG_ROUTINE_FLAGS,
+) -> Option<[u8; N]> {
     let mut value = [0u8; N];
     let mut size = N as u32;
     let result = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            KEY,
+            key,
             name,
             kinds,
             null_mut(),
@@ -152,9 +220,14 @@ fn read<const N: usize>(name: PCWSTR, kinds: REG_ROUTINE_FLAGS) -> Option<[u8; N
 
 /// Writes a value to the app's registry key. Returns false if it couldn't.
 fn write(name: PCWSTR, kind: REG_VALUE_TYPE, value: &[u8]) -> bool {
+    write_to(KEY, name, kind, value)
+}
+
+/// The same, to any of the user's keys.
+fn write_to(key: PCWSTR, name: PCWSTR, kind: REG_VALUE_TYPE, value: &[u8]) -> bool {
     let data = value.as_ptr() as *const _;
     let size = value.len() as u32;
-    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, KEY, name, kind, data, size) == ERROR_SUCCESS }
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key, name, kind, data, size) == ERROR_SUCCESS }
 }
 
 /// The message windows of this app (each one its own process) get when options are saved.

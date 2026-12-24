@@ -102,6 +102,18 @@ public static class Native {
         return null;
     }
 
+    // The middle of the button at the end of the search box, which is the last edit box across.
+    public static int[] SearchButton(IntPtr main) {
+        RECT last = new RECT();
+        IntPtr box = IntPtr.Zero;
+        while ((box = FindWindowExW(main, box, "Edit", null)) != IntPtr.Zero) {
+            RECT rect;
+            GetWindowRect(box, out rect);
+            if (rect.Right > last.Right) last = rect;
+        }
+        return new int[] { last.Right + 15, (last.Top + last.Bottom) / 2 };
+    }
+
     // The items of the menus that are open, submenus too.
     public static Part[] MenuItems() {
         List<Part> parts = new List<Part>();
@@ -202,9 +214,15 @@ function Click-Item([string] $name, [switch] $Right) {
 }
 
 # The app draws the words on these buttons itself, so they are found by their place.
-$places = @{ 'New' = 1; 'Sort' = 9; 'View' = 10; 'See more' = 12 }
+$places = @{ 'New' = 1; 'Sort' = 9; 'View' = 10; 'Search options' = 12; 'Close search' = 13; 'See more' = 15 }
 function Click-Button([string] $name) {
     $x, $y = [Native]::Button($app.MainWindowHandle, $places[$name])
+    Click-At $x $y
+}
+
+# The magnifying glass or cross at the end of the search box.
+function Click-SearchButton {
+    $x, $y = [Native]::SearchButton($app.MainWindowHandle)
     Click-At $x $y
 }
 
@@ -369,6 +387,223 @@ try {
         [Native]::Groups($app.MainWindowHandle) -eq 0 -and
             [array]::IndexOf($names, 'one.txt') -lt [array]::IndexOf($names, 'picture.png')
     }
+
+    # Search. Windows Search is off on this computer, so this goes through the files.
+    Set-Content "$folder\Alpha\Inner\deep report.txt" 'deep'
+    Send-Keys '^f'
+    Send-Keys 'report{ENTER}'
+    Check 'search finds a file in a subfolder' { (Find-Item 'deep report.txt') -and -not (Find-Item 'one.txt') }
+    Check 'the title says what was searched for' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'report - Search Results in rsfe-test-*'
+    }
+    Start-Sleep 1
+    Save-Screen '10-search-results'
+    Click-SearchButton
+    Check 'the cross closes a search that has finished' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'rsfe-test-*' -and (Find-Item 'one.txt')
+    }
+    Send-Keys '%{LEFT}'
+    Check 'Back opens it again' { (Find-Item 'deep report.txt') -and -not (Find-Item 'one.txt') }
+    Set-Content "$folder\top report.txt" 'top'
+    Click-Button 'Search options'
+    Save-Screen '10-search-options'
+    Click-Menu 'Current folder'
+    Check 'Current folder leaves out the subfolders' {
+        (Find-Item 'top report.txt') -and -not (Find-Item 'deep report.txt')
+    }
+    Start-Sleep 1
+    Check 'and still does when it has finished' {
+        (Find-Item 'top report.txt') -and -not (Find-Item 'deep report.txt')
+    }
+    Save-Screen '10-search-current-folder'
+    Check 'its temporary file is gone' { -not (Test-Path "$env:TEMP\rs-file-explorer-*.search-ms") }
+    Click-Button 'Close search'
+    Send-Keys '^f'
+    Send-Keys 'report{ENTER}'
+    Check 'the next search is of the current folder too' {
+        (Find-Item 'top report.txt') -and -not (Find-Item 'deep report.txt')
+    }
+    Remove-Item "$folder\top report.txt"
+    Click-Button 'Search options'
+    Click-Menu 'All subfolders'
+    Check 'All subfolders searches them again' {
+        (Find-Item 'deep report.txt') -and -not (Find-Item 'top report.txt')
+    }
+    Click-Item 'deep report.txt'
+    Send-Keys '{F2}'
+    Send-Keys '^a'
+    Send-Keys 'renamed.txt{ENTER}'
+    Check 'rename a search result' { (Test-Path "$folder\Alpha\Inner\renamed.txt") -and (Find-Item 'renamed.txt') }
+    Send-Keys '^z'
+    Check 'undo that' { (Test-Path "$folder\Alpha\Inner\deep report.txt") -and (Find-Item 'deep report.txt') }
+    Click-Item 'deep report.txt'
+    Send-Keys '{DELETE}'
+    if (-not (Wait-For { -not (Test-Path "$folder\Alpha\Inner\deep report.txt") } 3)) { Send-Keys '{ENTER}' }
+    Check 'delete a search result' {
+        -not (Test-Path "$folder\Alpha\Inner\deep report.txt") -and -not (Find-Item 'deep report.txt')
+    }
+    Send-Keys '^z'
+    Check 'undo puts it back in the results' { Find-Item 'deep report.txt' }
+    Click-Item 'deep report.txt' -Right
+    Save-Screen '11-search-result-menu'
+    Click-Menu 'Open file location'
+    Check 'Open file location goes to its folder' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'Inner - *' -and (Find-Item 'deep report.txt')
+    }
+    Send-Keys '%{LEFT}'
+    Check 'Back returns to the results' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'report - Search Results*' -and (Find-Item 'deep report.txt')
+    }
+    Send-Keys '^+8'
+    Start-Sleep 1
+    Save-Screen '12-search-results-in-content-view'
+    Send-Keys '^+6'
+    Send-Keys '^f'
+    Send-Keys 'zzznone{ENTER}'
+    Check 'a search can find nothing' { -not [Native]::Rows($app.MainWindowHandle) }
+    Start-Sleep 2
+    Save-Screen '13-nothing-found'
+    Send-Keys '%{LEFT}'
+    Check 'Back returns to the search before it' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'report - Search Results*' -and (Find-Item 'deep report.txt')
+    }
+    Set-Content "$folder\late report.txt" 'late'
+    Send-Keys '{F5}'
+    Check 'F5 searches again' { Find-Item 'late report.txt' }
+    Remove-Item "$folder\late report.txt"
+    Check 'a result that another app deletes goes from the list' {
+        (Find-Item 'deep report.txt') -and -not (Find-Item 'late report.txt')
+    }
+    Click-Button 'Close search'
+    Check 'Close search goes back to the folder' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'rsfe-test-*' -and (Find-Item 'one.txt')
+    }
+    Save-Screen '13-search-closed'
+
+    # The filters of Search options go into the text.
+    Send-Keys '^f'
+    Send-Keys '*.*{ENTER}'
+    Check 'a search for everything' { (Find-Item 'picture.png') -and (Find-Item 'one.txt') }
+    Click-Button 'Search options'
+    Click-Menu 'Kind'
+    Save-Screen '13-search-kinds'
+    Click-Menu 'Picture'
+    Check 'Kind shows pictures only' { (Find-Item 'picture.png') -and -not (Find-Item 'one.txt') }
+    Click-Button 'Search options'
+    Click-Menu 'Size'
+    Click-Menu 'Tiny (0 - 16 KB)'
+    Check 'Size is added to it' {
+        $app.Refresh()
+        $app.MainWindowTitle -like '*kind:=picture size:tiny - *' -and
+            (Find-Item 'picture.png') -and -not (Find-Item 'one.txt')
+    }
+    Click-Button 'Search options'
+    Click-Menu 'Date modified'
+    Click-Menu 'Last year'
+    Check 'and Date modified' { -not [Native]::Rows($app.MainWindowHandle) }
+    Click-Button 'Search options'
+    Click-Menu 'Date modified'
+    Save-Screen '13-search-dates'
+    Click-Menu 'Today'
+    Check 'another date takes its place' {
+        $app.Refresh()
+        $app.MainWindowTitle -like '*size:tiny datemodified:today - *' -and (Find-Item 'picture.png')
+    }
+    Save-Screen '13-search-filtered'
+    Click-Button 'Close search'
+    Send-Keys '^f'
+    Send-Keys '*t*{ENTER}'
+    Check 'the next search has the same filters' {
+        $app.Refresh()
+        $app.MainWindowTitle -like '*datemodified:today kind:=picture size:tiny - *' -and
+            (Find-Item 'picture.png') -and -not (Find-Item 'one.txt')
+    }
+    Click-Button 'Search options'
+    Click-Menu 'Size'
+    Save-Screen '13-search-sizes'
+    Click-Menu 'Any size'
+    Check 'Any size takes that filter away' {
+        $app.Refresh()
+        $app.MainWindowTitle -like '*datemodified:today kind:=picture - *'
+    }
+    Send-Keys '^f'
+    Send-Keys '*t*{ENTER}'
+    Check 'deleting the filters from the text does too' { (Find-Item 'one.txt') }
+    Click-Button 'Close search'
+    Send-Keys '^f'
+    Send-Keys '*o*{ENTER}'
+    Check 'and they stay away' {
+        $app.Refresh()
+        $app.MainWindowTitle -like '`*o`* - Search Results*' -and (Find-Item 'one.txt')
+    }
+    Click-Button 'Close search'
+    Check 'back from the filters' { Find-Item 'one.txt' }
+
+    # File contents and System files are Windows' own settings.
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Search'
+    Set-Content "$folder\inside.txt" 'zebraword'
+    Send-Keys '^f'
+    Send-Keys 'zebraword{ENTER}'
+    Start-Sleep 2
+    Check 'a search is not of what is in the files' { -not (Find-Item 'inside.txt') }
+    Click-Button 'Search options'
+    Click-Menu 'File contents'
+    Check 'File contents searches that too' { Find-Item 'inside.txt' }
+    Check 'and is the setting Explorer has' {
+        (Get-ItemProperty "$key\PrimaryProperties\UnindexedLocations").SearchOnly -eq 0
+    }
+    Click-Button 'Search options'
+    Save-Screen '13-search-contents'
+    Click-Menu 'File contents'
+    Check 'it can be turned off again' { -not (Find-Item 'inside.txt') }
+    Click-Button 'Search options'
+    Click-Menu 'System files'
+    Check 'System files is on until it is turned off' {
+        (Get-ItemProperty "$key\Preferences").SystemFolders -eq 0
+    }
+    Click-Button 'Search options'
+    Click-Menu 'System files'
+    Check 'and can be turned on again' {
+        (Get-ItemProperty "$key\Preferences").SystemFolders -eq 1
+    }
+    Click-Button 'Search options'
+    Click-Menu 'Change indexed locations'
+    Check 'Change indexed locations opens Indexing Options' {
+        $null -ne [Native]::MessageText('Indexing Options')
+    }
+    Start-Sleep 1
+    Save-Screen '13-search-indexing'
+    Send-Keys '{ESC}'
+    Check 'Indexing Options closes' { $null -eq [Native]::MessageText('Indexing Options') }
+    Click-Button 'Close search'
+    Remove-Item "$folder\inside.txt"
+
+    # A long search is a process of its own, which stops when the search is left.
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
+    Send-Keys '^l'
+    Send-Keys "$env:SystemRoot{ENTER}"
+    Send-Keys '^f'
+    Send-Keys 'zzznone{ENTER}'
+    Check 'a long search goes on by itself' { @(Get-Process $name).Count -eq 2 }
+    Save-Screen '14-searching'
+    Click-SearchButton
+    Check 'the cross stops it' { @(Get-Process $name).Count -eq 1 }
+    Check 'and stays on the search' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'zzznone - Search Results*'
+    }
+    Save-Screen '14-search-stopped'
+    Click-SearchButton
+    Check 'a second click closes it' { Find-Item 'System32' }
+    Send-Keys '^l'
+    Send-Keys "$folder{ENTER}"
+    Check 'back in the folder' { Find-Item 'one.txt' }
 
     Click-Item 'Alpha'
     Send-Keys '{ENTER}'

@@ -8,6 +8,8 @@ The window is split in two:
 - **Right:** the contents of the selected folder, with name, date modified, type and size,
   or whichever columns you pick.
 
+Beside the address bar is a search box, which searches the folder being shown and everything in it.
+
 Under the address bar, a toolbar like Explorer's starts with New, which drops down Windows' own
 menu of things to make in the folder being shown: a folder, a shortcut or a file. Next are
 buttons for Cut, Copy, Paste, Rename and Delete. They act on what is selected on the right
@@ -48,6 +50,16 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Open a file with another app | Right-click it and point at Open with: the submenu has the same apps as in Explorer, Search the Microsoft Store and Choose another app. A type that Windows knows no app for has only Open with..., which goes straight to the choice. As in Explorer, programs don't have it, a shortcut's is for the file it leads to, and it is for one file at a time |
 | Jump along the path | The address bar shows the path as parts, as in Explorer: click a drive or folder to go there, or the › after one to pick from its subfolders. A long path is shortened behind «, which lists the folders left out |
 | Type or paste a path | Click empty space in the address bar (or press Ctrl+L, Alt+D or F4), type or paste a path and press Enter; Esc cancels. Quotes, / and %VARIABLES% work, and a path without a drive is taken from the folder being shown. A file's path opens the file with its usual app (or runs a program), and the window stays on the folder it was showing |
+| Search | Click the search box at the top right (or press Ctrl+F, Ctrl+E or F3), type and press Enter. It is Windows' own search, as in Explorer: a word finds names with a word that starts with it, `*.jpg` or `*part*` match a whole name or any part of it, and filters such as `kind:picture`, `size:>10MB` or `date:last week` work too. It searches the folder being shown and, unless Search options says otherwise, all its subfolders or, from This PC, every drive. In folders that Windows indexes (Settings, Privacy & security, Searching Windows) it takes a moment and also looks inside files. Others it goes through file by file, which can take minutes for a whole drive; what is found shows as it goes. The results can be sorted, filtered, opened, renamed, copied, dragged and deleted like any other items, and have a Folder path column. F5 searches again. The first 50,000 results are shown |
+| Search without the subfolders | Click Search options, which is on the toolbar while there are results, and pick Current folder. It searches again. All subfolders goes back to searching them too |
+| Narrow a search | Click Search options and point at Date modified, Kind or Size, which have the same choices as in Explorer. What is picked is added to the text in the search box (`size:tiny`, say) and it searches again; a dot marks it, and picking another takes its place. To take one away, pick Any date, Any kind or Any size, or delete it from the box and press Enter |
+| Search inside files | Click Search options and tick File contents. Without it, only folders that Windows indexes are searched for what is in the files. Reading every file makes the search slower |
+| Search system folders | System files, under Search options, is ticked unless you turn it off. Without it, a search of a whole drive leaves out the folders of Windows and of programs, and is faster |
+| Choose what is indexed | Click Search options and then Change indexed locations, which opens Windows' Indexing Options |
+| Keep the search options | What is picked under Search options, the filters too, is remembered and applies to every later search, also in other windows. The filters are added to what is typed, unless it has its own (`size:huge`, say, for that search only). File contents and System files are Windows' own settings, so changing them here changes them in Explorer too, and the other way round |
+| Stop a search | While it is still searching, click the ✕ in the search box, or press Esc in it. What was found so far stays in the list |
+| Close a search | Click the ✕ in the search box once it has finished or was stopped (or press Esc in the box), or Close search, which is on the toolbar while there are results, or the folder in the address bar or tree, or go back. Back also returns to the results after opening a folder from them, and to an earlier search after a new one |
+| Find where a search result is | Right-click it and pick Open file location: goes to its folder and selects it there |
 | Delete | Right-click and pick Delete, or press the Delete key. Items go to the Recycle Bin |
 | Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options |
 | See the app's version | Click ⋯ at the end of the toolbar and pick About |
