@@ -13,6 +13,8 @@ mod filter;
 mod fs_model;
 mod icons;
 #[cfg(windows)]
+mod new_menu;
+#[cfg(windows)]
 mod options;
 #[cfg(windows)]
 mod pictures;
