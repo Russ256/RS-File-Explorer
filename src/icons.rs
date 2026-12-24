@@ -110,6 +110,14 @@ pub const INVERT_SELECTION: Icon = Icon {
     accent_to: SIZE,
 };
 
+/// The start of a path, `:\`, in a frame.
+pub const COPY_PATH: Icon = plain(&[
+    Frame(0.5, 2.5, 15.5, 13.5, 2.0),
+    Line(4.5, 6.0, 4.5, 6.5),
+    Line(4.5, 10.0, 4.5, 10.5),
+    Line(8.0, 5.0, 11.5, 11.0),
+]);
+
 /// A folder.
 pub const CURRENT_FOLDER: Icon = plain(&[
     Frame(1.5, 5.5, 14.5, 13.5, 1.5),

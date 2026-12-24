@@ -23,6 +23,9 @@ drops down the rest: Undo, Redo, Pin to Quick access, Copy path, Select all, Sel
 selection, Properties, Options and About, and for a drive Cleanup and Optimize. As in Explorer, what is on it depends on what is selected on
 the right; with nothing selected, it is for the folder being shown.
 
+The items of the right-click menus have icons and, on their right, the keys that do the same.
+The icon of Open is that of the app that will open the file.
+
 The window fits itself to the scaling of the monitor it is on, and does so again when it is
 moved to another or the scaling is changed. A new window is never larger than the screen.
 

@@ -54,7 +54,7 @@ use crate::fs_model::{
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
 use crate::new_menu::NewMenu;
-use crate::open_with::OpenWith;
+use crate::open_with::{self, OpenWith, Opener};
 use crate::options::{self, Options};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, QuickLink};
@@ -221,6 +221,8 @@ const MENU_NEW_WINDOW: i32 = 10;
 const MENU_PIN: i32 = 11;
 const MENU_TERMINAL: i32 = 12;
 const MENU_LOCATION: i32 = 13;
+/// The space above and below the icons of the right-click menu.
+const MENU_ICON_MARGIN: f32 = 3.0;
 
 /// What a right-click menu or Alt+Enter applies to.
 #[derive(Clone, Copy)]
@@ -707,6 +709,15 @@ fn tree_item(tree: HWND, item: HTREEITEM) -> (String, isize) {
     tv.cchTextMax = buf.len() as i32;
     send(tree, TVM_GETITEMW, 0, &mut tv as *mut _ as isize);
     (from_wide(&buf), tv.lParam)
+}
+
+/// The index of an item's icon in the tree's image list.
+fn tree_icon(tree: HWND, item: HTREEITEM) -> i32 {
+    let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+    tv.mask = TVIF_IMAGE;
+    tv.hItem = item;
+    send(tree, TVM_GETITEMW, 0, &mut tv as *mut _ as isize);
+    tv.iImage
 }
 
 fn tree_next(tree: HWND, flag: u32, item: HTREEITEM) -> HTREEITEM {
@@ -2457,6 +2468,7 @@ impl App {
         let mark = |on| if on { Mark::Dot } else { Mark::None };
         let mut menu_icons = MenuIcons {
             size: self.px(icons::SIZE),
+            margin: 0,
             bitmaps: Vec::new(),
         };
         let picked = unsafe {
@@ -2577,6 +2589,7 @@ impl App {
         let options = self.options.get();
         let mut menu_icons = MenuIcons {
             size: self.px(icons::SIZE),
+            margin: 0,
             bitmaps: Vec::new(),
         };
         let picked = unsafe {
@@ -2675,7 +2688,7 @@ impl App {
         });
         let copy_path = selected.map(|_| {
             let text = w!("Copy p&ath\tCtrl+Shift+C");
-            (COPY_PATH, text, glyph(w!("\u{E8C8}")), true)
+            (COPY_PATH, text, drawn(&icons::COPY_PATH), true)
         });
         let drive = self.drive_of(target);
         let tools = drive.as_deref().map_or((false, false), drive_tools);
@@ -2724,6 +2737,7 @@ impl App {
         ];
         let mut menu_icons = MenuIcons {
             size: self.px(icons::SIZE),
+            margin: 0,
             bitmaps: Vec::new(),
         };
         let picked = unsafe {
@@ -6022,83 +6036,99 @@ impl App {
         *self.open_with.borrow_mut() = open_with.clone();
         let new_menu = self.new_menu_for(target);
         *self.new_menu.borrow_mut() = new_menu.clone();
+        let open_icon = self.open_icon(target, open_with.as_deref());
+        let glyph = MenuPicture::Glyph;
+        let mut menu_icons = MenuIcons {
+            size: self.icon_size(),
+            margin: self.px(MENU_ICON_MARGIN),
+            bitmaps: Vec::new(),
+        };
         let command = unsafe {
             let menu = CreatePopupMenu();
-            let add_terminal = || {
-                let text = w!("Open in T&erminal");
-                AppendMenuW(menu, MF_STRING, MENU_TERMINAL as usize, text);
-            };
+            let terminal = (w!("Open in T&erminal"), glyph(w!("\u{E756}")));
             if !matches!(target, Target::CurrentFolder) {
-                AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, w!("&Open"));
+                // Enter does nothing in the tree, where the selected folder is already open.
+                let text = if matches!(target, Target::Tree(_)) {
+                    w!("&Open")
+                } else {
+                    w!("&Open\tEnter")
+                };
+                let open_file = glyph(w!("\u{E8E5}"));
+                menu_icons.append(menu, MENU_OPEN, text, open_file, true);
+                if let Some(pixels) = open_icon {
+                    menu_icons.set(menu, 0, &pixels);
+                }
                 SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
                 if let Some(open_with) = &open_with {
                     open_with.add_to(menu, 1);
+                    // It adds nothing for some files.
+                    if GetMenuItemCount(menu) > 1 {
+                        menu_icons.add_unmarked(menu, 1, glyph(w!("\u{E7AC}")), true);
+                    }
                 }
                 if in_results {
                     let text = w!("Open file &location");
-                    AppendMenuW(menu, MF_STRING, MENU_LOCATION as usize, text);
+                    menu_icons.append(menu, MENU_LOCATION, text, glyph(w!("\u{E8DA}")), true);
                 }
                 if is_this_pc || is_folder {
-                    AppendMenuW(
-                        menu,
-                        MF_STRING,
-                        MENU_NEW_WINDOW as usize,
-                        w!("Open in new &window"),
-                    );
+                    let text = w!("Open in new &window");
+                    menu_icons.append(menu, MENU_NEW_WINDOW, text, glyph(w!("\u{E8A7}")), true);
                 }
                 if is_folder {
-                    add_terminal();
+                    menu_icons.append(menu, MENU_TERMINAL, terminal.0, terminal.1, true);
                 }
                 if let Some(choice) = &pin_choice {
-                    let text = match choice {
-                        PinChoice::Pin(_) => w!("Pin to &Quick access"),
-                        PinChoice::Unpin(_) => w!("Unpin from &Quick access"),
+                    let (text, picture) = match choice {
+                        PinChoice::Pin(_) => (w!("Pin to &Quick access"), w!("\u{E718}")),
+                        PinChoice::Unpin(_) => (w!("Unpin from &Quick access"), w!("\u{E77A}")),
                     };
-                    AppendMenuW(menu, MF_STRING, MENU_PIN as usize, text);
+                    menu_icons.append(menu, MENU_PIN, text, glyph(picture), true);
                 }
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             } else if is_folder {
-                add_terminal();
+                menu_icons.append(menu, MENU_TERMINAL, terminal.0, terminal.1, true);
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
             if self.can_delete(target) {
-                AppendMenuW(menu, MF_STRING, MENU_CUT as usize, w!("Cu&t\tCtrl+X"));
-                AppendMenuW(menu, MF_STRING, MENU_COPY as usize, w!("&Copy\tCtrl+C"));
+                let cut = glyph(w!("\u{E8C6}"));
+                menu_icons.append(menu, MENU_CUT, w!("Cu&t\tCtrl+X"), cut, true);
+                let copy = glyph(w!("\u{E8C8}"));
+                menu_icons.append(menu, MENU_COPY, w!("&Copy\tCtrl+C"), copy, true);
             }
             if !is_this_pc {
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    MENU_COPY_PATH as usize,
-                    w!("Copy &as path\tCtrl+Shift+C"),
-                );
+                let text = w!("Copy &as path\tCtrl+Shift+C");
+                let picture = MenuPicture::Drawn(&icons::COPY_PATH);
+                menu_icons.append(menu, MENU_COPY_PATH, text, picture, true);
             }
             if self.paste_destination(target).is_some() {
                 let can_paste = IsClipboardFormatAvailable(CF_HDROP as u32) != 0;
-                let flags = if can_paste {
-                    MF_STRING
-                } else {
-                    MF_STRING | MF_GRAYED
-                };
-                AppendMenuW(menu, flags, MENU_PASTE as usize, w!("&Paste\tCtrl+V"));
+                let paste = glyph(w!("\u{E77F}"));
+                menu_icons.append(menu, MENU_PASTE, w!("&Paste\tCtrl+V"), paste, can_paste);
             }
             if !is_this_pc {
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
             if self.can_delete(target) {
-                AppendMenuW(menu, MF_STRING, MENU_DELETE as usize, w!("&Delete"));
-                AppendMenuW(menu, MF_STRING, MENU_RENAME as usize, w!("Rena&me\tF2"));
+                let delete = glyph(w!("\u{E74D}"));
+                menu_icons.append(menu, MENU_DELETE, w!("&Delete\tDel"), delete, true);
+                let rename = glyph(w!("\u{E8AC}"));
+                menu_icons.append(menu, MENU_RENAME, w!("Rena&me\tF2"), rename, true);
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
             if let Some(last) = self.history.borrow().last_done() {
-                AppendMenuW(menu, MF_STRING, MENU_UNDO as usize, last.menu_text());
+                let undo = glyph(w!("\u{E7A7}"));
+                menu_icons.append(menu, MENU_UNDO, last.menu_text(), undo, true);
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
             if let Some(new_menu) = &new_menu {
-                new_menu.add_to(menu, GetMenuItemCount(menu) as u32);
+                let position = GetMenuItemCount(menu) as u32;
+                new_menu.add_to(menu, position);
+                // The toolbar's icon for it.
+                menu_icons.add_unmarked(menu, position, glyph(w!("\u{ECC8}")), true);
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
-            AppendMenuW(menu, MF_STRING, MENU_PROPERTIES as usize, w!("P&roperties"));
+            let text = w!("P&roperties\tAlt+Enter");
+            menu_icons.append(menu, MENU_PROPERTIES, text, glyph(w!("\u{E90F}")), true);
             let command = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -6152,6 +6182,88 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// The icon for Open on the right-click menu, as `icon_size` rows of pixels ready for a menu:
+    /// a file's is that of the app that opens it, and anything else has its own. None if the
+    /// file's type has no app.
+    fn open_icon(&self, target: Target, open_with: Option<&OpenWith>) -> Option<Vec<u32>> {
+        if let Target::Item(index) = target {
+            let (name, is_dir) = {
+                let entries = self.entries.borrow();
+                let entry = entries.get(index as usize)?;
+                (entry.file_name().to_string(), entry.is_dir)
+            };
+            if !is_dir {
+                // For a shortcut, `open_with` has the type of the file that it leads to.
+                let extension = match open_with {
+                    Some(open_with) => open_with.extension(),
+                    None => fs_model::dotted_extension(&name),
+                };
+                match open_with::opener(extension) {
+                    Opener::App(app) => {
+                        let icon = open_with::opener_icon(&app, self.icon_size())?;
+                        let pixels = self.menu_pixels(icon);
+                        unsafe { DeleteObject(icon) };
+                        return pixels;
+                    }
+                    Opener::Itself => {}
+                    Opener::None => return None,
+                }
+            }
+        }
+        let icon = match target {
+            Target::Item(index) => {
+                let (name, kind) = {
+                    let entries = self.entries.borrow();
+                    let entry = entries.get(index as usize)?;
+                    (entry.name.clone(), entry.kind as usize)
+                };
+                let (icon, own_icons) = {
+                    let kinds = self.kinds.borrow();
+                    (kinds[kind].icon, kinds[kind].own_icons)
+                };
+                let own = own_icons.then(|| self.file_icon(&name)).flatten();
+                own.unwrap_or(icon)
+            }
+            Target::Tree(item) => tree_icon(self.tree, item),
+            Target::Quick(index) => {
+                let mut item = tree_next(self.quick, TVGN_ROOT, 0);
+                while item != 0 && tree_item(self.quick, item).1 as usize != index {
+                    item = tree_next(self.quick, TVGN_NEXT, item);
+                }
+                tree_icon(self.quick, item)
+            }
+            Target::CurrentFolder => return None,
+        };
+        unsafe {
+            let icon = ImageList_GetIcon(self.row_icons.get(), icon, ILD_NORMAL);
+            let mut info: ICONINFO = std::mem::zeroed();
+            if icon.is_null() || GetIconInfo(icon, &mut info) == 0 {
+                return None;
+            }
+            let pixels = self.menu_pixels(info.hbmColor);
+            DeleteObject(info.hbmColor);
+            DeleteObject(info.hbmMask);
+            DestroyIcon(icon);
+            pixels
+        }
+    }
+
+    /// The middle of a bitmap, `icon_size` wide and tall, with its colours as menus want them.
+    fn menu_pixels(&self, bitmap: HBITMAP) -> Option<Vec<u32>> {
+        let mut info: BITMAP = unsafe { std::mem::zeroed() };
+        let mut pixels = unsafe {
+            GetObjectW(bitmap, size_of::<BITMAP>() as i32, (&raw mut info).cast());
+            let dc = GetDC(null_mut());
+            let pixels = bitmap_pixels(dc, bitmap, info.bmWidth, info.bmHeight.abs());
+            ReleaseDC(null_mut(), dc);
+            pixels
+        };
+        let (width, size) = (info.bmWidth as usize, self.icon_size() as usize);
+        // Not for a bitmap without any alpha, which would show as a black square.
+        (fs_model::premultiply(&mut pixels) && width > 0)
+            .then(|| fs_model::centre_square(&pixels, width, size))
     }
 
     /// "Open with" for the selected file. As in Explorer, there is none for a folder, or when
@@ -7761,6 +7873,9 @@ fn dpi(scale: f32) -> u32 {
 struct MenuIcons {
     /// Their height in pixels.
     size: i32,
+    /// Empty space above and below each, in pixels. Windows makes an item as tall as its icon
+    /// needs, so this sets the items further apart.
+    margin: i32,
     bitmaps: Vec<HBITMAP>,
 }
 
@@ -7808,6 +7923,23 @@ impl MenuIcons {
         self.set(menu, position, &pixels);
     }
 
+    /// Adds an item to the end of a menu, with an icon beside it.
+    fn append(
+        &mut self,
+        menu: HMENU,
+        command: i32,
+        text: PCWSTR,
+        picture: MenuPicture,
+        enabled: bool,
+    ) {
+        let flags = if enabled { MF_ENABLED } else { MF_GRAYED };
+        let position = unsafe {
+            AppendMenuW(menu, MF_STRING | flags, command as usize, text);
+            GetMenuItemCount(menu) - 1
+        };
+        self.add_unmarked(menu, position as u32, picture, enabled);
+    }
+
     /// Explorer's grey, and its blue, unless the menu's colours have been changed (by a high
     /// contrast theme, say) and they might not show up.
     fn colors() -> (COLORREF, COLORREF) {
@@ -7821,12 +7953,15 @@ impl MenuIcons {
 
     /// Gives an item a picture of `size` rows of pixels, from the top down.
     fn set(&mut self, menu: HMENU, position: u32, pixels: &[u32]) {
-        let (bitmap, bits) = create_bitmap(pixels.len() as i32 / self.size, self.size);
+        let width = pixels.len() as i32 / self.size;
+        let (bitmap, bits) = create_bitmap(width, self.size + 2 * self.margin);
         if bits.is_null() {
             return;
         }
         unsafe {
-            std::slice::from_raw_parts_mut(bits, pixels.len()).copy_from_slice(pixels);
+            // The rest of a new bitmap is see-through.
+            let start = bits.add((width * self.margin) as usize);
+            std::slice::from_raw_parts_mut(start, pixels.len()).copy_from_slice(pixels);
             let mut info: MENUITEMINFOW = std::mem::zeroed();
             info.cbSize = size_of::<MENUITEMINFOW>() as u32;
             info.fMask = MIIM_BITMAP;

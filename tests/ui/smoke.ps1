@@ -20,6 +20,7 @@ using Accessibility;
 // Something with a name that can be clicked: a row, a button or an item of a menu.
 public class Part {
     public string Name;
+    public string Shortcut;
     public int Left, Top, Width, Height;
 }
 
@@ -69,7 +70,9 @@ public static class Native {
                 part.Name = all.get_accName(child);
                 if (String.IsNullOrEmpty(part.Name)) continue;
                 // The shortcut comes after a tab.
-                part.Name = part.Name.Split('\t')[0];
+                string[] texts = part.Name.Split('\t');
+                part.Name = texts[0];
+                part.Shortcut = texts.Length > 1 ? texts[1] : "";
                 all.accLocation(out part.Left, out part.Top, out part.Width, out part.Height, child);
                 parts.Add(part);
             } catch (Exception) { }
@@ -124,6 +127,44 @@ public static class Native {
             return true;
         }, IntPtr.Zero);
         return parts.ToArray();
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct MENUITEMINFO {
+        public int Size, Mask, Type, State, Id;
+        public IntPtr Submenu, Checked, Unchecked, Data, Text;
+        public int Length;
+        public IntPtr Bitmap;
+    }
+    [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32.dll")]
+    static extern bool GetMenuItemInfoW(IntPtr menu, int item, bool byPosition, ref MENUITEMINFO info);
+
+    // How many items of the open menu have an icon, and how many don't, without the separators.
+    public static int[] MenuIcons() {
+        int with = 0, without = 0;
+        IntPtr window = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32768", null);
+        IntPtr menu = SendMessageW(window, 0x01E1 /* MN_GETHMENU */, IntPtr.Zero, IntPtr.Zero);
+        for (int i = 0; i < GetMenuItemCount(menu); i++) {
+            MENUITEMINFO info = new MENUITEMINFO();
+            info.Size = Marshal.SizeOf(info);
+            info.Mask = 0x100 | 0x80; // MIIM_FTYPE, MIIM_BITMAP
+            if (!GetMenuItemInfoW(menu, i, true, ref info)) { without++; continue; }
+            if ((info.Type & 0x800) != 0) continue; // MFT_SEPARATOR
+            if (info.Bitmap != IntPtr.Zero) with++; else without++;
+        }
+        return new int[] { with, without };
+    }
+
+    // The first row of the tree (the lower one) or of Quick access.
+    public static int[] FirstRow(IntPtr main, bool lower) {
+        RECT found = new RECT();
+        IntPtr tree = IntPtr.Zero;
+        while ((tree = FindWindowExW(main, tree, "SysTreeView32", null)) != IntPtr.Zero) {
+            RECT rect;
+            GetWindowRect(tree, out rect);
+            if (found.Bottom == 0 || (rect.Top > found.Top) == lower) found = rect;
+        }
+        return new int[] { found.Left + 60, found.Top + 12 };
     }
 
     // A place near the bottom right of the list, where a short folder has nothing.
@@ -239,6 +280,16 @@ function Click-Menu([string] $name) {
     }
     $item = Find-MenuItem $name
     Click-At ($item.Left + $item.Width / 2) ($item.Top + $item.Height / 2)
+}
+
+# Checks the right-click menu that is open, and takes its picture.
+function Check-MenuIcons([string] $what) {
+    Check "every item has an icon on the menu of $what" {
+        $with, $without = [Native]::MenuIcons()
+        $with -gt 0 -and $without -eq 0
+    }
+    Write-Host "      $(([Native]::MenuItems() | ForEach-Object { "$($_.Name) [$($_.Shortcut)]" }) -join ', ')"
+    Save-Screen "15-menu-of-$($what -replace '\W+', '-')"
 }
 
 function Group-By([string] $column) {
@@ -367,6 +418,41 @@ try {
         (Find-MenuItem 'Properties') -and -not ([Native]::MenuItems() | Where-Object Name -like 'Open with*')
     }
     Send-Keys '{ESC}'
+
+    # The icons and shortcuts of the right-click menus.
+    foreach ($name in 'one.txt', 'picture.png', 'tool.exe', 'Alpha') {
+        Click-Item $name -Right
+        Check-MenuIcons $name
+        if ($name -eq 'one.txt') {
+            Check 'the menu shows the shortcuts' {
+                $wanted = @{
+                    'Open' = 'Enter'; 'Copy as path' = 'Ctrl+Shift+C'; 'Delete' = 'Del'
+                    'Rename' = 'F2'; 'Properties' = 'Alt+Enter'
+                }
+                -not ($wanted.Keys | Where-Object { (Find-MenuItem $_).Shortcut -ne $wanted[$_] })
+            }
+        }
+        Send-Keys '{ESC}'
+    }
+    $x, $y = [Native]::EmptySpace($app.MainWindowHandle)
+    Click-At $x $y -Right
+    Check-MenuIcons 'empty space'
+    Send-Keys '{ESC}'
+    Send-Keys '%{UP}'
+    Send-Keys '%{UP}'
+    Check 'up to This PC' { $app.Refresh(); $app.MainWindowTitle -like 'This PC*' }
+    Click-Item ([Native]::Rows($app.MainWindowHandle)[0].Name) -Right
+    Check-MenuIcons 'a drive'
+    Send-Keys '{ESC}'
+    foreach ($place in 'This PC', 'Quick access') {
+        $x, $y = [Native]::FirstRow($app.MainWindowHandle, $place -eq 'This PC')
+        Click-At $x $y -Right
+        Check-MenuIcons $place
+        Send-Keys '{ESC}'
+    }
+    Send-Keys '%{LEFT}'
+    Send-Keys '%{LEFT}'
+    Check 'back in the folder' { Find-Item 'one.txt' }
 
     # Group by. The types are folder, program, picture and text document, which .log files are too.
     Group-By 'Type'

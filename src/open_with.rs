@@ -141,6 +141,11 @@ impl OpenWith {
         }
     }
 
+    /// The extension of the file, with the dot, or "" if it has none.
+    pub fn extension(&self) -> &str {
+        &self.extension
+    }
+
     /// Puts the item at `position` of a menu. It adds none for a file that can't be opened
     /// with another app, such as a program.
     pub fn add_to(&self, menu: HMENU, position: u32) {
@@ -363,6 +368,69 @@ fn shortcut_target(shortcut: &Path) -> Option<(Object, PathBuf)> {
         let path = PathBuf::from(String::from_utf16_lossy(&path[..len]));
         Some((data, path))
     }
+}
+
+/// What opens files of a type.
+pub enum Opener {
+    /// An app, by the names that the shell may have for it, best first.
+    App(Vec<String>),
+    /// Programs and scripts are run, and links lead elsewhere.
+    Itself,
+    None,
+}
+
+/// What opens files with an extension, given with its dot.
+pub fn opener(extension: &str) -> Opener {
+    // Windows opens links with a part of itself, whose icon would say nothing.
+    let is_link = |link: &&str| extension.eq_ignore_ascii_case(link);
+    if [".lnk", ".url", ".appref-ms"].iter().any(is_link) {
+        return Opener::Itself;
+    }
+    let mut names = Vec::new();
+    // Apps from the Store are known by their id, and others by their program.
+    if let Some(id) = association(extension, ASSOCSTR_APPID) {
+        names.push(format!("shell:AppsFolder\\{id}"));
+    }
+    if let Some(program) = association(extension, ASSOCSTR_EXECUTABLE) {
+        if program.starts_with("%1") {
+            return Opener::Itself;
+        }
+        names.push(program);
+    }
+    if names.is_empty() {
+        Opener::None
+    } else {
+        Opener::App(names)
+    }
+}
+
+/// The icon of an app from `opener`. The caller deletes it.
+pub fn opener_icon(names: &[String], size: i32) -> Option<HBITMAP> {
+    (names.iter()).find_map(|name| icon_of(name, size, SIIGBF_ICONONLY))
+}
+
+/// Something that Windows knows about the app that opens files with an extension, by default or
+/// by the user's choice.
+fn association(extension: &str, what: ASSOCSTR) -> Option<String> {
+    if extension.is_empty() {
+        return None;
+    }
+    // Without the flag, it would give the "How do you want to open this?" window.
+    let flags = ASSOCF_INIT_IGNOREUNKNOWN;
+    let mut text = [0u16; 1024];
+    let mut len = text.len() as u32;
+    let result = unsafe {
+        AssocQueryStringW(
+            flags,
+            what,
+            wide(extension).as_ptr(),
+            null(),
+            text.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    let len = text.iter().position(|&c| c == 0)?;
+    (result == S_OK && len > 0).then(|| String::from_utf16_lossy(&text[..len]))
 }
 
 /// The apps that Windows recommends for a type of file, as IAssocHandlers.
