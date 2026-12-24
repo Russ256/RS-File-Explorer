@@ -1031,6 +1031,13 @@ impl HiddenItems {
     }
 }
 
+/// The ticks to show for settings when other values take the place of those they started from.
+/// Those that were changed stay as picked. Each setting is a bit.
+pub fn switch_ticks(picked: isize, from: isize, to: isize) -> isize {
+    let changed = picked ^ from;
+    (to & !changed) | (picked & changed)
+}
+
 /// Whether an item with these Windows file attributes is hidden, and whether to list it.
 fn visibility(attributes: u32, hidden_items: HiddenItems) -> (bool, bool) {
     const HIDDEN: u32 = 0x2;
@@ -2596,6 +2603,15 @@ mod tests {
         assert_eq!(named("two", "README"), "two");
         // Not a file called ".txt".
         assert!(validate_name(&named(" ", "one.txt")).is_err());
+    }
+
+    #[test]
+    fn switching_settings_keeps_what_was_picked() {
+        // Nothing picked: the other values as they are.
+        assert_eq!(switch_ticks(0b0011, 0b0011, 0b0101), 0b0101);
+        // The first turned off and the last turned on, whatever the other values are.
+        assert_eq!(switch_ticks(0b1010, 0b0011, 0b0101), 0b1100);
+        assert_eq!(switch_ticks(0b1010, 0b0011, 0b1100), 0b1100);
     }
 
     #[test]

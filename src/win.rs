@@ -3699,10 +3699,10 @@ impl App {
 
     /// Applies and saves options picked in this window.
     fn change_options(&self, options: Options) {
-        let old = self.options.get().explorer;
+        let old = self.options.get();
         self.apply_options(options);
         // Both, even if the first fails.
-        if !(options.save() & options.explorer.save(old)) {
+        if !(options.save() & options.save_shared(old)) {
             unsafe {
                 MessageBoxW(
                     self.main,
@@ -3777,7 +3777,7 @@ impl App {
         self.select_quick_link();
         self.set_clicks();
         let (was, now) = (old.explorer, options.explorer);
-        self.pictures.set_icons_only(now.icons_only);
+        self.pictures.set_icons_only(now.icons_only, options.share);
         if was.compact != now.compact {
             self.close_filter();
             self.keep_place(|| {
@@ -8836,7 +8836,8 @@ pub fn run() {
         APP.with(|cell| {
             let _ = cell.set(app);
             let app = cell.get().expect("app was just set");
-            app.pictures.set_icons_only(options.explorer.icons_only);
+            app.pictures
+                .set_icons_only(options.explorer.icons_only, options.share);
             app.set_clicks();
             app.size_rows();
             app.add_this_pc();
