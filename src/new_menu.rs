@@ -11,13 +11,12 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, HRESULT};
 
-use crate::dnd::{IID_IUNKNOWN, method, release, same_guid, wide_path};
+use crate::com::{Com, IID_IUNKNOWN, create, from_wide, method, same_guid, wide_path};
 
 const CLSID_NEW_MENU: GUID = GUID::from_u128(0xd969a300_e7ff_11d0_a93b_00a0c90f2719);
 const IID_ISHELLEXTINIT: GUID = GUID::from_u128(0x000214e8_0000_0000_c000_000000000046);
@@ -35,35 +34,10 @@ const LAST: u32 = 2999;
 /// Told of a new item, and whether the user should be asked to name it.
 pub type NewItemHandler = fn(PathBuf, bool);
 
-/// A COM object, released when dropped.
-struct Object(*mut c_void);
-
-impl Object {
-    /// Another of the object's interfaces.
-    fn query(&self, iid: &GUID) -> Option<Object> {
-        let mut other = Object(null_mut());
-        unsafe {
-            let query: unsafe extern "system" fn(
-                *mut c_void,
-                *const GUID,
-                *mut *mut c_void,
-            ) -> HRESULT = method(self.0, 0);
-            query(self.0, iid, &mut other.0);
-        }
-        (!other.0.is_null()).then_some(other)
-    }
-}
-
-impl Drop for Object {
-    fn drop(&mut self) {
-        unsafe { release(self.0) };
-    }
-}
-
 /// The New menu for one folder. Must be kept until the menu it is on is closed and its
 /// command, if picked, has been run.
 pub struct NewMenu {
-    extension: Object,
+    extension: Com,
     /// The menu of things to make, once `add_to` has been called.
     submenu: Cell<HMENU>,
 }
@@ -72,18 +46,8 @@ impl NewMenu {
     /// None if Windows won't give it. `made` is called for each item that is made.
     pub fn new(folder: &Path, made: NewItemHandler) -> Option<NewMenu> {
         unsafe {
-            let mut extension = Object(null_mut());
-            CoCreateInstance(
-                &CLSID_NEW_MENU,
-                null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_ICONTEXTMENU3,
-                &mut extension.0,
-            );
-            if extension.0.is_null() {
-                return None;
-            }
-            let init = extension.query(&IID_ISHELLEXTINIT)?;
+            let extension = create(&CLSID_NEW_MENU, &IID_ICONTEXTMENU3).ok()?;
+            let init = extension.query(&IID_ISHELLEXTINIT).ok()?;
             let pidl = ILCreateFromPathW(wide_path(folder).as_ptr());
             if pidl.is_null() {
                 return None;
@@ -100,8 +64,8 @@ impl NewMenu {
             if !ready {
                 return None;
             }
-            let with_site = extension.query(&IID_IOBJECTWITHSITE)?;
-            let site = Object(Site::create(made).cast());
+            let with_site = extension.query(&IID_IOBJECTWITHSITE).ok()?;
+            let site = Com(Site::create(made).cast());
             // IObjectWithSite::SetSite, which takes its own reference.
             let set_site: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT =
                 method(with_site.0, 3);
@@ -359,8 +323,7 @@ unsafe extern "system" fn select_and_edit(
         if SHGetPathFromIDListW(item, path.as_mut_ptr()) == 0 {
             return E_FAIL;
         }
-        let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-        let path = PathBuf::from(String::from_utf16_lossy(&path[..len]));
+        let path = PathBuf::from(from_wide(&path));
         ((*Site::of_client(this)).made)(path, flags & NMCSAEI_EDIT != 0);
     }
     S_OK

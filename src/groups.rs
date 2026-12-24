@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::{GUID, HRESULT};
 
-use crate::dnd::{IID_IUNKNOWN, method, same_guid};
+use crate::com::{IID_IUNKNOWN, method, same_guid, wide};
 use crate::fs_model::{GroupColumns, GroupRun};
 
 /// Asks the list control for one of its interfaces.
@@ -236,7 +236,7 @@ impl Groups {
         *self.callback.runs.borrow_mut() = runs.clone();
         for (id, run) in runs.iter().enumerate() {
             // Drawn by the window, but this is what screen readers say.
-            let mut text: Vec<u16> = run.label.encode_utf16().chain(Some(0)).collect();
+            let mut text = wide(&run.label);
             let mut group: LVGROUP = unsafe { std::mem::zeroed() };
             group.cbSize = size_of::<LVGROUP>() as u32;
             group.mask = LVGF_HEADER | LVGF_GROUPID | LVGF_STATE | LVGF_ITEMS;

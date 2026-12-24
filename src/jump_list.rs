@@ -12,10 +12,9 @@ use windows_sys::Win32::Foundation::{E_FAIL, MAX_PATH, PROPERTYKEY};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::core::{GUID, HRESULT, PCWSTR, w};
 
-use crate::dnd::{method, wide_path};
+use crate::com::{Com, check, create, get, method, wide, wide_path};
 use crate::fs_model;
 use crate::quick::QuickLink;
-use crate::search::{Com, check, create, get};
 
 const IID_ICUSTOMDESTINATIONLIST: GUID = GUID::from_u128(0x6332debf_87b5_4670_90c0_5e57b408a49e);
 const IID_IOBJECTARRAY: GUID = GUID::from_u128(0x92ca9dcd_5622_4bba_a805_5e9f541bd8c9);
@@ -70,7 +69,7 @@ fn try_update(links: &[QuickLink]) -> Result<(), HRESULT> {
     let items = create(&EnumerableObjectCollection, &IID_IOBJECTCOLLECTION)?;
     let mut count = 0;
     for link in links {
-        let argument = wide(&fs_model::command_line_arg(&link.path));
+        let argument = wide(&fs_model::command_line_arg(&link.path.to_string_lossy()));
         if !removed.contains(&argument) {
             add(&items, &shell_link(&exe, link, &argument)?)?;
             count += 1;
@@ -118,12 +117,7 @@ fn shell_link(exe: &Path, link: &QuickLink, argument: &[u16]) -> Result<Com, HRE
             set_icon(item.0, file.as_ptr(), index);
         }
 
-        let query: unsafe extern "system" fn(
-            *mut c_void,
-            *const GUID,
-            *mut *mut c_void,
-        ) -> HRESULT = method(item.0, 0);
-        let properties = get(|out| query(item.0, &IID_IPROPERTYSTORE, out))?;
+        let properties = item.query(&IID_IPROPERTYSTORE)?;
         let name = wide(&link.name);
         let title = TextVariant {
             kind: VT_LPWSTR,
@@ -194,8 +188,4 @@ fn arguments(links: &Com) -> Vec<Vec<u16>> {
         }
     }
     found
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(Some(0)).collect()
 }

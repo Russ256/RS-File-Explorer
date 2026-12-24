@@ -1,12 +1,11 @@
 //! OLE drag and drop: the drop target that the tree and the list register, and the few COM
 //! calls needed to start a drag and to read the files being dropped.
 //!
-//! windows-sys has raw functions only, no COM interfaces, so the shell's objects are called
-//! through their vtables by hand, and the drop target builds its own vtable.
+//! The drop target builds its own vtable, as windows-sys has no COM interfaces (see `com.rs`).
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::*;
@@ -19,7 +18,8 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
 use windows_sys::core::{GUID, HRESULT};
 
-pub const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+use crate::com::{Com, IID_IUNKNOWN, get, method, release, same_guid, wide_path};
+
 const IID_IDROPTARGET: GUID = GUID::from_u128(0x00000122_0000_0000_c000_000000000046);
 pub const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
 const CLSID_DRAGDROPHELPER: GUID = GUID::from_u128(0x4657278a_411b_11d2_839a_00c04fd918d0);
@@ -31,24 +31,6 @@ const DSH_ALLOWDROPDESCRIPTIONTEXT: u32 = 0x1;
 /// Keys held during a drag, as OLE reports them.
 pub const MK_SHIFT: u32 = 0x4;
 pub const MK_CONTROL: u32 = 0x8;
-
-/// Reads entry `index` of a COM object's vtable as a function of type `F`.
-pub unsafe fn method<F: Copy>(object: *mut c_void, index: usize) -> F {
-    unsafe {
-        let vtable = *(object as *const *const usize);
-        std::mem::transmute_copy(&*vtable.add(index))
-    }
-}
-
-/// IUnknown::Release.
-pub unsafe fn release(object: *mut c_void) {
-    if !object.is_null() {
-        unsafe {
-            let f: unsafe extern "system" fn(*mut c_void) -> u32 = method(object, 2);
-            f(object);
-        }
-    }
-}
 
 fn hdrop_format() -> FORMATETC {
     FORMATETC {
@@ -100,57 +82,38 @@ pub unsafe fn dropped_files(data: *mut c_void) -> Vec<PathBuf> {
     }
 }
 
-pub fn wide_path(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().chain(Some(0)).collect()
-}
-
-/// The shell's own data object for some items in one folder: what Explorer puts on a drag,
-/// so other apps (Explorer, mail, editors) accept it. Null if a path can't be found.
-/// Release it with [`release`].
-pub fn data_object_for(paths: &[PathBuf]) -> *mut c_void {
-    let Some(folder) = paths.first().and_then(|p| p.parent()) else {
-        return null_mut();
-    };
-    let parse = |path: &Path| {
+/// The shell's own data object for some items, which can be in different folders: what Explorer
+/// puts on a drag, so other apps (Explorer, mail, editors) accept it. None if a path can't be
+/// found.
+pub fn data_object_for(paths: &[PathBuf]) -> Option<Com> {
+    let mut pidls: Vec<*const ITEMIDLIST> = Vec::new();
+    for path in paths {
         let mut pidl: *mut ITEMIDLIST = null_mut();
         let name = wide_path(path);
-        let ok = unsafe { SHParseDisplayName(name.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) };
-        (ok >= 0 && !pidl.is_null()).then_some(pidl)
-    };
-    let mut pidls = Vec::new();
-    let mut data: *mut c_void = null_mut();
-    if let Some(folder_pidl) = parse(folder) {
-        pidls.push(folder_pidl);
-        for path in paths {
-            match parse(path) {
-                Some(pidl) => pidls.push(pidl),
-                None => break,
-            }
+        unsafe { SHParseDisplayName(name.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) };
+        if pidl.is_null() {
+            break;
         }
-        if pidls.len() == paths.len() + 1 {
-            // Each item's last ID is its name relative to the folder.
-            let children: Vec<*const ITEMIDLIST> = pidls[1..]
-                .iter()
-                .map(|&p| unsafe { ILFindLastID(p) } as *const ITEMIDLIST)
-                .collect();
-            unsafe {
-                SHCreateDataObject(
-                    folder_pidl,
-                    children.len() as u32,
-                    children.as_ptr(),
-                    null_mut(),
-                    &IID_IDATAOBJECT,
-                    &mut data,
-                )
-            };
-        }
+        pidls.push(pidl);
     }
+    let data = (!paths.is_empty() && pidls.len() == paths.len()).then(|| unsafe {
+        let items =
+            get(|out| SHCreateShellItemArrayFromIDLists(pidls.len() as u32, pidls.as_ptr(), out))?;
+        // IShellItemArray::BindToHandler
+        let bind: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const GUID,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = method(items.0, 3);
+        get(|out| bind(items.0, null_mut(), &BHID_DataObject, &IID_IDATAOBJECT, out))
+    });
     // The data object keeps copies of the IDs.
     for pidl in pidls {
         unsafe { ILFree(pidl) };
     }
-    data
+    data?.ok()
 }
 
 /// Runs a drag of `data` until the mouse is released, showing the same picture as
@@ -456,10 +419,6 @@ static DROP_TARGET_VTABLE: DropTargetVtable = DropTargetVtable {
     drag_leave,
     drop: drop_files,
 };
-
-pub fn same_guid(a: &GUID, b: &GUID) -> bool {
-    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
-}
 
 unsafe extern "system" fn query_interface(
     this: *mut DropTarget,
