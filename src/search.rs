@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
 
 use crate::com::{Com, check, create, get, get_text, method, wide, wide_path};
-use crate::fs_model::{self, Entry};
+use crate::fs_model::{self, Entry, HiddenItems};
 
 /// The argument that makes the app search instead of opening a window. What to search for and
 /// the folder come after it.
@@ -69,7 +69,12 @@ pub struct Running {
 
 impl Running {
     /// Starts searching a folder, or every drive if its path is empty.
-    pub fn start(text: &str, folder: &Path, subfolders: bool, show_hidden: bool) -> Running {
+    pub fn start(
+        text: &str,
+        folder: &Path,
+        subfolders: bool,
+        hidden_items: HiddenItems,
+    ) -> Running {
         let news = Arc::new(Mutex::new(News::default()));
         let Some((process, input, output)) = start_process(text, folder, subfolders) else {
             lock(&news).end = Some(End::Failed(E_FAIL));
@@ -90,7 +95,7 @@ impl Running {
                 };
                 // The index can have items that are gone, and ones that aren't to be shown.
                 // Drives and the folder itself aren't in the folder.
-                let Some(entry) = fs_model::read_found(&path, show_hidden) else {
+                let Some(entry) = fs_model::read_found(&path, hidden_items) else {
                     continue;
                 };
                 if path == folder || fs_model::is_drive_root(&entry.name) {

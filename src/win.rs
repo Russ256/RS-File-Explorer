@@ -27,10 +27,13 @@ use windows_sys::Win32::Globalization::{
 };
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, GetDriveTypeW, GetLogicalDrives,
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
+    FILE_ATTRIBUTE_NORMAL, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
 };
+use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{HKEY, RRF_RT_ANY, RegCloseKey, RegGetValueW};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::{
@@ -56,7 +59,7 @@ use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
 use crate::new_menu::NewMenu;
 use crate::open_with::{self, OpenWith, Opener};
-use crate::options::{self, Options};
+use crate::options::{self, ExplorerSettings, Options, WM_OPTIONS_PICKED};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, QuickLink};
 use crate::recycle;
@@ -162,6 +165,8 @@ const OPENING_SIZE: (f32, f32) = (1100.0, 700.0);
 const TILE_WIDTH: f32 = 250.0;
 const TILE_HEIGHT: f32 = 62.0;
 const CONTENT_HEIGHT: f32 = 50.0;
+/// The drawing of one column of an item.
+const CDDS_SUBITEMPREPAINT: NMCUSTOMDRAW_DRAW_STAGE = CDDS_ITEMPREPAINT | CDDS_SUBITEM;
 /// Space for the arrow before a group's label.
 const GROUP_ARROW_SPACE: f32 = 21.0;
 /// How far in the items under a group's heading are, except in the details view.
@@ -305,6 +310,16 @@ struct Kind {
     /// Files of this type each have their own icon (programs, shortcuts, icon files), so
     /// the icon is looked up per file rather than taken from `icon`.
     own_icons: bool,
+    extension: ExtensionShown,
+}
+
+/// When the names of files of one type are shown with their extension.
+#[derive(Clone, Copy, PartialEq)]
+enum ExtensionShown {
+    Always,
+    /// Unless File Explorer's setting says to hide it.
+    Usually,
+    Never,
 }
 
 /// Extensions whose files carry their own icons, which Explorer shows per file.
@@ -790,7 +805,7 @@ impl App {
 
     /// The height of a row in the tree and the Quick access panel, in pixels.
     fn tree_row(&self) -> i32 {
-        self.px(if self.options.get().compact {
+        self.px(if self.options.get().explorer.compact {
             TREE_ROW_COMPACT
         } else {
             TREE_ROW
@@ -799,7 +814,7 @@ impl App {
 
     /// The height of a row in the list, in pixels, in the views with small icons.
     fn list_row(&self) -> i32 {
-        self.px(if self.options.get().compact {
+        self.px(if self.options.get().explorer.compact {
             LIST_ROW_COMPACT
         } else {
             LIST_ROW
@@ -920,7 +935,13 @@ impl App {
             SendMessageW(self.status, WM_SIZE, 0, 0);
             GetWindowRect(self.status, &mut status_rc);
         }
-        self.status_h.set(status_rc.bottom - status_rc.top);
+        let status_bar = self.options.get().explorer.status_bar;
+        unsafe { ShowWindow(self.status, if status_bar { SW_SHOWNA } else { SW_HIDE }) };
+        self.status_h.set(if status_bar {
+            status_rc.bottom - status_rc.top
+        } else {
+            0
+        });
         let bottom = self.panes_bottom();
         let split = self.split();
         unsafe {
@@ -1282,7 +1303,7 @@ impl App {
             &query.text,
             &folder,
             query.subfolders,
-            self.options.get().show_hidden,
+            self.options.get().explorer.hidden_items(),
         );
         self.set_search(Some(Search {
             query,
@@ -1390,8 +1411,8 @@ impl App {
         };
         let mut shown = self.entries.borrow().clone();
         shown.append(&mut self.filtered_out.borrow_mut());
-        let show_hidden = self.options.get().show_hidden;
-        let (found, gone) = fs_model::reread_found(shown, gone, changed, show_hidden);
+        let hidden_items = self.options.get().explorer.hidden_items();
+        let (found, gone) = fs_model::reread_found(shown, gone, changed, hidden_items);
         if let Some(search) = self.search.borrow_mut().as_mut() {
             search.gone = gone;
         }
@@ -1788,6 +1809,7 @@ impl App {
     fn sync_drives(&self) {
         let this_pc = self.this_pc();
         let mask = unsafe { GetLogicalDrives() };
+        let hide_empty = self.options.get().explorer.hide_empty_drives;
         // The drives in the tree are in order of their letters.
         let mut next = tree_next(self.tree, TVGN_CHILD, this_pc);
         let mut after = TVI_FIRST;
@@ -1798,14 +1820,14 @@ impl App {
                 item = next;
                 next = tree_next(self.tree, TVGN_NEXT, item);
             }
-            if mask & (1 << i) == 0 {
+            let root = format!("{}:\\", letter as char);
+            if mask & (1 << i) == 0 || hide_empty && is_empty_drive(&root) {
                 if item != 0 {
                     send(self.tree, TVM_DELETEITEM, 0, item);
                 }
                 continue;
             }
             // Uses the drive's real icon and label, e.g. "Local Disk (C:)".
-            let root = format!("{}:\\", letter as char);
             let info = shell_info(&wide(&root), 0, SHGFI_DISPLAYNAME | SHGFI_TYPENAME);
             let mut name = from_wide(&info.szDisplayName);
             if name.is_empty() {
@@ -1845,6 +1867,7 @@ impl App {
             system_icon: info.iIcon,
             type_name: from_wide(&info.szTypeName),
             own_icons: false,
+            extension: ExtensionShown::Always,
         };
         let mut kinds = self.kinds.borrow_mut();
         let mut kind_by_ext = self.kind_by_ext.borrow_mut();
@@ -2605,9 +2628,9 @@ impl App {
                 tick(options.navigation_pane),
             );
             AppendMenuW(show, MF_SEPARATOR, 0, null());
-            let compact = MF_STRING | ticked(options.compact);
+            let compact = MF_STRING | ticked(options.explorer.compact);
             AppendMenuW(show, compact, COMPACT, w!("&Compact view"));
-            menu_icons.add(show, 2, &icons::COMPACT, tick(options.compact));
+            menu_icons.add(show, 2, &icons::COMPACT, tick(options.explorer.compact));
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             // Show has no icon in Explorer either.
             AppendMenuW(menu, MF_POPUP, show as usize, w!("S&how"));
@@ -2618,7 +2641,7 @@ impl App {
             self.save_column_widths();
             let mut options = self.options.get();
             if picked == COMPACT {
-                options.compact = !options.compact;
+                options.explorer.compact = !options.explorer.compact;
             } else {
                 options.navigation_pane = !options.navigation_pane;
             }
@@ -2913,6 +2936,11 @@ impl App {
             system_icon: info.iIcon,
             type_name,
             own_icons,
+            extension: if entry.is_dir || key.is_empty() {
+                ExtensionShown::Always
+            } else {
+                extension_shown(&key)
+            },
         });
         let k = (kinds.len() - 1) as u32;
         self.kind_by_ext.borrow_mut().insert(key, k);
@@ -2933,7 +2961,11 @@ impl App {
         if path.as_os_str().is_empty() {
             return Ok(self.drive_entries());
         }
-        fs_model::read_folder(path, folders_only, self.options.get().show_hidden)
+        fs_model::read_folder(
+            path,
+            folders_only,
+            self.options.get().explorer.hidden_items(),
+        )
     }
 
     /// Gets a new reading of the folder being shown ready to show: looks up its items'
@@ -3537,16 +3569,12 @@ impl App {
 
     // ---- Options ----
 
-    /// Options, on the See more menu: shows the dialog, and applies and saves what was picked.
+    /// Options, on the See more menu: shows the dialog, which sends `WM_OPTIONS_PICKED` for
+    /// what is picked in it.
     fn show_options(&self) {
         let focus = unsafe { GetFocus() };
-        // The dialog hands back the other options as they were when it was opened.
-        self.save_column_widths();
-        let picked = options::show_dialog(self.main, self.options.get());
+        options::show_dialog(self.main, self.options.get());
         unsafe { SetFocus(focus) };
-        if let Some(picked) = picked {
-            self.change_options(picked);
-        }
     }
 
     /// About, on the See more menu: shows the app's version, which is `Cargo.toml`'s or, in a
@@ -3575,8 +3603,10 @@ impl App {
 
     /// Applies and saves options picked in this window.
     fn change_options(&self, options: Options) {
+        let old = self.options.get().explorer;
         self.apply_options(options);
-        if !options.save() {
+        // Both, even if the first fails.
+        if !(options.save() & options.explorer.save(old)) {
             unsafe {
                 MessageBoxW(
                     self.main,
@@ -3588,14 +3618,18 @@ impl App {
         }
     }
 
-    /// Another window saved the options: use them here too. Called when
+    /// Another window saved the options, or Explorer its settings: use them here too. Called when
     /// `TIMER_OPTIONS_CHANGED` goes off, which it does again if this returns early.
     fn load_options(&self) {
         if self.items_in_use() {
             return;
         }
         unsafe { KillTimer(self.main, TIMER_OPTIONS_CHANGED) };
-        self.apply_options(Options::load());
+        // Explorer keeps other things in the same place, so there may be nothing new.
+        let options = Options::load();
+        if options != self.options.get() {
+            self.apply_options(options);
+        }
     }
 
     /// Changes the options and brings both panes up to date, keeping the open branches, the
@@ -3619,7 +3653,9 @@ impl App {
             self.select_shown_folder();
         }
         self.select_quick_link();
-        if old.compact != options.compact {
+        let (was, now) = (old.explorer, options.explorer);
+        self.pictures.set_icons_only(now.icons_only);
+        if was.compact != now.compact {
             self.close_filter();
             self.keep_place(|| {
                 self.size_rows();
@@ -3648,7 +3684,32 @@ impl App {
         if !options.calendar && self.filters.borrow_mut().clear_days() {
             self.apply_filters();
         }
-        if old.show_hidden == options.show_hidden {
+        if was.status_bar != now.status_bar {
+            self.layout();
+        }
+        if was.full_path != now.full_path {
+            self.update_title();
+        }
+        let by_names = matches!(self.view.get(), View::List | View::SmallIcons);
+        if by_names && was.hide_extensions != now.hide_extensions {
+            // The columns are as wide as the names, which have changed.
+            self.keep_place(|| self.show_view());
+        }
+        let looks = |options: ExplorerSettings| {
+            (options.hide_extensions, options.icons_only, options.color)
+        };
+        if looks(was) != looks(now) {
+            unsafe { InvalidateRect(self.list, null(), 1) };
+        }
+        if was.hide_empty_drives != now.hide_empty_drives {
+            self.quiet_select.set(true);
+            self.sync_drives();
+            self.quiet_select.set(false);
+            if self.current.borrow().as_os_str().is_empty() && !self.searching() {
+                self.replace_entries(self.prepare_entries(self.drive_entries()));
+            }
+        }
+        if was.hidden_items() == now.hidden_items() {
             return;
         }
         // Removing the selected folder from the tree would select, and show, another one.
@@ -3830,6 +3891,9 @@ impl App {
         };
         let title = match &*self.search.borrow() {
             Some(Search { query, .. }) => format!("{} - Search Results in {name}", query.text),
+            None if self.options.get().explorer.full_path && !current.as_os_str().is_empty() => {
+                current.display().to_string()
+            }
             None => name.clone(),
         };
         let title = format!("{title} - RS File Explorer");
@@ -4605,8 +4669,33 @@ impl App {
         if fs_model::is_drive_root(&entry.name) {
             let item = self.find_tree_item(Path::new(&entry.name));
             tree_item(self.tree, item).0
+        } else if self.hides_extension(entry) {
+            fs_model::without_extension(entry).to_owned()
         } else {
             entry.file_name().to_owned()
+        }
+    }
+
+    /// Whether a file's name is shown without its extension.
+    fn hides_extension(&self, entry: &Entry) -> bool {
+        match self.kinds.borrow()[entry.kind as usize].extension {
+            ExtensionShown::Always => false,
+            ExtensionShown::Usually => self.options.get().explorer.hide_extensions,
+            ExtensionShown::Never => true,
+        }
+    }
+
+    /// The color for the name of a compressed or encrypted file, if it is to have one. They are
+    /// Explorer's.
+    fn name_color(&self, entry: &Entry) -> Option<COLORREF> {
+        const COMPRESSED: COLORREF = 0x00FF_0000; // blue
+        const ENCRYPTED: COLORREF = 0x000D_9213; // green
+        if !self.options.get().explorer.color {
+            None
+        } else if entry.attributes & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+            Some(ENCRYPTED)
+        } else {
+            (entry.attributes & FILE_ATTRIBUTE_COMPRESSED != 0).then_some(COMPRESSED)
         }
     }
 
@@ -4728,7 +4817,11 @@ impl App {
         let dc = draw.hdc;
         unsafe {
             let saved = SaveDC(dc);
-            let mut text_color = GetSysColor(COLOR_WINDOWTEXT);
+            let name_color = {
+                let entries = self.entries.borrow();
+                entries.get(index as usize).and_then(|e| self.name_color(e))
+            };
+            let mut text_color = name_color.unwrap_or(GetSysColor(COLOR_WINDOWTEXT));
             let mut faint_color = GetSysColor(COLOR_GRAYTEXT);
             if self.view.get() == View::Content {
                 // A line between the rows, as in Explorer.
@@ -4996,7 +5089,8 @@ impl App {
         }
     }
 
-    /// Double-click or Enter on an item: go into a folder, or open a file with its usual app.
+    /// Double-click or Enter on an item: go into a folder, or open it in a window of its own if
+    /// the options say so, or open a file with its usual app.
     fn activate(&self, index: i32) {
         let Some((name, is_dir)) = self
             .entries
@@ -5006,7 +5100,9 @@ impl App {
         else {
             return;
         };
-        if is_dir {
+        if is_dir && self.options.get().own_window {
+            self.open_in_new_window(Target::Item(index));
+        } else if is_dir {
             let path = self.current.borrow().join(&name);
             self.go_to(&path);
         } else {
@@ -6790,7 +6886,7 @@ impl App {
                 Some(0)
             }
             (ID_LIST, NM_CUSTOMDRAW) => {
-                let list_draw = unsafe { &*(hdr as *const NMLVCUSTOMDRAW) };
+                let list_draw = unsafe { &mut *(hdr as *mut NMLVCUSTOMDRAW) };
                 let draw = &list_draw.nmcd;
                 let view = self.view.get();
                 let index = draw.dwItemSpec as i32;
@@ -6811,18 +6907,43 @@ impl App {
                     }
                     return Some(CDRF_DODEFAULT as isize);
                 }
+                let pictures = view.picture_size().is_some();
+                let colors = self.options.get().explorer.color;
                 Some(match draw.dwDrawStage {
-                    CDDS_PREPAINT if self.groups.in_columns() => CDRF_NOTIFYPOSTPAINT,
+                    CDDS_PREPAINT if self.groups.in_columns() => {
+                        CDRF_NOTIFYPOSTPAINT | if colors { CDRF_NOTIFYITEMDRAW } else { 0 }
+                    }
                     CDDS_POSTPAINT if self.groups.in_columns() => {
                         self.paint_column_headings(draw.hdc);
                         CDRF_DODEFAULT
                     }
-                    CDDS_PREPAINT if view.picture_size().is_some() => CDRF_NOTIFYITEMDRAW,
+                    CDDS_PREPAINT if pictures || colors => CDRF_NOTIFYITEMDRAW,
                     CDDS_ITEMPREPAINT if matches!(view, View::Tiles | View::Content) => {
                         self.paint_item(draw);
                         CDRF_SKIPDEFAULT
                     }
-                    CDDS_ITEMPREPAINT => CDRF_NOTIFYPOSTPAINT,
+                    CDDS_ITEMPREPAINT => {
+                        let entries = self.entries.borrow();
+                        let entry = entries.get(index as usize);
+                        let color = entry.and_then(|entry| self.name_color(entry));
+                        if let Some(color) = color {
+                            list_draw.clrText = color;
+                        }
+                        if color.is_some() && view == View::Details {
+                            CDRF_NOTIFYSUBITEMDRAW
+                        } else if pictures {
+                            CDRF_NOTIFYPOSTPAINT
+                        } else {
+                            CDRF_DODEFAULT
+                        }
+                    }
+                    // Only the name has the color, which would go on to the other columns.
+                    CDDS_SUBITEMPREPAINT => {
+                        if list_draw.iSubItem != 0 {
+                            list_draw.clrText = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
+                        }
+                        CDRF_DODEFAULT
+                    }
                     CDDS_ITEMPOSTPAINT => {
                         self.paint_picture(draw.hdc, index, self.item_rect(index, LVIR_ICON));
                         CDRF_DODEFAULT
@@ -6901,17 +7022,18 @@ impl App {
                     return Some(1);
                 }
                 // Select the name without its extension, as Explorer does.
-                let stem = self
-                    .entries
-                    .borrow()
-                    .get(nm.item.iItem as usize)
-                    .map(|e| fs_model::name_stem_len(e.file_name(), e.is_dir));
+                let stem = self.entries.borrow().get(nm.item.iItem as usize).map(|e| {
+                    match self.hides_extension(e) {
+                        true => -1, // all of it
+                        false => fs_model::name_stem_len(e.file_name(), e.is_dir) as isize,
+                    }
+                });
                 let Some(stem) = stem else { return Some(1) };
                 let edit = send(self.list, LVM_GETEDITCONTROL, 0, 0) as HWND;
                 if !edit.is_null() {
                     // First, as the box scrolls to what is selected.
                     self.place_rename_box(edit, nm.item.iItem);
-                    send(edit, EM_SETSEL, 0, stem as isize);
+                    send(edit, EM_SETSEL, 0, stem);
                 }
                 Some(0)
             }
@@ -6919,12 +7041,14 @@ impl App {
                 let nm = unsafe { &*(hdr as *const NMLVDISPINFOW) };
                 if !nm.item.pszText.is_null() {
                     let typed = unsafe { from_wide_ptr(nm.item.pszText) };
-                    let entry = self
-                        .entries
-                        .borrow()
-                        .get(nm.item.iItem as usize)
-                        .map(|e| (e.name.clone(), e.is_dir));
-                    if let Some((name, is_dir)) = entry {
+                    let entry = self.entries.borrow().get(nm.item.iItem as usize).map(|e| {
+                        let typed = match self.hides_extension(e) {
+                            true => fs_model::with_hidden_extension(&typed, e),
+                            false => typed,
+                        };
+                        (e.name.clone(), typed, e.is_dir)
+                    });
+                    if let Some((name, typed, is_dir)) = entry {
                         let path = self.current.borrow().join(name);
                         self.rename(&path, &typed, is_dir);
                     }
@@ -6978,6 +7102,11 @@ impl App {
                 }
             }
             WM_NEW_ITEM => self.show_new_item(),
+            WM_OPTIONS_PICKED => {
+                // The other options are saved with them.
+                self.save_column_widths();
+                self.change_options(self.options.get().with_picked(wparam as isize, lparam));
+            }
             WM_UPDATE_STATUS => self.update_status(),
             WM_COLUMNS_DRAGGED => self.columns_dragged(),
             WM_FIT_CONTENT => self.fit_content(),
@@ -7919,15 +8048,76 @@ fn system_icons(size: u32) -> (HIMAGELIST, i32) {
     (icons as HIMAGELIST, w)
 }
 
+// windows-sys has these with a feature that isn't otherwise needed.
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+
 /// Whether Windows' Disk Cleanup and Optimize Drives work on a drive, given by its root. Neither
 /// does on network drives and discs, and Disk Cleanup doesn't on USB sticks and cards.
 fn drive_tools(root: &str) -> (bool, bool) {
-    // windows-sys has these with a feature that isn't otherwise needed.
-    const DRIVE_REMOVABLE: u32 = 2;
-    const DRIVE_FIXED: u32 = 3;
     let kind = unsafe { GetDriveTypeW(wide(root).as_ptr()) };
     let fixed = kind == DRIVE_FIXED;
     (fixed, fixed || kind == DRIVE_REMOVABLE)
+}
+
+/// Whether a drive, given by its root, is a card reader or the like with nothing in it. As in
+/// Explorer, one for discs isn't left out when it is empty.
+fn is_empty_drive(root: &str) -> bool {
+    let root = wide(root);
+    unsafe {
+        if GetDriveTypeW(root.as_ptr()) != DRIVE_REMOVABLE {
+            return false;
+        }
+        // Otherwise Windows may ask for a disk to be put in.
+        let mut mode = 0;
+        SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut mode);
+        let none = null_mut();
+        let read = GetVolumeInformationW(
+            root.as_ptr(),
+            none,
+            0,
+            none.cast(),
+            none.cast(),
+            none.cast(),
+            none,
+            0,
+        );
+        let error = GetLastError();
+        SetThreadErrorMode(mode, null_mut());
+        read == 0 && matches!(error, ERROR_NOT_READY | ERROR_NO_MEDIA_IN_DRIVE)
+    }
+}
+
+/// When Windows shows an extension, given without its dot. It is always shown for types
+/// that no app has registered, and for some, such as .dll, that say so themselves. Others, such
+/// as shortcuts, say that it never is.
+fn extension_shown(extension: &str) -> ExtensionShown {
+    let mut key: HKEY = null_mut();
+    unsafe {
+        let found = AssocQueryKeyW(
+            ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCKEY_CLASS,
+            wide(&format!(".{extension}")).as_ptr(),
+            null(),
+            &mut key,
+        );
+        if found < 0 || key.is_null() {
+            return ExtensionShown::Always;
+        }
+        let has = |name| {
+            let none = null_mut();
+            RegGetValueW(key, null(), name, RRF_RT_ANY, none, none.cast(), none) == ERROR_SUCCESS
+        };
+        let shown = if has(w!("NeverShowExt")) {
+            ExtensionShown::Never
+        } else if has(w!("AlwaysShowExt")) {
+            ExtensionShown::Always
+        } else {
+            ExtensionShown::Usually
+        };
+        RegCloseKey(key);
+        shown
+    }
 }
 
 /// The DPI that a scale stands for.
@@ -8406,6 +8596,7 @@ pub fn run() {
         APP.with(|cell| {
             let _ = cell.set(app);
             let app = cell.get().expect("app was just set");
+            app.pictures.set_icons_only(options.explorer.icons_only);
             app.size_rows();
             app.add_this_pc();
             app.update_buttons();
@@ -8448,6 +8639,7 @@ pub fn run() {
         }
 
         APP.with(|cell| cell.get().map(App::update_quick_access));
+        options::watch_explorer(main);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

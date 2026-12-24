@@ -30,10 +30,11 @@ The window fits itself to the scaling of the monitor it is on, and does so again
 moved to another or the scaling is changed. A new window is never larger than the screen.
 
 A status bar along the bottom shows how many items the folder holds and, as in Explorer, how
-many are selected, with their total size when only files are selected.
+many are selected, with their total size when only files are selected. It can be turned off in
+Options.
 
 The window title names the folder being shown, e.g. "Documents - RS File Explorer", or
-"Local Disk (C:) - RS File Explorer" for a drive.
+"Local Disk (C:) - RS File Explorer" for a drive. An option shows the full path instead.
 
 ## Using it
 
@@ -50,6 +51,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Open in a new window | Right-click a folder or drive (in the tree or the list) and pick Open in new window. The app can also be started with a folder to show, e.g. `rs-file-explorer.exe "D:\Photos"` |
 | Open a terminal in a folder | Right-click a folder or drive (in the tree, the list or Quick access), or empty space on the right for the folder being shown, and pick Open in Terminal. It opens Windows Terminal or, on a computer without it, Windows PowerShell |
 | Make a folder or file | Click New on the toolbar, or right-click empty space on the right and point at New, and pick Folder, Shortcut or a kind of file. The list is Windows' own, with the same kinds as in Explorer. Then type a name and press Enter. Ctrl+Shift+N makes a folder straight away. Undo sends a new folder or file, but not a shortcut, to the Recycle Bin |
+| Open every folder in its own window | Click ⋯ on the toolbar, pick Options and then, under Browse folders on the General tab, Open each folder in its own window. A folder or drive opened on the right (double-click, Enter or Open) then gets a new window. The tree, Quick access, the address bar and the arrows stay in the same one. File Explorer has this option too, with the same pictures beside it, but the two are separate |
 | Open a file | Double-click it, or press Enter; it opens in its usual app |
 | Open a file with another app | Right-click it and point at Open with: the submenu has the same apps as in Explorer, Search the Microsoft Store and Choose another app. A type that Windows knows no app for has only Open with..., which goes straight to the choice. As in Explorer, programs don't have it, a shortcut's is for the file it leads to, and it is for one file at a time |
 | Jump along the path | The address bar shows the path as parts, as in Explorer: click a drive or folder to go there, or the › after one to pick from its subfolders. A long path is shortened behind «, which lists the folders left out |
@@ -65,7 +67,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Close a search | Click the ✕ in the search box once it has finished or was stopped (or press Esc in the box), or Close search, which is on the toolbar while there are results, or the folder in the address bar or tree, or go back. Back also returns to the results after opening a folder from them, and to an earlier search after a new one |
 | Find where a search result is | Right-click it and pick Open file location: goes to its folder and selects it there |
 | Delete | Right-click and pick Delete, or press the Delete key. Items go to the Recycle Bin |
-| Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options |
+| Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options. The Folder Options box has General and View tabs, as in File Explorer. OK applies what was changed and closes the box, Apply leaves it open. Most of them are [shared with File Explorer](#settings-shared-with-file-explorer) |
 | See the app's version | Click ⋯ at the end of the toolbar and pick About |
 | Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
 | Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut |
@@ -84,10 +86,10 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Change the view | Click View on the toolbar and pick one; a dot marks the one in use. Or press Ctrl+Shift+1 to 8, in the order of the menu, or hold Ctrl and turn the mouse wheel over the contents. The views with big icons, tiles and content show thumbnails of photos and other files that have them. The view applies to every folder in the window, and new windows start with the one picked last. The column headings are only in the details view; in the others, sort with the toolbar, and filters stay on until you go to another folder |
 | Filter the contents | Point at a column heading, click the arrow at its right-hand end and tick what to show, as in Explorer: types, sizes, dates ("Last week"), first letters and so on, whichever the folder has. Ticks in one column add to each other, and filters on several columns combine. A ✓ marks a filtered column's heading. Esc, or a click elsewhere, closes the list. Untick everything to clear a filter; going to another folder, or hiding the column, clears it too |
 | Choose the columns | Right-click the column headings and tick the ones to show: Date modified, Type, Size, Date created, Date accessed, File extension and Attributes. Name is always shown, as in Explorer. Drag a heading to move its column. The choice, order and widths are remembered and apply to every folder and open window |
-| Show hidden files and folders | Click ⋯ on the toolbar, pick Options and tick Show hidden files and folders. Hidden items show with faded icons, as in Explorer |
+| Show hidden files and folders | Click ⋯ on the toolbar, pick Options and tick Show hidden files, folders, and drives. They show with faded icons. This is File Explorer's own setting, so it changes there too |
 | Filter by exact dates | Click ⋯ on the toolbar, pick Options and tick Show a calendar in the filters of date columns. Those filters then have a calendar above the choices: click a day, or drag across several, and untick the box above it to clear them. Off unless ticked, and remembered |
 | Show or hide the navigation pane | Click View on the toolbar, point at Show and click Navigation pane. Without it, the contents take up the whole width. It is shown unless unticked, and the choice is remembered and applies to every open window |
-| Fit more items in | Click View on the toolbar, point at Show and click Compact view. The rows in both panes are then closer together, by as much as in Explorer, in the details, list and small icons views. Off unless ticked, and the choice is remembered and applies to every open window |
+| Fit more items in | Click View on the toolbar, point at Show and click Compact view. The rows in both panes are then closer together, by as much as in Explorer, in the details, list and small icons views. Off unless ticked. This is File Explorer's own setting, so it changes there too |
 | Resize the panes | Drag the gap between them. New windows start with the position it was last dragged to |
 
 The folder being shown updates by itself when something outside the app changes it: files and
@@ -95,10 +97,29 @@ folders that are added, deleted, renamed or saved show up within about a second,
 the selection and scroll position. If the folder itself is deleted or renamed, the
 folder above it is shown. Some network drives don't report changes; use Refresh there.
 
-Hidden files and folders are left out unless they are turned on in Options. The choice is
-remembered (in the registry, under `HKEY_CURRENT_USER\Software\RS File Explorer`) and applies
-to every open window. Windows' own protected files, such as `desktop.ini` and `pagefile.sys`,
-are always left out, as they are in Explorer unless a separate setting is changed.
+## Settings shared with File Explorer
+
+The View tab of Options has the list Advanced settings, like the one in File Explorer. Nine of the
+settings on it are File Explorer's own, so a change made in either applies to both, straight away and
+in every open window (for the icons on the desktop, press F5 there):
+
+- **Always show icons, never thumbnails**, in the views with big pictures.
+- **Decrease space between items (compact view)**, which is also under View, Show.
+- **Display the full path in the title bar**, in place of the folder's name.
+- **Hide empty drives**, such as a card reader with no card in it. After
+  putting one in, press F5 to show the drive.
+- **Hide extensions for known file types**. Windows has this on until it is turned off. The types
+  are those Windows says; some, such as `.dll`, always show their extension, and shortcuts never
+  do. Renaming a file whose extension is hidden keeps the extension.
+- **Hide protected operating system files**, such as `desktop.ini` and `pagefile.sys`. Turning it off
+  shows them only while hidden files are shown too.
+- **Show encrypted or compressed NTFS files in color**: encrypted ones in green, compressed ones in
+  blue.
+- **Show hidden files, folders, and drives**, with faded icons.
+- **Show status bar**.
+
+The app's other options are its own, kept in the registry under
+`HKEY_CURRENT_USER\Software\RS File Explorer`.
 
 ## Low memory by design
 
