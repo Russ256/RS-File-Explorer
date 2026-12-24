@@ -1227,6 +1227,7 @@ try {
         Point-Item 'events.log'
         Save-Screen "19-pointed-at-in-$($view[1])"
     }
+    Send-Keys '{HOME}' # Zulu may be out of sight
     Point-Item 'Zulu'
     Send-Keys '{F2}'
     Send-Keys 'Zulu 2{ENTER}'
