@@ -105,3 +105,13 @@ The program is at `target\release\rs-file-explorer.exe`. Run it straight away wi
 Run the tests with `cargo test`.
 
 The app icon is `assets/icon.ico`, drawn by `assets/make_icon.py` (needs Pillow).
+
+## Releasing
+
+On GitHub, open the Actions tab, pick Release, click Run workflow and type the new version, such
+as `0.2.0`. GitHub then tests and builds `main` on Windows, and publishes
+`rs-file-explorer.exe` on the Releases page, tagged `v0.2.0`, with a list of the pull requests
+merged since the last release.
+
+The version in `Cargo.toml` is only for builds made by hand: the workflow uses the one typed in,
+and doesn't change the file.
