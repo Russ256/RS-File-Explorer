@@ -1162,7 +1162,7 @@ try {
     Check 'File Explorer keeps its own choice' {
         "$explorers" -eq "$((Get-ItemProperty "$explorerKey\CabinetState").Settings)"
     }
-    Click-Item 'one.txt'
+    Click-Item 'page.html' # not the selected one, which a click would start naming
     Send-Keys '{HOME}' # the list may be scrolled down
     Click-Item 'Alpha'
     Send-Keys '{ENTER}'
