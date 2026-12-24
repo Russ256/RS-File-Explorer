@@ -23,7 +23,7 @@ On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **sk
 
 ```
 rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu
-cargo clippy --target x86_64-pc-windows-msvc            # needs no Windows linker
+cargo clippy --target x86_64-pc-windows-msvc            # needs llvm-rc (package llvm), but no Windows linker
 cargo build --release --target x86_64-pc-windows-gnu    # needs gcc-mingw-w64-x86-64; makes a runnable .exe
 ```
 

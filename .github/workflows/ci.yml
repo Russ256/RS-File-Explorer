@@ -23,8 +23,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Get the Windows target
-        run: rustup target add x86_64-pc-windows-msvc
+      # build.rs compiles the Windows resources with llvm-rc.
+      - name: Get what Clippy needs for Windows
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          sudo apt-get update -qq
+          sudo apt-get install -qq --no-install-recommends llvm
 
       - name: Formatting
         run: cargo fmt --check
