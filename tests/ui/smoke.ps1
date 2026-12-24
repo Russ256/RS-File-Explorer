@@ -364,6 +364,8 @@ function Set-Setting([string] $name, $value, [string] $key = 'Advanced') {
     if ($null -eq $value) {
         Remove-ItemProperty "$explorerKey\$key" $name -ErrorAction SilentlyContinue
     } else {
+        # A new user doesn't have them all yet.
+        if (-not (Test-Path "$explorerKey\$key")) { New-Item "$explorerKey\$key" | Out-Null }
         Set-ItemProperty "$explorerKey\$key" $name $value -Type DWord
     }
 }
@@ -456,7 +458,7 @@ $before = @{}
 foreach ($name in $settings) { $before[$name] = Get-Setting $name }
 $fullPathBefore = Get-Setting 'FullPath' 'CabinetState'
 foreach ($name in $settings) { Set-Setting $name $null }
-Set-Setting 'FullPath' 0 'CabinetState'
+Set-Setting 'FullPath' $null 'CabinetState'
 Set-Setting 'HideFileExt' 0
 
 $app = $null

@@ -7,8 +7,9 @@ use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, REG_BINARY, REG_DWORD, REG_NOTIFY_CHANGE_LAST_SET,
-    REG_QWORD, REG_ROUTINE_FLAGS, REG_VALUE_TYPE, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
-    RRF_RT_REG_QWORD, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegSetKeyValueW,
+    REG_OPTION_NON_VOLATILE, REG_QWORD, REG_ROUTINE_FLAGS, REG_VALUE_TYPE, RRF_RT_REG_BINARY,
+    RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RegCreateKeyExW, RegGetValueW, RegNotifyChangeKeyValue,
+    RegSetKeyValueW,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
 use windows_sys::Win32::UI::Controls::*;
@@ -221,8 +222,20 @@ pub fn watch_explorer(window: HWND) {
             RegNotifyChangeKeyValue(key, 0, REG_NOTIFY_CHANGE_LAST_SET, event, 1) == ERROR_SUCCESS
         };
         for name in [ADVANCED, CABINET] {
+            // Made if it isn't there, as it may not be until Folder Options is first used.
             let mut key: HKEY = null_mut();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, name, 0, KEY_NOTIFY, &mut key) != ERROR_SUCCESS {
+            let opened = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                name,
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_NOTIFY,
+                null(),
+                &mut key,
+                null_mut(),
+            );
+            if opened != ERROR_SUCCESS {
                 continue;
             }
             let event = CreateEventW(null(), 0, 0, null());
