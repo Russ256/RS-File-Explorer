@@ -12,14 +12,30 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Accessibility
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using Accessibility;
 
+// Something with a name that can be clicked: a row, a button or an item of a menu.
+public class Part {
+    public string Name;
+    public int Left, Top, Width, Height;
+}
+
 public static class Native {
+    delegate bool EnumProc(IntPtr window, IntPtr data);
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc each, IntPtr data);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out RECT rect);
+    [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetClassNameW(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string kind, string title);
     [DllImport("oleacc.dll")]
@@ -43,34 +59,73 @@ public static class Native {
         return all.ToString();
     }
 
-    // The middle of the start of a row in the list, or null if it isn't there.
-    public static int[] FindRow(IntPtr window, string name) {
-        return FindIn(FindWindowExW(window, IntPtr.Zero, "SysListView32", null), name);
-    }
-
-    // The middle of a toolbar button, or null if it isn't there.
-    public static int[] FindButton(IntPtr window, string name) {
-        IntPtr bar = IntPtr.Zero;
-        while ((bar = FindWindowExW(window, bar, "ToolbarWindow32", null)) != IntPtr.Zero) {
-            int[] place = FindIn(bar, name);
-            if (place != null) return place;
-        }
-        return null;
-    }
-
-    static int[] FindIn(IntPtr control, string name) {
+    static void AddParts(IntPtr window, List<Part> parts) {
         Guid kind = typeof(IAccessible).GUID;
-        IAccessible rows;
-        if (AccessibleObjectFromWindow(control, 0xFFFFFFFC, ref kind, out rows) != 0) return null;
-        for (int row = 1; row <= rows.accChildCount; row++) {
-            string found;
-            try { found = rows.get_accName(row); } catch (Exception) { continue; }
-            if (found != name) continue;
+        IAccessible all;
+        if (AccessibleObjectFromWindow(window, 0xFFFFFFFC, ref kind, out all) != 0) return;
+        for (int child = 1; child <= all.accChildCount; child++) {
+            try {
+                Part part = new Part();
+                part.Name = all.get_accName(child);
+                if (String.IsNullOrEmpty(part.Name)) continue;
+                // The shortcut comes after a tab.
+                part.Name = part.Name.Split('\t')[0];
+                all.accLocation(out part.Left, out part.Top, out part.Width, out part.Height, child);
+                parts.Add(part);
+            } catch (Exception) { }
+        }
+    }
+
+    static IntPtr List(IntPtr main) {
+        return FindWindowExW(main, IntPtr.Zero, "SysListView32", null);
+    }
+
+    public static Part[] Rows(IntPtr main) {
+        List<Part> parts = new List<Part>();
+        AddParts(List(main), parts);
+        return parts.ToArray();
+    }
+
+    // The middle of a button of the lower toolbar, counted from 1 with the separators, or null.
+    public static int[] Button(IntPtr main, int place) {
+        IntPtr bar = IntPtr.Zero;
+        while ((bar = FindWindowExW(main, bar, "ToolbarWindow32", null)) != IntPtr.Zero) {
+            Guid kind = typeof(IAccessible).GUID;
+            IAccessible all;
+            if (AccessibleObjectFromWindow(bar, 0xFFFFFFFC, ref kind, out all) != 0) continue;
+            // The upper one, with Back and Forward, has only a few.
+            if (all.accChildCount < 10) continue;
             int left, top, width, height;
-            rows.accLocation(out left, out top, out width, out height, row);
-            return new int[] { left + Math.Min(40, width / 2), top + height / 2 };
+            all.accLocation(out left, out top, out width, out height, place);
+            return new int[] { left + width / 2, top + height / 2 };
         }
         return null;
+    }
+
+    // The items of the menus that are open, submenus too.
+    public static Part[] MenuItems() {
+        List<Part> parts = new List<Part>();
+        EnumWindows(delegate(IntPtr window, IntPtr data) {
+            StringBuilder name = new StringBuilder(32);
+            GetClassNameW(window, name, name.Capacity);
+            if (name.ToString() == "#32768" && IsWindowVisible(window)) AddParts(window, parts);
+            return true;
+        }, IntPtr.Zero);
+        return parts.ToArray();
+    }
+
+    // A place near the bottom right of the list, where a short folder has nothing.
+    public static int[] EmptySpace(IntPtr main) {
+        RECT rect;
+        GetWindowRect(List(main), out rect);
+        return new int[] { rect.Right - 150, rect.Bottom - 60 };
+    }
+
+    // How many groups the list shows, or 0 if it isn't grouped.
+    public static int Groups(IntPtr main) {
+        IntPtr list = List(main);
+        if (SendMessageW(list, 0x1000 + 175, IntPtr.Zero, IntPtr.Zero) == IntPtr.Zero) return 0; // LVM_ISGROUPVIEWENABLED
+        return (int)SendMessageW(list, 0x1000 + 152, IntPtr.Zero, IntPtr.Zero); // LVM_GETGROUPCOUNT
     }
 }
 '@
@@ -125,33 +180,53 @@ function Check([string] $what, [scriptblock] $condition) {
 }
 
 function Find-Item([string] $name) {
-    [Native]::FindRow($app.MainWindowHandle, $name)
+    [Native]::Rows($app.MainWindowHandle) | Where-Object Name -eq $name | Select-Object -First 1
 }
 
-function Click-At([int] $x, [int] $y) {
+function Click-At([int] $x, [int] $y, [switch] $Right) {
+    $down, $up = if ($Right) { 8, 16 } else { 2, 4 }
     [Native]::SetCursorPos($x, $y) | Out-Null
-    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-    [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 100
+    [Native]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+    [Native]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 700
 }
 
-function Click-Item([string] $name) {
+function Click-Item([string] $name, [switch] $Right) {
     if (-not (Wait-For { Find-Item $name })) {
         Save-Screen 'missing-row'
         throw "$name is not in the list"
     }
-    $x, $y = Find-Item $name
+    $row = Find-Item $name
+    Click-At ($row.Left + 40) ($row.Top + $row.Height / 2) -Right:$Right
+}
+
+# The app draws the words on these buttons itself, so they are found by their place.
+$places = @{ 'New' = 1; 'Sort' = 9; 'View' = 10; 'See more' = 12 }
+function Click-Button([string] $name) {
+    $x, $y = [Native]::Button($app.MainWindowHandle, $places[$name])
     Click-At $x $y
 }
 
-# Clicks See more, whose text is the icon font's three dots.
-function Click-SeeMore {
-    $place = [Native]::FindButton($app.MainWindowHandle, [string][char]0xE712)
-    if (-not $place) {
-        Save-Screen 'missing-see-more'
-        throw 'See more is not on the toolbar'
+# A submenu comes before the menu it is on, which can have an item of the same name.
+function Find-MenuItem([string] $name) {
+    [Native]::MenuItems() | Where-Object Name -eq $name | Select-Object -First 1
+}
+
+# Clicks an item of an open menu, or opens its submenu.
+function Click-Menu([string] $name) {
+    if (-not (Wait-For { Find-MenuItem $name } 4)) {
+        Save-Screen 'missing-menu-item'
+        throw "No $name on the menu, only: $([Native]::MenuItems().Name -join ', ')"
     }
-    Click-At $place[0] $place[1]
+    $item = Find-MenuItem $name
+    Click-At ($item.Left + $item.Width / 2) ($item.Top + $item.Height / 2)
+}
+
+function Group-By([string] $column) {
+    Click-Button 'Sort'
+    Click-Menu 'Group by'
+    Click-Menu $column
 }
 
 function Send-Keys([string] $keys) {
@@ -181,7 +256,7 @@ try {
     Start-Sleep 2
     Save-Screen '1-start'
 
-    Click-SeeMore
+    Click-Button 'See more'
     Save-Screen 'about-menu'
     Send-Keys 'b'
     $version = (Get-Item $Exe).VersionInfo.ProductVersion
@@ -228,7 +303,74 @@ try {
     Save-Screen '4-large-icons'
     Send-Keys '^+6'
 
-    # Alpha is still selected, and another click on its name would rename it.
+    # New, from the toolbar, the keyboard and the right-click menu.
+    Click-Button 'New'
+    Save-Screen '6-new-menu'
+    Click-Menu 'Folder'
+    Check 'New makes a folder' { Test-Path "$folder\New folder" }
+    Send-Keys 'Made{ENTER}'
+    Check 'New lets it be named' { (Test-Path "$folder\Made") -and -not (Test-Path "$folder\New folder") }
+    Send-Keys '^z'
+    Send-Keys '^z'
+    Check 'undo New' { -not (Test-Path "$folder\Made") -and -not (Test-Path "$folder\New folder") }
+    Send-Keys '^+n'
+    Check 'Ctrl+Shift+N makes a folder' { Test-Path "$folder\New folder" }
+    Send-Keys 'Zulu{ENTER}'
+    $x, $y = [Native]::EmptySpace($app.MainWindowHandle)
+    Click-At $x $y -Right
+    Click-Menu 'New'
+    Click-Menu 'Text Document'
+    Check 'New makes a text document' { Test-Path "$folder\New Text Document.txt" }
+    Send-Keys 'notes{ENTER}'
+    Check 'the document keeps its extension' { Test-Path "$folder\notes.txt" }
+
+    # Open with. A .log file's submenu is made by the app, a .txt file's by Windows.
+    Set-Content "$folder\events.log" 'log'
+    Set-Content "$folder\tool.exe" ''
+    # They move the rows below them, so wait before clicking any.
+    Check 'the new files are listed' { (Find-Item 'events.log') -and (Find-Item 'tool.exe') }
+    foreach ($name in 'one.txt', 'events.log') {
+        Click-Item $name -Right
+        Click-Menu 'Open with'
+        Check "Open with for $name" { (Find-MenuItem 'Choose another app') -and (Find-MenuItem 'Notepad') }
+        Write-Host "      $([Native]::MenuItems().Name -join ', ')"
+        Save-Screen "7-open-with-$name"
+        Click-Menu 'Notepad'
+        Check "Open with opens $name in Notepad" {
+            Get-Process notepad -ErrorAction SilentlyContinue | Where-Object MainWindowTitle -like "*$name*"
+        }
+        Get-Process notepad -ErrorAction SilentlyContinue |
+            Where-Object MainWindowTitle -like "*$name*" | Stop-Process
+        [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+        Start-Sleep -Milliseconds 500
+    }
+    Click-Item 'tool.exe' -Right
+    Check 'programs have no Open with' {
+        (Find-MenuItem 'Properties') -and -not ([Native]::MenuItems() | Where-Object Name -like 'Open with*')
+    }
+    Send-Keys '{ESC}'
+
+    # Group by. The types are folder, program, picture and text document, which .log files are too.
+    Group-By 'Type'
+    Check 'Group by Type makes 4 groups' { [Native]::Groups($app.MainWindowHandle) -eq 4 }
+    Check 'the rows are in the order of their groups' {
+        $names = [Native]::Rows($app.MainWindowHandle).Name
+        $picture = [array]::IndexOf($names, 'picture.png')
+        $picture -ge 0 -and $picture -lt [array]::IndexOf($names, 'one.txt')
+    }
+    Save-Screen '8-group-by-type'
+    Send-Keys '^+5'
+    Start-Sleep 1
+    Save-Screen '9-group-by-in-list-view'
+    Send-Keys '^+6'
+    Group-By '(None)'
+    Check 'Group by (None) takes the groups away' {
+        $names = [Native]::Rows($app.MainWindowHandle).Name
+        [Native]::Groups($app.MainWindowHandle) -eq 0 -and
+            [array]::IndexOf($names, 'one.txt') -lt [array]::IndexOf($names, 'picture.png')
+    }
+
+    Click-Item 'Alpha'
     Send-Keys '{ENTER}'
     Check 'open a folder' { Find-Item 'Inner' }
     Save-Screen '5-inner-folder'
