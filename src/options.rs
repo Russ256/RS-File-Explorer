@@ -100,6 +100,7 @@ const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
 const COLUMNS: PCWSTR = w!("ColumnOrder");
 const WIDTHS: PCWSTR = w!("ColumnWidths");
 const VIEW: PCWSTR = w!("View");
+const HOME_CONTENT: PCWSTR = w!("HomeContent");
 const SEARCH: PCWSTR = w!("SearchOptions");
 const SPLITTER: PCWSTR = w!("SplitterPosition");
 
@@ -425,6 +426,16 @@ pub fn load_view() -> View {
 pub fn save_view(view: View) {
     // Not worth a message if it can't be saved: it still applies to this window.
     write(VIEW, REG_DWORD, &(view as u32).to_le_bytes());
+}
+
+/// Whether the Home page was last seen in the content view, and not in tiles.
+pub fn load_home_content() -> bool {
+    read(HOME_CONTENT, RRF_RT_REG_DWORD).is_some_and(|value| u32::from_le_bytes(value) != 0)
+}
+
+pub fn save_home_content(content: bool) {
+    // As in `save_view`.
+    write(HOME_CONTENT, REG_DWORD, &u32::from(content).to_le_bytes());
 }
 
 /// What was last picked from Search options in any window. Read for each search, so the other

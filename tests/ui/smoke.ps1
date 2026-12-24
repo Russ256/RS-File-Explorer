@@ -1608,6 +1608,9 @@ try {
         $row.Top -gt $y -and $row.Top -lt $y + 200
     }
     Click-Button 'View'
+    Check 'Home has two views' {
+        (Find-MenuItem 'Tiles') -and (Find-MenuItem 'Content') -and -not (Find-MenuItem 'Details')
+    }
     Save-Screen '20-home-view-menu'
     Send-Keys '{ESC}'
     Save-Screen '20-home-from-large-icons'
@@ -1616,6 +1619,30 @@ try {
     Save-Screen '20-folder-with-its-view'
     Send-Keys '^+6'
     Send-Keys '%{LEFT}'
+    # The folders are beside each other in tiles, and under each other in content.
+    function Test-Rows {
+        $tiles = @([Native]::Tiles($app.MainWindowHandle))
+        $tiles.Count -gt 3 -and @($tiles.Left | Sort-Object -Unique).Count -eq 1
+    }
+    Click-Button 'View'
+    Click-Menu 'Content'
+    Check 'Home in the content view has rows' { Test-Rows }
+    Start-Sleep 1
+    Save-Screen '20-home-content'
+    $rows = [Native]::Tiles($app.MainWindowHandle)
+    Write-Host "      $(($rows | ForEach-Object { "$($_.Name) $($_.Left),$($_.Top) $($_.Width)x$($_.Height)" }) -join '; ')"
+    Click-Tile 'Pictures'
+    Start-Sleep 1
+    Save-Screen '20-home-content-selected'
+    Leave-Tile
+    Send-Keys '{DOWN}{UP}{ENTER}'
+    Check 'a row opens its folder' { $app.Refresh(); $app.MainWindowTitle -like '*Pictures - *' }
+    Send-Keys '%{LEFT}'
+    Check 'Home is still in the content view' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' -and (Test-Rows) }
+    Send-Keys '^+7'
+    Check 'and goes back to tiles' { [Native]::Tiles($app.MainWindowHandle) -and -not (Test-Rows) }
+    Start-Sleep 1
+    Save-Screen '20-home-tiles-again'
     Send-Keys '^f'
     Send-Keys 'zzznone{ENTER}'
     Check 'a search on Home is of This PC' {
@@ -1635,7 +1662,9 @@ try {
         [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
         Start-Sleep 1
     }
+    Send-Keys '^+8'
     Check-Start 'Home'
+    Send-Keys '^+7'
     Open-Options 'General'
     Send-Keys '%o'
     Send-Keys 't'

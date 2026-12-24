@@ -1079,6 +1079,12 @@ fn filetimes(meta: &fs::Metadata) -> [u64; 3] {
     })
 }
 
+/// When an item was last accessed, as a FILETIME, or 0.
+#[cfg(windows)]
+pub fn accessed(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |meta| filetimes(&meta)[2])
+}
+
 /// Makes the entry of an item from what the disk says of it, or None if it isn't to be listed.
 fn read_entry(
     name: String,

@@ -513,6 +513,11 @@ struct App {
     tiles: HWND,
     /// An image list with no images, for the size of the tiles.
     tile_size: Cell<HIMAGELIST>,
+    /// How far apart they are, across and down.
+    tile_box: Cell<(i32, i32)>,
+    /// Whether the Home page is in the content view, where the tiles are rows. Its other view is
+    /// tiles.
+    home_content: Cell<bool>,
     /// The recent files, the latest first, named by their full paths as search results are.
     recent: RefCell<Vec<Entry>>,
     /// Whether they have been read yet.
@@ -920,19 +925,45 @@ impl App {
             send(tree, TVM_SETINDENT, size as usize + 3, 0);
         }
         send(self.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, icons);
-        let (w, h) = (self.px(HOME_TILE.0), self.px(HOME_TILE.1));
-        let gap = self.px(4.0);
-        let tile = unsafe { ImageList_Create(w - gap, h - gap, ILC_COLOR, 0, 1) };
+        self.size_tiles();
+        let old = self.row_icons.replace(icons);
+        if old != 0 {
+            unsafe { ImageList_Destroy(old) };
+        }
+    }
+
+    /// How far apart the tiles of the Home page are, across and down. In the content view they
+    /// are rows, as wide as there is room for, also when there is a scroll bar.
+    fn tile_spacing(&self, width: i32) -> (i32, i32) {
+        if self.home_content.get() {
+            let scroll_bar = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi(self.scale.get())) };
+            ((width - scroll_bar).max(self.px(100.0)), self.list_row())
+        } else {
+            (self.px(HOME_TILE.0), self.px(HOME_TILE.1))
+        }
+    }
+
+    /// Tells the list of tiles how big they are, if the Home page is shown and that changed.
+    fn size_tiles(&self) {
+        let Some(place) = self.home_parts().map(|parts| parts.tiles) else {
+            return;
+        };
+        let (w, h) = self.tile_spacing(place.right - place.left);
+        if self.tile_box.replace((w, h)) == (w, h) {
+            return;
+        }
+        // The list adds a little to an item's height.
+        let gap = self.px(if self.home_content.get() { 2.0 } else { 4.0 });
+        let tile = unsafe { ImageList_Create(w - self.px(4.0), h - gap, ILC_COLOR, 0, 1) };
         send(self.tiles, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, tile);
         send(self.tiles, LVM_SETICONSPACING, 0, (h << 16 | w) as isize);
         let old = self.tile_size.replace(tile);
         if old != 0 {
             unsafe { ImageList_Destroy(old) };
         }
-        let old = self.row_icons.replace(icons);
-        if old != 0 {
-            unsafe { ImageList_Destroy(old) };
-        }
+        // Has it place them again.
+        let count = self.quick_links.borrow().len();
+        send(self.tiles, LVM_SETITEMCOUNT, count, 0);
     }
 
     /// Changes the size of everything in the window, because it moved to a monitor with
@@ -1081,6 +1112,7 @@ impl App {
                     },
                 ),
             };
+            self.size_tiles();
             for (pane, place) in [(self.tiles, tiles), (self.list, list)] {
                 let shown = place.bottom > place.top || home.is_none() && pane == self.list;
                 if !shown && GetFocus() == pane {
@@ -2820,28 +2852,29 @@ impl App {
         const NAVIGATION_PANE: usize = 100;
         const COMPACT: usize = 101;
         // Finishes a name being typed, as changing the view moves the items.
-        unsafe { SetFocus(self.list) };
+        if !self.at_home() || !self.home_closed.get()[1] {
+            unsafe { SetFocus(self.list) };
+        }
         let options = self.options.get();
+        let shown = self.shown_view();
         let mut menu_icons = MenuIcons::new(self.icon_size());
         let picked = unsafe {
             let menu = CreatePopupMenu();
-            for (view, position) in View::ALL.into_iter().zip(0..) {
-                // The Home page has only one, as in Explorer.
-                let grey = if self.at_home() { MF_GRAYED } else { 0 };
+            // The Home page has only two, as in Explorer.
+            let home = [View::Tiles, View::Content];
+            let views = View::ALL.into_iter();
+            let views = views.filter(|view| !self.at_home() || home.contains(view));
+            for (view, position) in views.zip(0..) {
                 let text = wide(view.title());
-                AppendMenuW(menu, MF_STRING | grey, view as usize, text.as_ptr());
-                let mark = if view == self.view.get() {
-                    Mark::Dot
-                } else {
-                    Mark::None
-                };
+                AppendMenuW(menu, MF_STRING, view as usize, text.as_ptr());
+                let mark = if view == shown { Mark::Dot } else { Mark::None };
                 menu_icons.add(menu, position, &icons::for_view(view), mark);
             }
             CheckMenuRadioItem(
                 menu,
                 View::ALL[0] as u32,
                 View::ALL.len() as u32,
-                self.view.get() as u32,
+                shown as u32,
                 MF_BYCOMMAND,
             );
             let show = CreatePopupMenu();
@@ -3606,12 +3639,16 @@ impl App {
         }
         unsafe { KillTimer(self.main, TIMER_QUICK_LINKS) };
         let found = quick::take();
-        if let Some(links) = found.links
-            && *self.quick_links.borrow() != links
-        {
-            *self.quick_links.borrow_mut() = links;
-            self.fill_quick_panel();
-            self.fill_tiles();
+        if let Some(links) = found.links {
+            let old = self.quick_links.replace(links);
+            let same = quick::keep_dates(&mut self.quick_links.borrow_mut(), &old);
+            if same {
+                // Only their dates can have changed.
+                unsafe { InvalidateRect(self.tiles, null(), 0) };
+            } else {
+                self.fill_quick_panel();
+                self.fill_tiles();
+            }
         }
         if let Some(recent) = found.recent {
             *self.recent.borrow_mut() = recent.clone();
@@ -3901,6 +3938,16 @@ impl App {
         fs_model::is_home(&self.current.borrow())
     }
 
+    /// The view that the View menu has as the one in use. On the Home page that is about the Quick
+    /// access folders: `view` is the recent files', which always look the same.
+    fn shown_view(&self) -> View {
+        match (self.at_home(), self.home_content.get()) {
+            (false, _) => self.view.get(),
+            (true, false) => View::Tiles,
+            (true, true) => View::Content,
+        }
+    }
+
     /// Gives the contents pane the parts of the Home page, or of a folder again.
     fn set_up_page(&self, home: bool) {
         // Emptied in the old view. A list that is scrolled down in a view with icons can stay so
@@ -3951,7 +3998,7 @@ impl App {
             index,
             &mut rect as *mut _ as isize,
         );
-        rect.right = rect.left + self.px(HOME_TILE.0) - self.px(4.0);
+        rect.right = rect.left + self.tile_box.get().0 - self.px(4.0);
         rect
     }
 
@@ -3976,7 +4023,7 @@ impl App {
             bottom: (top + height).min(end.max(top)),
         };
         let inner = left + self.px(HOME_INDENT);
-        let (tile, row) = (self.px(HOME_TILE.0), self.px(HOME_TILE.1));
+        let (tile, row) = self.tile_spacing(client.right - inner);
         let [tiles_closed, recent_closed] = self.home_closed.get();
         let rows = match self.quick_links.borrow().len() {
             _ if tiles_closed => 0,
@@ -4076,7 +4123,12 @@ impl App {
         let in_use = unsafe { GetFocus() } == self.tiles;
         let dc = draw.hdc;
         let fonts = self.fonts.get();
-        let size = self.px(HOME_TILE_ICON);
+        let content = self.home_content.get();
+        let size = if content {
+            self.icon_size()
+        } else {
+            self.px(HOME_TILE_ICON)
+        };
         let top = (bounds.top + bounds.bottom - size) / 2;
         let left = bounds.left + self.px(ITEM_PAD);
         let icon = RECT {
@@ -4102,6 +4154,35 @@ impl App {
                 fonts.text
             };
             let color = |normal| GetSysColor(if plain { COLOR_HIGHLIGHTTEXT } else { normal });
+            let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+            if content {
+                // In line with the columns of the recent files, and without a pin.
+                let mut date = [0u16; 80];
+                write_filetime(date.as_mut_ptr(), date.len() as i32, link.accessed);
+                let [name, accessed, _] = self.recent_widths();
+                let pad = self.px(6.0);
+                SetTextColor(dc, color(COLOR_WINDOWTEXT));
+                for (font, text, left, right) in [
+                    (name_font, &link.name, icon.right + self.px(1.0), name),
+                    (fonts.text, &from_wide(&date), name + pad, name + accessed),
+                    (
+                        fonts.text,
+                        &link.location,
+                        name + accessed + pad,
+                        bounds.right,
+                    ),
+                ] {
+                    let mut place = RECT {
+                        left,
+                        right: right - pad,
+                        ..bounds
+                    };
+                    SelectObject(dc, font);
+                    DrawTextW(dc, wide(text).as_ptr(), -1, &mut place, format);
+                }
+                RestoreDC(dc, saved);
+                return;
+            }
             let mut line = RECT {
                 left: icon.right + self.px(ITEM_PAD),
                 top: (bounds.top + bounds.bottom - 3 * fonts.text_h) / 2,
@@ -4109,7 +4190,6 @@ impl App {
                 bottom: 0,
             };
             line.bottom = line.top + fonts.text_h;
-            let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
             for (font, color, text) in [
                 (name_font, color(COLOR_WINDOWTEXT), &link.name),
                 (fonts.text, color(COLOR_GRAYTEXT), &link.location),
@@ -4132,16 +4212,25 @@ impl App {
         }
     }
 
+    /// How wide the columns of the recent files are: the name, the date and where each is.
+    fn recent_widths(&self) -> [i32; 3] {
+        // The list isn't resized while it is closed.
+        let closed = self.home_closed.get()[1];
+        let list = if closed { self.tiles } else { self.list };
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(list, &mut client) };
+        let least = self.px(100.0);
+        let date = self.px(150.0);
+        let name = ((client.right - date) / 2).max(least);
+        [name, date, (client.right - date - name).max(least)]
+    }
+
     /// Makes the columns of the recent files as wide as the list together.
     fn fit_recent(&self) {
         if !self.at_home() {
             return;
         }
-        let mut client: RECT = unsafe { std::mem::zeroed() };
-        unsafe { GetClientRect(self.list, &mut client) };
-        let date = self.px(150.0);
-        let name = ((client.right - date) / 2).max(self.px(100.0));
-        let place = (client.right - date - name).max(self.px(100.0));
+        let [name, date, place] = self.recent_widths();
         // By the columns' indexes in the control.
         for (index, column) in self.columns().by_index().enumerate() {
             let width = match column {
@@ -4957,7 +5046,16 @@ impl App {
 
     /// Changes how the contents pane shows its items, and remembers it for new windows.
     fn set_view(&self, view: View) {
-        if view == self.view.get() || self.at_home() {
+        if view == self.shown_view() {
+            return;
+        }
+        if self.at_home() {
+            if matches!(view, View::Tiles | View::Content) {
+                self.home_content.set(view == View::Content);
+                self.layout();
+                unsafe { InvalidateRect(self.tiles, null(), 1) };
+                options::save_home_content(view == View::Content);
+            }
             return;
         }
         self.close_filter();
@@ -5652,7 +5750,7 @@ impl App {
         let turned = self.wheel.get() + turn;
         self.wheel.set(turned % STEP);
         if turned.abs() >= STEP && !self.items_in_use() {
-            self.set_view(self.view.get().zoomed(turned > 0));
+            self.set_view(self.shown_view().zoomed(turned > 0));
         }
     }
 
@@ -9480,6 +9578,8 @@ pub fn run() {
             quick_links: RefCell::new(Vec::new()),
             tiles,
             tile_size: Cell::new(0),
+            tile_box: Cell::new((0, 0)),
+            home_content: Cell::new(options::load_home_content()),
             recent: RefCell::new(Vec::new()),
             recent_read: Cell::new(false),
             home_closed: Cell::new([false; 2]),

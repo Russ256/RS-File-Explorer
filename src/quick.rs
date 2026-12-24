@@ -61,6 +61,8 @@ pub struct QuickLink {
     pub pinned: bool,
     /// Where it is, in Explorer's words: "Stored locally", say.
     pub location: String,
+    /// When the folder was last used, as a FILETIME. 0 if it isn't known, or not yet.
+    pub accessed: u64,
 }
 
 /// An IShellItem2.
@@ -266,6 +268,7 @@ fn read() -> (Vec<QuickLink>, Vec<(String, u64)>) {
                     .text(SIGDN_NORMALDISPLAY)
                     .unwrap_or_else(|| path.clone()),
                 icon: item.icon(&path),
+                accessed: 0,
                 path: PathBuf::from(path),
             });
         } else if item.group() == Some(RECENT) && !recent.iter().any(|(other, _)| *other == path) {
@@ -320,7 +323,13 @@ pub fn start_reading(window: HWND, message: u32) {
             }
         };
         give(&|found| found.links = Some(links.clone()));
-        // Those on a network can take long. Windows also lists files that have been deleted.
+        // Those on a network can take long, and so can looking at the folders on the disk. The
+        // shell has no dates for these.
+        for link in &mut links {
+            link.accessed = fs_model::accessed(&link.path);
+        }
+        give(&|found| found.links = Some(links.clone()));
+        // Windows also lists files that have been deleted.
         let files = recent.into_iter().filter_map(|(path, accessed)| {
             let file = fs_model::read_found(Path::new(&path), HiddenItems::All)?;
             // The disk's own date is often not kept up to date.
@@ -338,6 +347,24 @@ pub fn start_reading(window: HWND, message: u32) {
         drop(updating);
         unsafe { CoUninitialize() };
     });
+}
+
+/// Gives links that were only just read the dates that the ones before had, until their own are
+/// known. Returns whether they are the same apart from that.
+pub fn keep_dates(links: &mut [QuickLink], old: &[QuickLink]) -> bool {
+    let mut same = links.len() == old.len();
+    for (index, link) in links.iter_mut().enumerate() {
+        let before = old.iter().find(|before| before.path == link.path);
+        if let Some(before) = before.filter(|_| link.accessed == 0) {
+            link.accessed = before.accessed;
+        }
+        let as_now = |before: &QuickLink| QuickLink {
+            accessed: link.accessed,
+            ..before.clone()
+        };
+        same &= old.get(index).map(as_now).as_ref() == Some(link);
+    }
+    same
 }
 
 pub fn take() -> Found {
