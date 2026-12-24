@@ -2615,6 +2615,8 @@ impl App {
         let runs = self.group_runs(&entries);
         *self.entries.borrow_mut() = entries;
         self.fit_names();
+        // The control can work out how far it can scroll in any of what follows.
+        self.groups.lift(true);
         send(self.list, WM_SETREDRAW, 0, 0);
         self.groups.show(runs, true);
         self.groups
@@ -2657,6 +2659,7 @@ impl App {
             }
         }
         send(self.list, WM_SETREDRAW, 1, 0);
+        self.groups.lift(false);
         unsafe { InvalidateRect(self.list, null(), 1) };
         self.update_status();
     }
