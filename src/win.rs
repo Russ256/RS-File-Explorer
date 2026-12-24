@@ -156,7 +156,7 @@ const GROUP_ARROW: f32 = 10.5;
 /// each column they are, and how far from the left and top of its group a heading's text has
 /// its space.
 const COLUMNS_TOP: f32 = 30.0;
-const COLUMN_INDENT: f32 = 46.0;
+const COLUMN_INDENT: f32 = 45.0;
 const COLUMN_HEADING_LEFT: f32 = 6.0;
 const COLUMN_HEADING_TOP: f32 = 3.0;
 /// The dark blue of Explorer's group headings.
@@ -3890,7 +3890,7 @@ impl App {
             item: self.name_width.get(),
             row: self.list_row(),
             indent: if headings { self.px(COLUMN_INDENT) } else { 0 },
-            column_gap: 0,
+            column_gap: self.px(10.0),
             group_gap: self.px(1.0),
             left: if headings { self.px(GROUP_INDENT) } else { 0 },
             top: if headings { self.px(COLUMNS_TOP) } else { 0 },
@@ -3989,7 +3989,9 @@ impl App {
             .map(|entry| text_width(self.fonts.get().text, wide(&self.label(entry)).as_ptr()))
             .max()
             .unwrap_or_default();
-        let width = widest.min(self.px(NAME_LIMIT)) + self.px(40.0);
+        // The icon and some space. Groups in columns are closer together, as in Explorer.
+        let rest = if self.groups.in_columns() { 24.0 } else { 40.0 };
+        let width = widest.min(self.px(NAME_LIMIT)) + self.px(rest);
         if self.name_width.replace(width) == width {
             return;
         }
@@ -6342,17 +6344,32 @@ unsafe extern "system" fn list_proc(
             let groups = &cell.get()?.groups;
             (msg == WM_WINDOWPOSCHANGED && groups.in_columns()).then(|| groups.scrolled())
         });
-        if msg == WM_SIZE {
+        // Those in which the control can work out how far it can scroll.
+        let lifted = matches!(
+            msg,
+            WM_SIZE | WM_WINDOWPOSCHANGED | WM_SETREDRAW | LVM_SCROLL
+        );
+        if lifted {
             lift(true);
         }
+        // It can draw in the middle of those, and has to draw the items where they are.
+        let lifts = APP.with(|cell| {
+            let app = cell.get()?;
+            (msg == WM_PAINT).then(|| app.groups.set_lifts(0))
+        });
         let result = DefSubclassProc(list, msg, wparam, lparam);
+        if let Some(lifts) = lifts {
+            APP.with(|cell| cell.get().map(|app| app.groups.set_lifts(lifts)));
+        }
+        if lifted {
+            lift(false);
+        }
         // The control can scroll to the end when it gets narrower.
         if let Some(left) = scrolled {
             APP.with(|cell| cell.get().map(|app| app.groups.scroll_across(left)));
         }
         // Also sent when a scroll bar comes or goes.
         if msg == WM_SIZE {
-            lift(false);
             APP.with(|cell| {
                 if let Some(app) = cell.get() {
                     app.fit_content();

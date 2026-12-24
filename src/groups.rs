@@ -120,6 +120,11 @@ impl Groups {
         });
     }
 
+    /// Sets how many times `lift` was started and not stopped, and returns how many it was.
+    pub fn set_lifts(&self, lifts: u32) -> u32 {
+        self.callback.lifts.replace(lifts)
+    }
+
     /// Tells the control how many items there are.
     pub fn set_count(&self, count: usize, flags: u32) {
         self.lift(true);
@@ -195,8 +200,16 @@ impl Groups {
 
     /// Scrolls the list to be that far to the right, or as near as it can be.
     pub fn scroll_across(&self, left: i32) {
-        let distance = left - self.scrolled();
-        self.send(LVM_SCROLL, distance as usize, 0);
+        // The control says this while its size changes and it hasn't worked out where it is.
+        // Scrolling from there takes it to the end, so it takes a second go.
+        const UNKNOWN: i32 = i32::MAX;
+        for _ in 0..2 {
+            let distance = left.wrapping_sub(self.scrolled());
+            if left == UNKNOWN || distance == 0 {
+                return;
+            }
+            self.send(LVM_SCROLL, distance as usize, 0);
+        }
     }
 
     /// How far the list is scrolled, in the views with icons.
