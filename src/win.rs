@@ -165,6 +165,8 @@ const OPENING_SIZE: (f32, f32) = (1100.0, 700.0);
 const TILE_WIDTH: f32 = 250.0;
 const TILE_HEIGHT: f32 = 62.0;
 const CONTENT_HEIGHT: f32 = 50.0;
+/// The drawing of one column of an item.
+const CDDS_SUBITEMPREPAINT: NMCUSTOMDRAW_DRAW_STAGE = CDDS_ITEMPREPAINT | CDDS_SUBITEM;
 /// Space for the arrow before a group's label.
 const GROUP_ARROW_SPACE: f32 = 21.0;
 /// How far in the items under a group's heading are, except in the details view.
@@ -6920,14 +6922,24 @@ impl App {
                     CDDS_ITEMPREPAINT => {
                         let entries = self.entries.borrow();
                         let entry = entries.get(index as usize);
-                        if let Some(color) = entry.and_then(|entry| self.name_color(entry)) {
+                        let color = entry.and_then(|entry| self.name_color(entry));
+                        if let Some(color) = color {
                             list_draw.clrText = color;
                         }
-                        if pictures {
+                        if color.is_some() && view == View::Details {
+                            CDRF_NOTIFYSUBITEMDRAW
+                        } else if pictures {
                             CDRF_NOTIFYPOSTPAINT
                         } else {
                             CDRF_DODEFAULT
                         }
+                    }
+                    // Only the name has the color, which would go on to the other columns.
+                    CDDS_SUBITEMPREPAINT => {
+                        if list_draw.iSubItem != 0 {
+                            list_draw.clrText = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
+                        }
+                        CDRF_DODEFAULT
                     }
                     CDDS_ITEMPOSTPAINT => {
                         self.paint_picture(draw.hdc, index, self.item_rect(index, LVIR_ICON));

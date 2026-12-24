@@ -1081,7 +1081,7 @@ try {
     Click-Options 'Show status bar'
     Check 'and undoing the change greys it again' { [Native]::OptionButton('A&pply')[2] -eq 0 }
     Click-Options 'Show status bar'
-    $x, $y = [Native]::OptionButton('A&pply')
+    $x, $y, $null = [Native]::OptionButton('A&pply')
     Click-At $x $y
     Check 'Apply applies the change with the dialog open' {
         -not [Native]::HasStatusBar($app.MainWindowHandle) -and (Get-Setting 'ShowStatusBar') -eq 0 -and
