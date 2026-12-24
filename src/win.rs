@@ -2926,6 +2926,8 @@ impl App {
             self.reload_branch(item);
         }
         if !self.searching() {
+            // The tree has gone elsewhere if this was Linux and its last distribution is gone.
+            let path = self.current.borrow().clone();
             self.show_folder(path);
         }
     }

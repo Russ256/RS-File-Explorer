@@ -741,7 +741,7 @@ try {
     Start-Sleep 1
     Save-Screen '20-linux-large-icons'
     Send-Keys '^+6'
-    if (wsl.exe --list --quiet 2>$null | Where-Object { ($_ -replace "`0") -eq 'rsfe-linux' }) {
+    if (Get-ChildItem $linuxKey | Where-Object { $_.GetValue('DistributionName') -eq 'rsfe-linux' }) {
         Click-InTree 'Linux'
         Send-Keys '{RIGHT}'
         Click-InTree 'rsfe-linux'
