@@ -93,10 +93,9 @@ const TIMER_SEARCH: usize = 7;
 /// How long to wait after a change before updating, in ms, so a burst (many files being
 /// copied in, say) is one update. Folders that are slow to read are left longer.
 const FOLDER_CHANGED_DELAY: u32 = 250;
-/// Any part of an item: its icon, its name or its state image.
 /// Makes the list ask again what to say when it is empty. windows-sys doesn't have it.
 const LVM_RESETEMPTYTEXT: u32 = LVM_FIRST + 84;
-
+/// Any part of an item: its icon, its name or its state image.
 const LVHT_ONITEM: u32 = LVHT_ONITEMICON | LVHT_ONITEMLABEL | LVHT_ONITEMSTATEICON;
 
 /// Heights of a row in the left-hand pane and in the list, at 100% scaling, as Explorer has
@@ -1200,8 +1199,11 @@ impl App {
     /// Searches the folder being shown and everything in it, and shows what is found instead of
     /// what the folder holds.
     fn start_search(&self, text: String) {
-        if !self.searching() && !self.moving_through_history.get() {
-            self.back.borrow_mut().push(self.place());
+        let previous = self.place();
+        // Searching for the same again isn't somewhere new.
+        let is_new = previous.search.as_ref() != Some(&text);
+        if is_new && !self.moving_through_history.get() {
+            self.back.borrow_mut().push(previous);
             self.forward.borrow_mut().clear();
         }
         self.clear_filters();
@@ -1298,22 +1300,18 @@ impl App {
     }
 
     /// Looks at the search results on the disk again: what was changed is updated, what is gone
-    /// is taken out, and what came back is put back. Doesn't look for new ones.
-    fn refresh_results(&self) {
-        let mut all = match self.search.borrow_mut().as_mut() {
+    /// is taken out, and what came back is put back. Doesn't look for new ones. As there
+    /// can be very many results, only looks in `changed`, the folders that had items added,
+    /// changed or taken away.
+    fn refresh_results(&self, changed: &[PathBuf]) {
+        let gone = match self.search.borrow_mut().as_mut() {
             Some(search) => std::mem::take(&mut search.gone),
             None => return,
         };
-        all.extend(self.entries.borrow().iter().cloned());
-        all.append(&mut self.filtered_out.borrow_mut());
+        let mut shown = self.entries.borrow().clone();
+        shown.append(&mut self.filtered_out.borrow_mut());
         let show_hidden = self.options.get().show_hidden;
-        let (mut found, mut gone) = (Vec::new(), Vec::new());
-        for entry in all {
-            match fs_model::read_found(Path::new(&entry.name), show_hidden) {
-                Some(entry) => found.push(entry),
-                None => gone.push(entry),
-            }
-        }
+        let (found, gone) = fs_model::reread_found(shown, gone, changed, show_hidden);
         if let Some(search) = self.search.borrow_mut().as_mut() {
             search.gone = gone;
         }
@@ -1334,7 +1332,8 @@ impl App {
         self.filtered_out.borrow_mut().iter_mut().for_each(rename);
         // The pictures and icons kept by the old names are asked for again.
         self.entries.borrow_mut().iter_mut().for_each(rename);
-        self.refresh_results();
+        let folders = [from, to].map(|path| path.parent().unwrap_or(path).to_path_buf());
+        self.refresh_results(&folders);
     }
 
     /// "Open file location": goes to the folder that a search result is in, and selects it
@@ -2602,7 +2601,7 @@ impl App {
     }
 
     /// Re-reads the folder being shown, both its branch in the tree and the contents pane. If
-    /// that has the results of a search, only looks at those again.
+    /// that has the results of a search it is left alone: `refresh_results` is for those.
     fn refresh(&self) {
         let path = self.current.borrow().clone();
         let mut item = self.selected_tree_item();
@@ -2613,9 +2612,7 @@ impl App {
         if item != 0 {
             self.reload_branch(item);
         }
-        if self.searching() {
-            self.refresh_results();
-        } else {
+        if !self.searching() {
             self.show_folder(path);
         }
     }
@@ -2895,12 +2892,12 @@ impl App {
             return;
         }
         if self.searching() {
-            // Its subfolders aren't watched, so a change in one shows when this is next done.
+            // Its subfolders aren't watched, so a change made in one by another app isn't seen.
             let started = Instant::now();
             if let Ok(folders) = self.read_folder(&folder, true) {
                 self.sync_branch(&folder, &folders);
             }
-            self.refresh_results();
+            self.refresh_results(&[folder]);
             self.read_time.set(started.elapsed());
             return;
         }
@@ -5031,9 +5028,7 @@ impl App {
 
         // Show what's left.
         if self.searching() {
-            // They can have been anywhere in the folder.
-            let folders = paths.iter().filter_map(|p| p.parent());
-            self.folders_changed(folders.map(Path::to_path_buf).collect(), &[]);
+            self.paths_changed(&paths);
         } else if let Target::Tree(item) = target
             && !paths[0].exists()
         {
@@ -5109,7 +5104,7 @@ impl App {
                         copies.iter().map(|(_, copy)| copy.clone()).collect();
                     self.recycle(&created);
                 }
-                self.refresh();
+                self.paths_changed(copies.iter().map(|(_, copy)| copy));
                 copies.retain(|(_, copy)| !copy.exists());
                 (!copies.is_empty()).then_some(UndoAction::Copy { copies })
             }
@@ -5125,7 +5120,7 @@ impl App {
                         FOF_MULTIDESTFILES | FOF_ALLOWUNDO,
                     );
                 }
-                self.refresh();
+                self.paths_changed(moves.iter().flat_map(|(was, now)| [was, now]));
                 moves.retain(|(was, now)| was.exists() && !now.exists());
                 (!moves.is_empty()).then_some(UndoAction::Move { moves })
             }
@@ -5539,7 +5534,18 @@ impl App {
             }
         }
         // The results of a search can be in any of them.
-        self.refresh_results();
+        self.refresh_results(&folders);
+    }
+
+    /// Updates the panes after items were made, deleted or moved at `paths`.
+    fn paths_changed<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) {
+        if self.searching() {
+            // They can have been anywhere in the folder.
+            let folders = paths.into_iter().filter_map(|path| path.parent());
+            self.folders_changed(folders.map(Path::to_path_buf).collect(), &[]);
+        } else {
+            self.refresh();
+        }
     }
 
     /// Ctrl+A: in the tree or list, selects everything in the list and moves the keyboard
@@ -5680,7 +5686,7 @@ impl App {
         for bin in &bins {
             notify_changed(bin);
         }
-        self.refresh();
+        self.paths_changed(paths);
         if !problems.is_empty() {
             let text = wide(&format!(
                 "Some items couldn't be restored:\n\n{}",

@@ -1045,6 +1045,80 @@ pub fn read_found(path: &Path, show_hidden: bool) -> Option<Entry> {
     read_entry(name, meta, || path.to_path_buf(), show_hidden)
 }
 
+/// What is in a folder, by lowercase name.
+type Names = HashMap<String, fs::Metadata>;
+
+/// Reads what is in a folder: nothing if it is gone, or None if it can't be read.
+fn read_names(folder: &Path) -> Option<Names> {
+    let items = match fs::read_dir(folder) {
+        Ok(items) => items,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(Names::new()),
+        Err(_) => return None,
+    };
+    let read = |item: fs::DirEntry| {
+        let name = item.file_name().to_string_lossy().to_lowercase();
+        Some((name, item.metadata().ok()?))
+    };
+    Some(items.filter_map(Result::ok).filter_map(read).collect())
+}
+
+/// Brings search results up to date with the disk. `shown` are the results there were and
+/// `gone` those that had been deleted or moved; returns the same two. Only
+/// looks at what a change in the `changed` folders can have affected, and reads each of them
+/// once instead of asking about its items one by one.
+pub fn reread_found(
+    shown: Vec<Entry>,
+    gone: Vec<Entry>,
+    changed: &[PathBuf],
+    show_hidden: bool,
+) -> (Vec<Entry>, Vec<Entry>) {
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    // The changed folders, by lowercase path, and what is in them once that was needed.
+    let mut folders: HashMap<PathBuf, (&Path, Option<Option<Names>>)> = HashMap::new();
+    for folder in changed {
+        folders.insert(lower(folder), (folder, None));
+    }
+    let mut reread = |entry: &Entry, was_shown: bool| -> Option<Entry> {
+        let path = Path::new(&entry.name);
+        let key = lower(path);
+        // A changed folder has a new date itself.
+        let mut look = folders.contains_key(&key);
+        let mut inside = false;
+        for item in key.ancestors() {
+            let Some((folder, names)) = item.parent().and_then(|above| folders.get_mut(above))
+            else {
+                continue;
+            };
+            inside = true;
+            let Some(names) = names.get_or_insert_with(|| read_names(folder)) else {
+                look = true;
+                continue;
+            };
+            let name = item.file_name().unwrap_or_default().to_string_lossy();
+            // Without this item, nothing in it is there either.
+            let meta = names.get(name.as_ref())?;
+            if item == key && !look {
+                let name = entry.name.clone();
+                return read_entry(name, meta.clone(), || path.to_path_buf(), show_hidden);
+            }
+        }
+        if look || (inside && !was_shown) {
+            read_found(path, show_hidden)
+        } else {
+            was_shown.then(|| entry.clone())
+        }
+    };
+    let (mut found, mut lost) = (Vec::new(), Vec::new());
+    let shown = shown.into_iter().map(|entry| (entry, true));
+    for (entry, was_shown) in shown.chain(gone.into_iter().map(|entry| (entry, false))) {
+        match reread(&entry, was_shown) {
+            Some(entry) => found.push(entry),
+            None => lost.push(entry),
+        }
+    }
+    (found, lost)
+}
+
 /// Reads a folder. Hidden items are left out unless `show_hidden`.
 /// Folders come first, then everything is sorted by name, ignoring case.
 /// With `folders_only`, files are left out (used by the tree).
@@ -1543,6 +1617,49 @@ mod tests {
         assert!(read_found(&folder, false).unwrap().is_dir);
         assert_eq!(read_found(&folder.join("gone.txt"), false), None);
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn found_items_are_read_again_where_something_changed() {
+        let root = std::env::temp_dir().join(format!("rsfe-reread-{}", std::process::id()));
+        let inner = root.join("Sub").join("Inner");
+        fs::create_dir_all(&inner).unwrap();
+        let (top, deep) = (root.join("Top.txt"), inner.join("Deep.txt"));
+        fs::write(&top, "1").unwrap();
+        fs::write(&deep, "1").unwrap();
+        let read = |path: &PathBuf| read_found(path, false).unwrap();
+        let shown = vec![read(&top), read(&deep)];
+        let sizes = |entries: &[Entry]| entries.iter().map(|e| e.size).collect::<Vec<_>>();
+        let reread = |shown: &[Entry], gone: &[Entry], changed: &[PathBuf]| {
+            reread_found(shown.to_vec(), gone.to_vec(), changed, false)
+        };
+
+        // Only what is in the changed folder itself is looked at.
+        fs::write(&top, "22").unwrap();
+        fs::write(&deep, "22").unwrap();
+        let at_root = [root.clone()];
+        let (found, gone) = reread(&shown, &[], &at_root);
+        assert_eq!((sizes(&found), gone.len()), (vec![2, 1], 0));
+        let (found, _) = reread(&shown, &[], &[inner.clone(), root.clone()]);
+        assert_eq!(sizes(&found), [2, 2]);
+
+        // What was in a folder that is gone goes with it, and comes back with it.
+        let away = root.join("Away");
+        fs::rename(root.join("Sub"), &away).unwrap();
+        let (found, gone) = reread(&shown, &[], &at_root);
+        assert_eq!((found.len(), gone.len()), (1, 1));
+        assert_eq!(Path::new(&gone[0].name), deep);
+        fs::rename(&away, root.join("Sub")).unwrap();
+        // Not looked for after a change somewhere else.
+        let elsewhere = [std::env::temp_dir().join("rsfe-elsewhere")];
+        assert_eq!(reread(&found, &gone, &elsewhere).1.len(), 1);
+        let (found, gone) = reread(&found, &gone, &at_root);
+        assert_eq!((sizes(&found), gone.len()), (vec![2, 2], 0));
+
+        // The changed folder is gone itself.
+        fs::remove_dir_all(&root).unwrap();
+        let (found, gone) = reread(&found, &gone, &[inner]);
+        assert_eq!((found.len(), gone.len()), (1, 1));
     }
 
     #[test]

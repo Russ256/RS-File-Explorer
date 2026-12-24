@@ -417,6 +417,18 @@ try {
     Check 'a search can find nothing' { -not [Native]::Rows($app.MainWindowHandle) }
     Start-Sleep 2
     Save-Screen '13-nothing-found'
+    Send-Keys '%{LEFT}'
+    Check 'Back returns to the search before it' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'report - Search Results*' -and (Find-Item 'deep report.txt')
+    }
+    Set-Content "$folder\late report.txt" 'late'
+    Send-Keys '{F5}'
+    Check 'F5 searches again' { Find-Item 'late report.txt' }
+    Remove-Item "$folder\late report.txt"
+    Check 'a result that another app deletes goes from the list' {
+        (Find-Item 'deep report.txt') -and -not (Find-Item 'late report.txt')
+    }
     Send-Keys '^f'
     Send-Keys '{ESC}'
     Check 'Escape goes back to the folder' { Find-Item 'one.txt' }
