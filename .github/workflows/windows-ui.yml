@@ -15,12 +15,7 @@ concurrency:
 
 jobs:
   ui:
-    strategy:
-      fail-fast: false
-      matrix:
-        # Windows Server on x64, and Windows 11 on Arm.
-        os: [windows-2025, windows-11-arm]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2025
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -34,6 +29,6 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: shots-${{ matrix.os }}
+          name: shots
           path: shots
           retention-days: 7

@@ -8,11 +8,39 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
-Add-Type -Namespace Native -Name Input -MemberDefinition @'
-[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-[DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
-[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Accessibility
+Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Accessibility;
+
+public static class Native {
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string kind, string title);
+    [DllImport("oleacc.dll")]
+    static extern int AccessibleObjectFromWindow(IntPtr window, uint part, ref Guid kind,
+        [MarshalAs(UnmanagedType.Interface)] out IAccessible found);
+
+    // The middle of the start of a row in the list, or null if it isn't there.
+    public static int[] FindRow(IntPtr window, string name) {
+        IntPtr list = FindWindowExW(window, IntPtr.Zero, "SysListView32", null);
+        Guid kind = typeof(IAccessible).GUID;
+        IAccessible rows;
+        if (AccessibleObjectFromWindow(list, 0xFFFFFFFC, ref kind, out rows) != 0) return null;
+        for (int row = 1; row <= rows.accChildCount; row++) {
+            string found;
+            try { found = rows.get_accName(row); } catch (Exception) { continue; }
+            if (found != name) continue;
+            int left, top, width, height;
+            rows.accLocation(out left, out top, out width, out height, row);
+            return new int[] { left + 40, top + height / 2 };
+        }
+        return null;
+    }
+}
 '@
 
 $script:failed = 0
@@ -54,35 +82,19 @@ function Check([string] $what, [scriptblock] $condition) {
     }
 }
 
-# The rows are list items in some views and data items in others.
 function Find-Item([string] $name) {
-    $is = [System.Windows.Automation.AutomationElement]
-    $type = [System.Windows.Automation.ControlType]
-    $row = New-Object System.Windows.Automation.OrCondition @(
-        (New-Object System.Windows.Automation.PropertyCondition $is::ControlTypeProperty, $type::ListItem),
-        (New-Object System.Windows.Automation.PropertyCondition $is::ControlTypeProperty, $type::DataItem))
-    $named = New-Object System.Windows.Automation.PropertyCondition $is::NameProperty, $name
-    $both = New-Object System.Windows.Automation.AndCondition @($row, $named)
-    $script:window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $both)
-}
-
-function Write-Tree {
-    $all = $script:window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-        [System.Windows.Automation.Condition]::TrueCondition)
-    foreach ($one in $all) {
-        Write-Host "TREE  $($one.Current.ControlType.ProgrammaticName) [$($one.Current.ClassName)] $($one.Current.Name)"
-    }
+    [Native]::FindRow($app.MainWindowHandle, $name)
 }
 
 function Click-Item([string] $name) {
     if (-not (Wait-For { Find-Item $name })) {
-        Write-Tree
+        Save-Screen 'missing-row'
         throw "$name is not in the list"
     }
-    $box = (Find-Item $name).Current.BoundingRectangle
-    [Native.Input]::SetCursorPos([int]($box.Left + 40), [int]($box.Top + $box.Height / 2)) | Out-Null
-    [Native.Input]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-    [Native.Input]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    $x, $y = Find-Item $name
+    [Native]::SetCursorPos($x, $y) | Out-Null
+    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 700
 }
 
@@ -107,8 +119,7 @@ $picture.Dispose()
 $app = Start-Process $Exe -ArgumentList $folder -PassThru
 try {
     Check 'the window opens' { $app.Refresh(); $app.MainWindowHandle -ne 0 }
-    $script:window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
-    [Native.Input]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
     Check 'the folder is listed' { (Find-Item 'one.txt') -and (Find-Item 'Alpha') }
     Start-Sleep 2
     Save-Screen '1-start'
