@@ -4,10 +4,12 @@ name: Windows UI
 
 on:
   pull_request:
+    # This looks at the whole pull request. The "changes" job looks at what was pushed.
     paths-ignore: ['**.md']
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -15,7 +17,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Skips the Windows run if only .md files changed since the branch last passed. Comparing with
+  # that commit, not the last push, means a run that failed or was cancelled is not passed over.
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      only_docs: ${{ steps.compare.outputs.only_docs }}
+    steps:
+      - name: Compare with the last commit that passed
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.head_ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # If anything here fails, the answer is false and the app is tested.
+          only_docs=false
+          passed=$(gh api -X GET "repos/$REPO/actions/workflows/windows-ui.yml/runs" \
+            -f branch="$BRANCH" -f status=success -f per_page=1 \
+            --jq '.workflow_runs[0].head_sha // empty') || passed=
+          if [ -n "$passed" ]; then
+            # "ahead" rules out rewritten history. GitHub lists 300 files at most.
+            only_docs=$(gh api "repos/$REPO/compare/$passed...$HEAD" --jq '
+              .status == "identical" or (.status == "ahead" and (.files | length) < 300 and
+                ([.files[] | .filename, .previous_filename // empty] | all(endswith(".md"))))
+            ') || only_docs=false
+          fi
+          echo "only_docs=$only_docs" >> "$GITHUB_OUTPUT"
+          echo "Last passed: ${passed:-none}. Only .md files changed since: $only_docs." |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
   ui:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.only_docs != 'true' }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
