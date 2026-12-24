@@ -370,6 +370,72 @@ try {
             [array]::IndexOf($names, 'one.txt') -lt [array]::IndexOf($names, 'picture.png')
     }
 
+    # Search. Windows Search is off on this computer, so this goes through the files.
+    Set-Content "$folder\Alpha\Inner\deep report.txt" 'deep'
+    Send-Keys '^f'
+    Send-Keys 'report{ENTER}'
+    Check 'search finds a file in a subfolder' { (Find-Item 'deep report.txt') -and -not (Find-Item 'one.txt') }
+    Check 'the title says what was searched for' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'report - Search Results in rsfe-test-*'
+    }
+    Start-Sleep 1
+    Save-Screen '10-search-results'
+    Click-Item 'deep report.txt'
+    Send-Keys '{F2}'
+    Send-Keys '^a'
+    Send-Keys 'renamed.txt{ENTER}'
+    Check 'rename a search result' { (Test-Path "$folder\Alpha\Inner\renamed.txt") -and (Find-Item 'renamed.txt') }
+    Send-Keys '^z'
+    Check 'undo that' { (Test-Path "$folder\Alpha\Inner\deep report.txt") -and (Find-Item 'deep report.txt') }
+    Click-Item 'deep report.txt'
+    Send-Keys '{DELETE}'
+    if (-not (Wait-For { -not (Test-Path "$folder\Alpha\Inner\deep report.txt") } 3)) { Send-Keys '{ENTER}' }
+    Check 'delete a search result' {
+        -not (Test-Path "$folder\Alpha\Inner\deep report.txt") -and -not (Find-Item 'deep report.txt')
+    }
+    Send-Keys '^z'
+    Check 'undo puts it back in the results' { Find-Item 'deep report.txt' }
+    Click-Item 'deep report.txt' -Right
+    Save-Screen '11-search-result-menu'
+    Click-Menu 'Open file location'
+    Check 'Open file location goes to its folder' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'Inner - *' -and (Find-Item 'deep report.txt')
+    }
+    Send-Keys '%{LEFT}'
+    Check 'Back returns to the results' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'report - Search Results*' -and (Find-Item 'deep report.txt')
+    }
+    Send-Keys '^+8'
+    Start-Sleep 1
+    Save-Screen '12-search-results-in-content-view'
+    Send-Keys '^+6'
+    Send-Keys '^f'
+    Send-Keys 'zzznone{ENTER}'
+    Check 'a search can find nothing' { -not [Native]::Rows($app.MainWindowHandle) }
+    Start-Sleep 2
+    Save-Screen '13-nothing-found'
+    Send-Keys '^f'
+    Send-Keys '{ESC}'
+    Check 'Escape goes back to the folder' { Find-Item 'one.txt' }
+
+    # A long search is a process of its own, which stops when the search is left.
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
+    Send-Keys '^l'
+    Send-Keys "$env:SystemRoot{ENTER}"
+    Send-Keys '^f'
+    Send-Keys 'zzznone{ENTER}'
+    Check 'a long search goes on by itself' { @(Get-Process $name).Count -eq 2 }
+    Save-Screen '14-searching'
+    Send-Keys '^f'
+    Send-Keys '{ESC}'
+    Check 'and stops when it is left' { @(Get-Process $name).Count -eq 1 }
+    Send-Keys '^l'
+    Send-Keys "$folder{ENTER}"
+    Check 'back in the folder' { Find-Item 'one.txt' }
+
     Click-Item 'Alpha'
     Send-Keys '{ENTER}'
     Check 'open a folder' { Find-Item 'Inner' }

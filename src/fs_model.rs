@@ -13,6 +13,8 @@ use crate::recycle;
 /// One item in a folder. Kept small on purpose: the contents pane holds one per item.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
+    /// The item's name in the folder, or for one that a search found, its full path. Either
+    /// can be joined to the path of the folder being shown to get the item's.
     pub name: String,
     pub is_dir: bool,
     /// Hidden, so shown faded when hidden items are shown at all.
@@ -31,6 +33,24 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// The name without the path that a search result has. A drive's is all of "C:\\".
+    pub fn file_name(&self) -> &str {
+        match self.name.trim_end_matches('\\').rfind('\\') {
+            Some(slash) => &self.name[slash + 1..],
+            None => &self.name,
+        }
+    }
+
+    /// The path of the folder that a search result is in, or "" for other items.
+    pub fn folder(&self) -> &str {
+        match self.name.len() - self.file_name().len() {
+            0 => "",
+            // A drive's root keeps its backslash.
+            end if is_drive_root(&self.name[..end]) => &self.name[..end],
+            end => &self.name[..end - 1],
+        }
+    }
+
     /// The lower-case extension, or "" if there is none.
     pub fn extension(&self) -> String {
         self.extension_as_named().to_lowercase()
@@ -41,7 +61,7 @@ impl Entry {
         if self.is_dir {
             return "";
         }
-        Path::new(&self.name)
+        Path::new(self.file_name())
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or_default()
@@ -222,11 +242,13 @@ pub enum Column {
     Accessed = 5,
     Extension = 6,
     Attributes = 7,
+    /// The folder an item is in. Only search results have it.
+    Folder = 8,
 }
 
 impl Column {
     /// Every column, in the order they are shown and listed in the headings' menu.
-    pub const ALL: [Column; 8] = [
+    pub const ALL: [Column; 9] = [
         Column::Name,
         Column::Modified,
         Column::Type,
@@ -235,7 +257,14 @@ impl Column {
         Column::Accessed,
         Column::Extension,
         Column::Attributes,
+        Column::Folder,
     ];
+
+    /// The columns to choose from, which outside of a search leave out Folder path.
+    pub fn choices(searching: bool) -> &'static [Column] {
+        let count = Column::ALL.len() - usize::from(!searching);
+        &Column::ALL[..count]
+    }
 
     /// The heading, with the name Explorer gives it.
     pub fn title(self) -> &'static str {
@@ -248,13 +277,14 @@ impl Column {
             Column::Accessed => "Date accessed",
             Column::Extension => "File extension",
             Column::Attributes => "Attributes",
+            Column::Folder => "Folder path",
         }
     }
 
     /// The width it has until it is resized, at 100% scaling.
     fn default_width(self) -> u16 {
         match self {
-            Column::Name => 320,
+            Column::Name | Column::Folder => 320,
             Column::Size | Column::Attributes => 100,
             Column::Extension => 120,
             _ => 150,
@@ -324,6 +354,19 @@ impl Columns {
 
     pub fn contains(self, column: Column) -> bool {
         self.left_to_right().any(|c| c == column)
+    }
+
+    /// The columns to show for a search, or for a folder. Folder path is always there for a
+    /// search, after Name unless it was dragged elsewhere, and never otherwise.
+    pub fn for_search(self, searching: bool) -> Columns {
+        if searching == self.contains(Column::Folder) {
+            return self;
+        }
+        Columns::new(self.left_to_right().flat_map(|column| {
+            let kept = (column != Column::Folder).then_some(column);
+            let added = (searching && column == Column::Name).then_some(Column::Folder);
+            kept.into_iter().chain(added)
+        }))
     }
 
     /// With `column` added on the right if it wasn't shown, or hidden if it was.
@@ -458,7 +501,7 @@ pub fn sort_entries<'k>(
 ) {
     entries.sort_by(|a, b| {
         let column = match by {
-            Column::Name => cmp_ignore_case(&a.name, &b.name),
+            Column::Name => cmp_ignore_case(a.file_name(), b.file_name()),
             Column::Modified => a.modified.cmp(&b.modified),
             Column::Type => cmp_ignore_case(type_name(a), type_name(b)),
             Column::Size => a.size.cmp(&b.size),
@@ -468,12 +511,13 @@ pub fn sort_entries<'k>(
             Column::Attributes => {
                 attribute_letters(a.attributes).cmp(&attribute_letters(b.attributes))
             }
+            Column::Folder => cmp_ignore_case(a.folder(), b.folder()),
         };
         let column = if ascending { column } else { column.reverse() };
         b.is_dir
             .cmp(&a.is_dir)
             .then(column)
-            .then_with(|| cmp_ignore_case(&a.name, &b.name))
+            .then_with(|| cmp_ignore_case(a.file_name(), b.file_name()))
     });
 }
 
@@ -671,7 +715,7 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
     /// The choice in a column's filter that an item belongs to.
     pub fn group(&self, entry: &Entry, column: Column) -> Group {
         match column {
-            Column::Name => name_group(&entry.name),
+            Column::Name => name_group(entry.file_name()),
             Column::Modified | Column::Created | Column::Accessed => self.date_group(entry, column),
             Column::Type => Group::new(0, (self.type_name)(entry)),
             Column::Size if entry.is_dir => Group::unspecified(),
@@ -684,6 +728,7 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
                 letters if letters.is_empty() => Group::unspecified(),
                 letters => Group::new(0, letters),
             },
+            Column::Folder => Group::new(0, entry.folder()),
         }
     }
 
@@ -960,6 +1005,46 @@ fn filetimes(meta: &fs::Metadata) -> [u64; 3] {
     })
 }
 
+/// Makes the entry of an item from what the disk says of it, or None if it isn't to be listed.
+fn read_entry(
+    name: String,
+    mut meta: fs::Metadata,
+    path: impl FnOnce() -> PathBuf,
+    show_hidden: bool,
+) -> Option<Entry> {
+    // A link's own attributes count, not its target's: Windows hides the old folder
+    // names it keeps as links, such as "Documents and Settings", but not their targets.
+    let attributes = attributes(&meta);
+    let (hidden, visible) = visibility(attributes, show_hidden);
+    if !visible {
+        return None;
+    }
+    if meta.file_type().is_symlink() {
+        // Follow links and junctions so a link to a folder behaves like a folder.
+        meta = fs::metadata(path()).ok()?;
+    }
+    let [modified, created, accessed] = filetimes(&meta);
+    Some(Entry {
+        name,
+        is_dir: meta.is_dir(),
+        hidden,
+        size: if meta.is_dir() { 0 } else { meta.len() },
+        modified,
+        created,
+        accessed,
+        attributes,
+        kind: 0,
+    })
+}
+
+/// Reads an item that a search found, from its full path. None if it is gone or isn't to be
+/// listed.
+pub fn read_found(path: &Path, show_hidden: bool) -> Option<Entry> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let name = path.to_string_lossy().into_owned();
+    read_entry(name, meta, || path.to_path_buf(), show_hidden)
+}
+
 /// Reads a folder. Hidden items are left out unless `show_hidden`.
 /// Folders come first, then everything is sorted by name, ignoring case.
 /// With `folders_only`, files are left out (used by the tree).
@@ -971,38 +1056,12 @@ pub fn read_folder(
     let mut entries = Vec::new();
     for item in fs::read_dir(path)?.filter_map(Result::ok) {
         // On Windows this metadata comes straight from the directory listing: no extra disk access.
-        let Ok(mut meta) = item.metadata() else {
+        let Ok(meta) = item.metadata() else {
             continue;
         };
-        // A link's own attributes count, not its target's: Windows hides the old folder
-        // names it keeps as links, such as "Documents and Settings", but not their targets.
-        let attributes = attributes(&meta);
-        let (hidden, visible) = visibility(attributes, show_hidden);
-        if !visible {
-            continue;
-        }
-        if meta.file_type().is_symlink() {
-            // Follow links and junctions so a link to a folder behaves like a folder.
-            match fs::metadata(item.path()) {
-                Ok(target) => meta = target,
-                Err(_) => continue,
-            }
-        }
-        if folders_only && !meta.is_dir() {
-            continue;
-        }
-        let [modified, created, accessed] = filetimes(&meta);
-        entries.push(Entry {
-            name: item.file_name().to_string_lossy().into_owned(),
-            is_dir: meta.is_dir(),
-            hidden,
-            size: if meta.is_dir() { 0 } else { meta.len() },
-            modified,
-            created,
-            accessed,
-            attributes,
-            kind: 0,
-        });
+        let name = item.file_name().to_string_lossy().into_owned();
+        let entry = read_entry(name, meta, || item.path(), show_hidden);
+        entries.extend(entry.filter(|entry| entry.is_dir || !folders_only));
     }
     sort_entries(&mut entries, Column::Name, true, |_| "");
     entries.shrink_to_fit();
@@ -1283,6 +1342,25 @@ pub fn parse_typed_path(text: &str, current: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(format!("{root}{}", parts.join("\\"))))
 }
 
+/// Where an item is once `from` was renamed to `to`: None if it isn't in there, nor is it.
+pub fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    // Joining an empty path would add a backslash.
+    Some(if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
+    })
+}
+
+/// Leaves out the paths that are inside others of them, and so go wherever those do. Search
+/// results can have both.
+pub fn without_nested(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let all: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let alone = |path: &&PathBuf| !path.ancestors().skip(1).any(|above| all.contains(above));
+    paths.iter().filter(alone).cloned().collect()
+}
+
 /// Whether a path is a drive's root, such as "C:\\".
 pub fn is_drive_root(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', b'\\'] if letter.is_ascii_alphabetic())
@@ -1408,6 +1486,83 @@ pub fn is_quick_access_file(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_results_go_by_their_paths() {
+        let entry = |name: &str| Entry {
+            name: name.into(),
+            ..Entry::default()
+        };
+        for (name, file_name, folder) in [
+            ("a.txt", "a.txt", ""),
+            ("C:\\", "C:\\", ""),
+            ("C:\\a.txt", "a.txt", "C:\\"),
+            ("C:\\Work.old\\Plans", "Plans", "C:\\Work.old"),
+            ("\\\\pc\\share\\a.txt", "a.txt", "\\\\pc\\share"),
+        ] {
+            let entry = entry(name);
+            assert_eq!((entry.file_name(), entry.folder()), (file_name, folder));
+        }
+        assert_eq!(entry("C:\\Work.old\\Plans").extension(), "");
+
+        // By name whatever folder they are in, or by folder.
+        let mut found = ["C:\\b\\1.txt", "C:\\a\\3.txt", "C:\\a\\2.txt"].map(entry);
+        let mut sorted = |by| {
+            sort_entries(&mut found, by, true, |_| "");
+            found.each_ref().map(|e| e.file_name().to_owned()).concat()
+        };
+        assert_eq!(sorted(Column::Name), "1.txt2.txt3.txt");
+        assert_eq!(sorted(Column::Folder), "2.txt3.txt1.txt");
+    }
+
+    #[test]
+    fn a_search_adds_the_folder_column() {
+        use Column::*;
+        let shown = |columns: Columns| columns.left_to_right().collect::<Vec<_>>();
+        let columns = Columns::new([Size, Name, Type]);
+        let searching = columns.for_search(true);
+        assert_eq!(shown(searching), [Size, Name, Folder, Type]);
+        assert_eq!(searching.for_search(false), columns);
+        // It stays where it was dragged to.
+        let dragged = Columns::new([Folder, Name]);
+        assert_eq!(dragged.for_search(true), dragged);
+        assert_eq!(shown(dragged.for_search(false)), [Name]);
+        assert!(!Column::choices(false).contains(&Folder));
+        assert_eq!(Column::choices(true), Column::ALL);
+    }
+
+    #[test]
+    fn found_items_are_read_from_their_paths() {
+        let folder = std::env::temp_dir().join(format!("rsfe-found-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.txt");
+        fs::write(&file, "four").unwrap();
+        let found = read_found(&file, false).unwrap();
+        assert_eq!(Path::new(&found.name), file);
+        assert_eq!((found.is_dir, found.size), (false, 4));
+        assert!(read_found(&folder, false).unwrap().is_dir);
+        assert_eq!(read_found(&folder.join("gone.txt"), false), None);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn paths_follow_a_renamed_folder() {
+        let moved = |path: &str| moved_path(Path::new(path), Path::new("/a/b"), Path::new("/a/c"));
+        // As text, as a path is the same with a slash at its end.
+        let text = moved("/a/b").unwrap().to_string_lossy().into_owned();
+        assert_eq!(text, "/a/c");
+        assert_eq!(moved("/a/b/d.txt"), Some("/a/c/d.txt".into()));
+        assert_eq!(moved("/a/bb"), None);
+    }
+
+    #[test]
+    fn items_in_other_items_are_left_out() {
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            without_nested(paths(&["/a/b/c.txt", "/a/b", "/a/bb", "/d"])),
+            paths(&["/a/b", "/a/bb", "/d"])
+        );
+    }
 
     #[test]
     fn icons_shrink_without_dark_edges() {
@@ -1710,7 +1865,7 @@ mod tests {
         assert_eq!(shown(Columns::from_bits(0x3F33)), [Name, Type]);
         assert_eq!(shown(Columns::from_bits(u64::MAX)), [Name]);
         // Every column fits.
-        assert_eq!(shown(Columns::from_bits(0x8765_4321)), Column::ALL);
+        assert_eq!(shown(Columns::from_bits(0x9_8765_4321)), Column::ALL);
     }
 
     #[test]

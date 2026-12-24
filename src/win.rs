@@ -39,7 +39,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_F2, VK_F4, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -49,7 +49,7 @@ use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
     self, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group, GroupColumns, GroupRun,
-    Grouping, History, PinChoice, View,
+    Grouping, History, PinChoice, View, Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -59,6 +59,7 @@ use crate::options::{self, Options};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, QuickLink};
 use crate::recycle;
+use crate::search;
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
@@ -87,10 +88,15 @@ const TIMER_COLUMNS_RESIZED: usize = 4;
 const TIMER_QUICK_LINKS: usize = 5;
 /// Reads the Quick access links again, once they have stopped changing.
 const TIMER_QUICK_CHANGED: usize = 6;
+/// Runs during a search, to show what it has found.
+const TIMER_SEARCH: usize = 7;
 /// How long to wait after a change before updating, in ms, so a burst (many files being
 /// copied in, say) is one update. Folders that are slow to read are left longer.
 const FOLDER_CHANGED_DELAY: u32 = 250;
 /// Any part of an item: its icon, its name or its state image.
+/// Makes the list ask again what to say when it is empty. windows-sys doesn't have it.
+const LVM_RESETEMPTYTEXT: u32 = LVM_FIRST + 84;
+
 const LVHT_ONITEM: u32 = LVHT_ONITEMICON | LVHT_ONITEMLABEL | LVHT_ONITEMSTATEICON;
 
 /// Heights of a row in the left-hand pane and in the list, at 100% scaling, as Explorer has
@@ -128,6 +134,8 @@ const CMD_MORE: i32 = 120;
 const CMD_NEW: i32 = 121;
 /// The gap after New.
 const CMD_NEW_SEPARATOR: i32 = 122;
+/// Goes from the results of a search back to the folder. It isn't on a toolbar.
+const CMD_LEAVE_SEARCH: i32 = 123;
 /// Height of the bar holding the buttons and address box, and width of one button, at 100%.
 const BAR_HEIGHT: f32 = 30.0;
 const BUTTON_WIDTH: f32 = 34.0;
@@ -140,6 +148,10 @@ const DROP_GAP: f32 = 7.0;
 const DROP_ICON: f32 = 16.0;
 const DROP_ARROW: f32 = 8.0;
 const ADDRESS_HEIGHT: f32 = 26.0;
+/// How wide the search box is, unless that is more than a third of the window.
+const SEARCH_WIDTH: f32 = 240.0;
+/// The space at its end for the magnifying glass, or the cross that ends a search.
+const SEARCH_BUTTON: f32 = 30.0;
 /// Width and height of a new window, at 100%, if the screen has room for it.
 const OPENING_SIZE: (f32, f32) = (1100.0, 700.0);
 
@@ -206,6 +218,7 @@ const MENU_COPY_PATH: i32 = 9;
 const MENU_NEW_WINDOW: i32 = 10;
 const MENU_PIN: i32 = 11;
 const MENU_TERMINAL: i32 = 12;
+const MENU_LOCATION: i32 = 13;
 
 /// What a right-click menu or Alt+Enter applies to.
 #[derive(Clone, Copy)]
@@ -218,6 +231,27 @@ enum Target {
     Quick(usize),
     /// The empty space in the contents pane: the folder (or "This PC") being shown.
     CurrentFolder,
+}
+
+/// Somewhere to go back or forward to.
+#[derive(Clone)]
+struct Place {
+    path: PathBuf,
+    /// What was searched for there, if it is the results that were shown.
+    search: Option<String>,
+}
+
+/// The search whose results are being shown.
+struct Search {
+    /// What was typed.
+    text: String,
+    /// None once it has finished.
+    running: Option<search::Running>,
+    /// Whether there was more to find than can be shown.
+    cut_short: bool,
+    /// Results that have since been deleted or moved. They are shown again if they come back,
+    /// as Undo can bring them.
+    gone: Vec<Entry>,
 }
 
 /// Something Ctrl+Z can undo, and Ctrl+Y do again.
@@ -373,6 +407,10 @@ struct App {
     /// The address bar's edit box, shown only while a path is being typed. Otherwise the
     /// bar shows the path as clickable parts, drawn by the main window, as in Explorer.
     address: HWND,
+    /// The edit box for a search, always shown, in a frame drawn by the main window.
+    search_box: HWND,
+    /// The search of the folder being shown, while its results are shown instead.
+    search: RefCell<Option<Search>>,
     fonts: Cell<Fonts>,
     crumbs: RefCell<Vec<Crumb>>,
     crumb_boxes: RefCell<Vec<CrumbBox>>,
@@ -421,7 +459,7 @@ struct App {
     rename_box: Cell<RECT>,
     /// Turns of the mouse wheel, with Ctrl held, that don't yet add up to a step.
     wheel: Cell<i32>,
-    /// The folder shown on the right.
+    /// The folder shown on the right, or whose search results are.
     current: RefCell<PathBuf>,
     /// What the contents pane shows, in order.
     entries: RefCell<Vec<Entry>>,
@@ -458,9 +496,9 @@ struct App {
     status: HWND,
     status_pending: Cell<bool>,
     status_h: Cell<i32>,
-    /// Folders to go back and forward to, most recent last.
-    back: RefCell<Vec<PathBuf>>,
-    forward: RefCell<Vec<PathBuf>>,
+    /// Where to go back and forward to, most recent last.
+    back: RefCell<Vec<Place>>,
+    forward: RefCell<Vec<Place>>,
     /// Set while Back or Forward is moving the selection, so that move isn't itself recorded.
     moving_through_history: Cell<bool>,
     /// File operations that can be undone, or done again.
@@ -544,6 +582,15 @@ unsafe fn write_text(dst: *mut u16, cap: i32, text: &str) {
         n += 1;
     }
     buf[n] = 0;
+}
+
+/// The text of an edit box.
+fn window_text(hwnd: HWND) -> String {
+    unsafe {
+        let mut buf = vec![0u16; GetWindowTextLengthW(hwnd) as usize + 1];
+        GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        from_wide(&buf)
+    }
 }
 
 fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
@@ -798,7 +845,14 @@ impl App {
 
         let fonts = Fonts::new(scale);
         let old_fonts = self.fonts.replace(fonts);
-        for control in [self.address, self.status, self.tree, self.quick, self.list] {
+        for control in [
+            self.address,
+            self.search_box,
+            self.status,
+            self.tree,
+            self.quick,
+            self.list,
+        ] {
             send(control, WM_SETFONT, fonts.text as usize, 1);
         }
         for (toolbar, width) in [
@@ -878,6 +932,17 @@ impl App {
                 self.fonts.get().text_h,
                 1,
             );
+            let search_frame = self.search_frame();
+            let text_x = search_frame.left + self.px(8.0);
+            MoveWindow(
+                self.search_box,
+                text_x,
+                search_frame.top
+                    + (search_frame.bottom - search_frame.top - self.fonts.get().text_h) / 2,
+                (search_frame.right - self.px(SEARCH_BUTTON) - text_x).max(0),
+                self.fonts.get().text_h,
+                1,
+            );
             // While the navigation pane is hidden it keeps its size, and so its scroll position.
             let navigation = self.options.get().navigation_pane;
             for pane in [self.quick, self.tree] {
@@ -937,11 +1002,25 @@ impl App {
         let left = pad + 4 * self.px(BUTTON_WIDTH) + pad;
         let height = self.px(ADDRESS_HEIGHT);
         let top = pad + (self.px(BAR_HEIGHT) - height) / 2;
+        let search_width = self.px(SEARCH_WIDTH).min(rc.right / 3);
         RECT {
             left,
             top,
-            right: (rc.right - pad).max(left),
+            right: (rc.right - pad - search_width - pad).max(left),
             bottom: top + height,
+        }
+    }
+
+    /// The frame of the search box, to the right of the address box.
+    fn search_frame(&self) -> RECT {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.main, &mut rc) };
+        let address_box = self.address_box();
+        let left = address_box.right + self.px(6.0);
+        RECT {
+            left,
+            right: (rc.right - self.px(6.0)).max(left),
+            ..address_box
         }
     }
 
@@ -1020,20 +1099,253 @@ impl App {
                 bottom: top,
             };
             FillRect(dc, &edge, GetSysColorBrush(COLOR_3DLIGHT));
-            // The address box: a thin grey border around white.
-            let address_box = self.address_box();
-            FillRect(dc, &address_box, GetSysColorBrush(COLOR_3DSHADOW));
-            let inner = RECT {
-                left: address_box.left + 1,
-                top: address_box.top + 1,
-                right: address_box.right - 1,
-                bottom: address_box.bottom - 1,
-            };
-            FillRect(dc, &inner, GetSysColorBrush(COLOR_WINDOW));
+            // The address and search boxes: a thin grey border around white.
+            for frame in [self.address_box(), self.search_frame()] {
+                FillRect(dc, &frame, GetSysColorBrush(COLOR_3DSHADOW));
+                let inner = RECT {
+                    left: frame.left + 1,
+                    top: frame.top + 1,
+                    right: frame.right - 1,
+                    bottom: frame.bottom - 1,
+                };
+                FillRect(dc, &inner, GetSysColorBrush(COLOR_WINDOW));
+            }
+            self.paint_search_button(dc);
             if !self.editing_address.get() {
                 self.paint_crumbs(dc);
             }
             EndPaint(hwnd, &ps);
+        }
+    }
+
+    // ---- Search ----
+
+    fn searching(&self) -> bool {
+        self.search.borrow().is_some()
+    }
+
+    /// The columns the details view shows now.
+    fn columns(&self) -> Columns {
+        self.options.get().columns.for_search(self.searching())
+    }
+
+    /// Draws the magnifying glass at the end of the search box, or during a search, a cross.
+    fn paint_search_button(&self, dc: HDC) {
+        let mut place = self.search_frame();
+        place.left = (place.right - self.px(SEARCH_BUTTON)).max(place.left);
+        let glyph = if self.searching() {
+            w!("\u{E711}")
+        } else {
+            w!("\u{E721}")
+        };
+        unsafe {
+            let saved = SaveDC(dc);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+            SelectObject(dc, self.fonts.get().icon);
+            let format = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+            DrawTextW(dc, glyph, 1, &mut place, format);
+            RestoreDC(dc, saved);
+        }
+    }
+
+    fn in_search_frame(&self, x: i32, y: i32) -> bool {
+        unsafe { PtInRect(&self.search_frame(), POINT { x, y }) != 0 }
+    }
+
+    /// A click beside the search box's text: the cross ends the search, and anywhere else
+    /// starts typing.
+    fn search_click(&self, x: i32) {
+        let on_button = x >= self.search_frame().right - self.px(SEARCH_BUTTON);
+        if on_button && self.searching() {
+            self.leave_search();
+        } else {
+            self.begin_search();
+        }
+    }
+
+    /// Puts the keyboard in the search box, with what is in it selected.
+    fn begin_search(&self) {
+        unsafe { SetFocus(self.search_box) };
+        send(self.search_box, EM_SETSEL, 0, -1);
+    }
+
+    /// Enter in the search box: searches for what was typed or, if that is nothing, goes back
+    /// to the folder.
+    fn search_enter(&self) {
+        let typed = window_text(self.search_box);
+        match typed.trim() {
+            "" => self.leave_search(),
+            text => self.start_search(text.to_owned()),
+        }
+    }
+
+    /// Escape in the search box: ends the search, or drops what was typed.
+    fn cancel_search(&self) {
+        unsafe {
+            SetWindowTextW(self.search_box, w!(""));
+            SetFocus(self.list);
+        }
+        self.leave_search();
+    }
+
+    /// From the results of a search back to the folder.
+    fn leave_search(&self) {
+        if self.searching() {
+            let folder = self.current.borrow().clone();
+            self.go_to(&folder);
+        }
+    }
+
+    /// Searches the folder being shown and everything in it, and shows what is found instead of
+    /// what the folder holds.
+    fn start_search(&self, text: String) {
+        if !self.searching() && !self.moving_through_history.get() {
+            self.back.borrow_mut().push(self.place());
+            self.forward.borrow_mut().clear();
+        }
+        self.clear_filters();
+        unsafe { SetWindowTextW(self.search_box, wide(&text).as_ptr()) };
+        let folder = self.current.borrow().clone();
+        let running = search::Running::start(&text, &folder, self.options.get().show_hidden);
+        self.set_search(Some(Search {
+            text,
+            running: Some(running),
+            cut_short: false,
+            gone: Vec::new(),
+        }));
+        self.address_error.borrow_mut().clear();
+        self.show_entries(Vec::new(), false);
+        self.invalidate_address();
+        self.update_title();
+        self.update_buttons();
+        unsafe { SetTimer(self.main, TIMER_SEARCH, 100, None) };
+    }
+
+    /// Changes whether search results are shown, and gives the list the columns for that. The
+    /// search before it is stopped.
+    fn set_search(&self, search: Option<Search>) {
+        self.save_column_widths();
+        let old = self.columns();
+        drop(self.search.replace(search));
+        if old != self.columns() && self.view.get() == View::Details {
+            self.update_columns(old, self.options.get().widths);
+        }
+        unsafe { InvalidateRect(self.main, &self.search_frame(), 0) };
+    }
+
+    /// Ends the search, if there is one, for a folder that is about to be shown.
+    fn end_search(&self) {
+        if !self.searching() {
+            return;
+        }
+        unsafe { KillTimer(self.main, TIMER_SEARCH) };
+        self.clear_filters();
+        // Only search results have it.
+        if self.sort.get().0 == Column::Folder {
+            self.sort.set((Column::Name, true));
+        }
+        if let Some((Column::Folder, _)) = self.group_by.get() {
+            self.set_group_by(None);
+        }
+        self.set_search(None);
+        self.update_headings();
+        unsafe { SetWindowTextW(self.search_box, w!("")) };
+    }
+
+    /// Adds what the search has found since the last time, keeping the selection and scroll
+    /// position. Called when `TIMER_SEARCH` goes off.
+    fn update_search(&self) {
+        if self.items_in_use() {
+            return;
+        }
+        let news = match self.search.borrow().as_ref() {
+            Some(Search {
+                running: Some(running),
+                ..
+            }) => running.take(),
+            _ => {
+                unsafe { KillTimer(self.main, TIMER_SEARCH) };
+                return;
+            }
+        };
+        let started = Instant::now();
+        if !news.found.is_empty() {
+            let mut all = self.entries.borrow().clone();
+            all.append(&mut self.filtered_out.borrow_mut());
+            all.extend(news.found);
+            self.replace_entries(self.prepare_entries(all));
+        }
+        if let Some(end) = news.end {
+            unsafe { KillTimer(self.main, TIMER_SEARCH) };
+            if let Some(search) = self.search.borrow_mut().as_mut() {
+                search.running = None;
+                search.cut_short = end == search::End::CutShort;
+            }
+            if let search::End::Failed(code) = end {
+                *self.address_error.borrow_mut() =
+                    format!("(Windows couldn't search here. Error {code:X})");
+                self.invalidate_address();
+            }
+            send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
+        } else {
+            // At most about a tenth of the time goes on sorting what was found.
+            let delay = (started.elapsed().as_millis() as u32).saturating_mul(10);
+            let delay = delay.clamp(FOLDER_CHANGED_DELAY, 30_000);
+            unsafe { SetTimer(self.main, TIMER_SEARCH, delay, None) };
+        }
+        self.update_status();
+    }
+
+    /// Looks at the search results on the disk again: what was changed is updated, what is gone
+    /// is taken out, and what came back is put back. Doesn't look for new ones.
+    fn refresh_results(&self) {
+        let mut all = match self.search.borrow_mut().as_mut() {
+            Some(search) => std::mem::take(&mut search.gone),
+            None => return,
+        };
+        all.extend(self.entries.borrow().iter().cloned());
+        all.append(&mut self.filtered_out.borrow_mut());
+        let show_hidden = self.options.get().show_hidden;
+        let (mut found, mut gone) = (Vec::new(), Vec::new());
+        for entry in all {
+            match fs_model::read_found(Path::new(&entry.name), show_hidden) {
+                Some(entry) => found.push(entry),
+                None => gone.push(entry),
+            }
+        }
+        if let Some(search) = self.search.borrow_mut().as_mut() {
+            search.gone = gone;
+        }
+        self.replace_entries(self.prepare_entries(found));
+    }
+
+    /// Gives the search results that were renamed, or that are in a folder that was, their new
+    /// paths.
+    fn rename_results(&self, from: &Path, to: &Path) {
+        let rename = |entry: &mut Entry| {
+            if let Some(path) = fs_model::moved_path(Path::new(&entry.name), from, to) {
+                entry.name = path.to_string_lossy().into_owned();
+            }
+        };
+        if let Some(search) = self.search.borrow_mut().as_mut() {
+            search.gone.iter_mut().for_each(rename);
+        }
+        self.filtered_out.borrow_mut().iter_mut().for_each(rename);
+        // The pictures and icons kept by the old names are asked for again.
+        self.entries.borrow_mut().iter_mut().for_each(rename);
+        self.refresh_results();
+    }
+
+    /// "Open file location": goes to the folder that a search result is in, and selects it
+    /// there.
+    fn open_location(&self, index: i32) {
+        let Some(path) = self.target_path(Target::Item(index)) else {
+            return;
+        };
+        if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
+            self.go_to(folder);
+            self.select_entry(&name.to_string_lossy());
         }
     }
 
@@ -1332,12 +1644,7 @@ impl App {
     /// the folder being shown stays, as in Explorer; a path that doesn't exist gets
     /// Explorer's message and can be corrected.
     fn address_enter(&self) {
-        let typed = unsafe {
-            let len = GetWindowTextLengthW(self.address);
-            let mut buf = vec![0u16; len as usize + 1];
-            GetWindowTextW(self.address, buf.as_mut_ptr(), buf.len() as i32);
-            String::from_utf16_lossy(&buf[..len as usize])
-        };
+        let typed = window_text(self.address);
         let current = self.current.borrow().clone();
         let Some(path) = fs_model::parse_typed_path(&expand_environment(&typed), &current) else {
             self.cancel_address_edit();
@@ -1381,9 +1688,14 @@ impl App {
         tree_next(self.tree, TVGN_ROOT, 0)
     }
 
-    /// Whether the contents pane is showing "This PC", and so lists the drives.
+    /// Whether the contents pane is showing "This PC", or the results of a search of it.
     fn showing_this_pc(&self) -> bool {
         self.current.borrow().as_os_str().is_empty()
+    }
+
+    /// Whether the contents pane lists the drives.
+    fn showing_drives(&self) -> bool {
+        self.showing_this_pc() && !self.searching()
     }
 
     /// Starts the tree: "This PC", open, with the drives in it.
@@ -1600,7 +1912,7 @@ impl App {
             self.select_tree_item(item);
             return;
         }
-        if recycle::same_path(&self.current.borrow(), path) {
+        if recycle::same_path(&self.current.borrow(), path) && !self.searching() {
             return;
         }
         self.record_history(path);
@@ -1613,13 +1925,22 @@ impl App {
         self.update_buttons();
     }
 
-    /// Before going to `next`, puts the folder being left on the Back list.
+    /// Where we are now, for Back and Forward.
+    fn place(&self) -> Place {
+        let search = self.search.borrow();
+        Place {
+            path: self.current.borrow().clone(),
+            search: search.as_ref().map(|search| search.text.clone()),
+        }
+    }
+
+    /// Before going to `next`, puts the folder or search being left on the Back list.
     fn record_history(&self, next: &Path) {
         if self.moving_through_history.get() {
             return;
         }
-        let previous = self.current.borrow().clone();
-        if !recycle::same_path(&previous, next) {
+        let previous = self.place();
+        if previous.search.is_some() || !recycle::same_path(&previous.path, next) {
             self.back.borrow_mut().push(previous);
             self.forward.borrow_mut().clear();
         }
@@ -1633,12 +1954,15 @@ impl App {
         } else {
             (&self.forward, &self.back)
         };
-        let Some(path) = from.borrow_mut().pop() else {
+        let Some(place) = from.borrow_mut().pop() else {
             return;
         };
-        to.borrow_mut().push(self.current.borrow().clone());
+        to.borrow_mut().push(self.place());
         self.moving_through_history.set(true);
-        self.go_to(&path);
+        self.go_to(&place.path);
+        if let Some(text) = place.search {
+            self.start_search(text);
+        }
         self.moving_through_history.set(false);
         self.update_buttons();
     }
@@ -1672,18 +1996,21 @@ impl App {
 
     /// Enables the toolbar's buttons that have something to act on.
     fn update_commands(&self) {
-        let in_folder = !self.showing_this_pc();
+        let in_folder = !self.showing_drives();
+        // Nothing can be put in the results of a search.
+        let searching = self.searching();
         // Drives can't be cut, copied, renamed or deleted.
         let selected = in_folder && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0;
-        let can_paste = in_folder && unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0;
+        let can_paste =
+            in_folder && !searching && unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0;
         for (command, enabled) in [
-            (CMD_NEW, in_folder),
+            (CMD_NEW, in_folder && !searching),
             (CMD_CUT, selected),
             (CMD_COPY, selected),
             (CMD_PASTE, can_paste),
             (CMD_RENAME, selected),
             (CMD_DELETE, selected),
-            (CMD_SORT, !self.current.borrow().as_os_str().is_empty()),
+            (CMD_SORT, in_folder),
         ] {
             send(
                 self.command_bar,
@@ -1801,10 +2128,11 @@ impl App {
         const GROUP_ASCENDING: usize = GROUP + COLUMNS + 1;
         const GROUP_DESCENDING: usize = GROUP + COLUMNS + 2;
         let group_by = self.group_by.get();
+        let columns = Column::choices(self.searching());
         let picked = unsafe {
             let menu = CreatePopupMenu();
             let more = CreatePopupMenu();
-            for (i, column) in Column::ALL.into_iter().enumerate() {
+            for (i, column) in columns.iter().enumerate() {
                 let menu = if i < FIRST { menu } else { more };
                 AppendMenuW(menu, MF_STRING, i + 1, wide(column.title()).as_ptr());
             }
@@ -1815,7 +2143,7 @@ impl App {
             let first = FIRST as u32;
             CheckMenuRadioItem(menu, 0, first, used.min(first), MF_BYPOSITION);
             if used >= first {
-                let last = COLUMNS as u32 - 1 - first;
+                let last = columns.len() as u32 - 1 - first;
                 CheckMenuRadioItem(more, 0, last, used - first, MF_BYPOSITION);
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -1830,7 +2158,7 @@ impl App {
                 MF_BYCOMMAND,
             );
             let groups = CreatePopupMenu();
-            for column in Column::ALL {
+            for &column in columns {
                 let id = GROUP + column as usize;
                 AppendMenuW(groups, MF_STRING, id, wide(column.title()).as_ptr());
             }
@@ -1913,9 +2241,9 @@ impl App {
 
     /// Windows' New menu, if the target is somewhere to make things: a folder being shown.
     fn new_menu_for(&self, target: Target) -> Option<Rc<NewMenu>> {
-        let Target::CurrentFolder = target else {
+        if !matches!(target, Target::CurrentFolder) || self.searching() {
             return None;
-        };
+        }
         NewMenu::new(&self.target_path(target)?, on_new_item).map(Rc::new)
     }
 
@@ -2264,7 +2592,17 @@ impl App {
         }
     }
 
-    /// F5: re-read the selected folder, both its branch in the tree and the contents pane.
+    /// F5: searches again or, if there is no search, reads the folder again.
+    fn reload(&self) {
+        let text = self.place().search;
+        match text {
+            Some(text) => self.start_search(text),
+            None => self.refresh(),
+        }
+    }
+
+    /// Re-reads the folder being shown, both its branch in the tree and the contents pane. If
+    /// that has the results of a search, only looks at those again.
     fn refresh(&self) {
         let path = self.current.borrow().clone();
         let mut item = self.selected_tree_item();
@@ -2275,7 +2613,11 @@ impl App {
         if item != 0 {
             self.reload_branch(item);
         }
-        self.show_folder(path);
+        if self.searching() {
+            self.refresh_results();
+        } else {
+            self.show_folder(path);
+        }
     }
 
     /// Re-reads a tree item's subfolders, keeping it open if it was. For "This PC", looks for
@@ -2402,9 +2744,11 @@ impl App {
     fn show_folder(&self, path: PathBuf) {
         // Watch before reading, so a change made in between isn't missed.
         self.watch_folder(&path);
+        self.end_search();
         // The filters are for one folder, as in Explorer, but stay when it is refreshed.
         if !recycle::same_path(&self.current.borrow(), &path) {
             self.clear_filters();
+            unsafe { SetWindowTextW(self.search_box, w!("")) };
         }
         let result = self.read_folder(&path, false);
         let mut error = String::new();
@@ -2415,16 +2759,27 @@ impl App {
                 Vec::new()
             }
         };
+        // Groups collapsed in another folder don't matter to this one.
+        let same_folder = recycle::same_path(&self.current.borrow(), &path);
+        *self.current.borrow_mut() = path;
+        self.show_entries(entries, same_folder);
+        *self.crumbs.borrow_mut() = build_crumbs(&self.current.borrow());
+        *self.address_error.borrow_mut() = error;
+        self.crumb_hover.set(None);
+        self.invalidate_address();
+        self.update_title();
+        self.select_quick_link();
+    }
+
+    /// Fills the contents pane anew, with nothing selected.
+    fn show_entries(&self, entries: Vec<Entry>, keep_collapsed: bool) {
         let entries = self.prepare_entries(entries);
         let count = entries.len();
         let runs = self.group_runs(&entries);
-        // Groups collapsed in another folder don't matter to this one.
-        let same_folder = recycle::same_path(&self.current.borrow(), &path);
         // Replacing the list frees the previous folder's entries.
         *self.entries.borrow_mut() = entries;
         self.file_icons.borrow_mut().clear();
         self.pictures.clear();
-        *self.current.borrow_mut() = path;
 
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
@@ -2435,18 +2790,13 @@ impl App {
             &none as *const _ as isize,
         );
         self.fit_names();
-        self.groups.show(runs, same_folder);
+        self.groups.show(runs, keep_collapsed);
         self.groups.set_count(count, 0);
         self.arrange_columns(true);
         self.scroll_to_top();
+        send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
         unsafe { InvalidateRect(self.list, null(), 1) };
-        *self.crumbs.borrow_mut() = build_crumbs(&self.current.borrow());
-        *self.address_error.borrow_mut() = error;
-        self.crumb_hover.set(None);
-        self.invalidate_address();
-        self.update_title();
         self.update_status();
-        self.select_quick_link();
     }
 
     // ---- Changes made outside this window ----
@@ -2542,6 +2892,16 @@ impl App {
             return;
         }
         if !contents {
+            return;
+        }
+        if self.searching() {
+            // Its subfolders aren't watched, so a change in one shows when this is next done.
+            let started = Instant::now();
+            if let Ok(folders) = self.read_folder(&folder, true) {
+                self.sync_branch(&folder, &folders);
+            }
+            self.refresh_results();
+            self.read_time.set(started.elapsed());
             return;
         }
         if !self.address_error.borrow().is_empty() {
@@ -2928,7 +3288,7 @@ impl App {
             self.quiet_select.set(true);
             self.select_tree_item(0);
             self.quiet_select.set(false);
-            if !recycle::same_path(&self.current.borrow(), &link.path) {
+            if !recycle::same_path(&self.current.borrow(), &link.path) || self.searching() {
                 self.show_folder(link.path);
             }
             self.update_buttons();
@@ -3050,9 +3410,10 @@ impl App {
     /// selection and the scroll position. The folder being shown stays, even if it is hidden.
     fn apply_options(&self, options: Options) {
         let old = self.options.replace(options);
-        if (old.columns, old.widths) != (options.columns, options.widths) {
+        let old_columns = old.columns.for_search(self.searching());
+        if (old_columns, old.widths) != (self.columns(), options.widths) {
             if self.view.get() == View::Details {
-                self.update_columns(old);
+                self.update_columns(old_columns, old.widths);
             } else {
                 // The columns are put right when they are next shown (see `show_view`).
                 self.columns_changed();
@@ -3115,22 +3476,20 @@ impl App {
             }
         }
         self.quiet_select.set(false);
-        if shown && let Ok(entries) = self.read_folder(&current, false) {
+        if self.searching() {
+            self.reload();
+        } else if shown && let Ok(entries) = self.read_folder(&current, false) {
             self.replace_entries(self.prepare_entries(entries));
         }
     }
 
     /// Adds, removes, reorders and resizes the list's columns to match the options, given
-    /// the options it matches now. The order of the items stays, even if the column they are
+    /// the columns and widths it has now. The order of the items stays, even if the column they are
     /// sorted by is gone.
-    fn update_columns(&self, old: Options) {
-        let Options {
-            columns: new,
-            widths,
-            ..
-        } = self.options.get();
+    fn update_columns(&self, old: Columns, old_widths: Widths) {
+        let new = self.columns();
+        let widths = self.options.get().widths;
         let removed: Vec<usize> = old
-            .columns
             .by_index()
             .enumerate()
             .filter(|&(_, column)| !new.contains(column))
@@ -3141,9 +3500,9 @@ impl App {
         }
         for (index, column) in new.by_index().enumerate() {
             let width = widths.pixels(column, self.scale.get());
-            if !old.columns.contains(column) {
+            if !old.contains(column) {
                 insert_column(self.list, index, column, width);
-            } else if width != old.widths.pixels(column, self.scale.get()) {
+            } else if width != old_widths.pixels(column, self.scale.get()) {
                 send(self.list, LVM_SETCOLUMNWIDTH, index, width as isize);
             }
         }
@@ -3153,7 +3512,7 @@ impl App {
 
     /// Finishes a change to which columns the list has.
     fn columns_changed(&self) {
-        let new = self.options.get().columns;
+        let new = self.columns();
         // A filter on a column that is gone couldn't be seen or changed.
         if self.filters.borrow_mut().keep_only(new) {
             self.apply_filters();
@@ -3168,7 +3527,7 @@ impl App {
             return;
         }
         let mut options = self.options.get();
-        for (index, column) in options.columns.by_index().enumerate() {
+        for (index, column) in self.columns().by_index().enumerate() {
             let width = send(self.list, LVM_GETCOLUMNWIDTH, index, 0) as i32;
             options.widths.set_pixels(column, width, self.scale.get());
         }
@@ -3182,15 +3541,15 @@ impl App {
     /// A column heading was dragged: takes over the order the list now shows, and saves it.
     fn columns_dragged(&self) {
         let options = self.options.get();
-        let mut order = vec![0i32; options.columns.order().len()];
+        let mut order = vec![0i32; self.columns().order().len()];
         let read = send(
             self.list,
             LVM_GETCOLUMNORDERARRAY,
             order.len(),
             order.as_mut_ptr() as isize,
         );
-        let columns = options.columns.reordered(&order);
-        if read != 0 && columns != options.columns {
+        let columns = self.columns().reordered(&order);
+        if read != 0 && columns != self.columns() {
             self.change_options(Options { columns, ..options });
         }
     }
@@ -3213,10 +3572,11 @@ impl App {
     /// The menu on the column headings: ticks the columns shown, and shows or hides the one
     /// picked. Name can't be hidden, as in Explorer.
     fn columns_menu(&self, x: i32, y: i32) {
-        let columns = self.options.get().columns;
+        let columns = self.columns();
         let picked = unsafe {
             let menu = CreatePopupMenu();
-            for (i, column) in Column::ALL.into_iter().enumerate() {
+            // Without Folder path, which isn't a choice.
+            for (i, &column) in Column::choices(false).iter().enumerate() {
                 let mut flags = MF_STRING;
                 if columns.contains(column) {
                     flags |= MF_CHECKED;
@@ -3276,8 +3636,15 @@ impl App {
         } else {
             display_name(&current)
         };
-        let title = format!("{name} - RS File Explorer");
+        let title = match &*self.search.borrow() {
+            Some(Search { text, .. }) => format!("{text} - Search Results in {name}"),
+            None => name.clone(),
+        };
+        let title = format!("{title} - RS File Explorer");
         unsafe { SetWindowTextW(self.main, wide(&title).as_ptr()) };
+        // The search box says what it would search, until something is typed.
+        let hint = wide(&format!("Search {name}"));
+        send(self.search_box, EM_SETCUEBANNER, 0, hint.as_ptr() as isize);
     }
 
     /// Fills in the status bar: "24 items" and, if any are selected, "3 items selected
@@ -3317,7 +3684,12 @@ impl App {
         // The status bar has no padding setting, so leading spaces keep the text off the
         // window's left edge (and off the divider before the second part), as in Explorer.
         const PAD: &str = "    ";
-        let total = format!("{PAD}{total}");
+        let state = match &*self.search.borrow() {
+            Some(search) if search.running.is_some() => "Searching\u{2026} ",
+            Some(search) if search.cut_short => "First ",
+            _ => "",
+        };
+        let total = format!("{PAD}{state}{total}");
         let selected = format!("{PAD}{selected}");
         unsafe {
             SendMessageW(self.status, SB_SETTEXTW, 0, wide(&total).as_ptr() as isize);
@@ -3370,7 +3742,7 @@ impl App {
 
     /// A click on a column header: sort by that column, or flip the order if it already is.
     fn sort_by_column(&self, index: i32) {
-        let Some(by) = self.options.get().columns.at(index) else {
+        let Some(by) = self.columns().at(index) else {
             return;
         };
         let (current, ascending) = self.sort.get();
@@ -3432,7 +3804,7 @@ impl App {
     fn update_headings(&self) {
         let (by, ascending) = self.sort.get();
         let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
-        for (index, column) in self.options.get().columns.by_index().enumerate() {
+        for (index, column) in self.columns().by_index().enumerate() {
             let mut item: HDITEMW = unsafe { std::mem::zeroed() };
             item.mask = HDI_FORMAT;
             send(header, HDM_GETITEMW, index, &mut item as *mut _ as isize);
@@ -3509,7 +3881,7 @@ impl App {
     /// The arrow on a column's heading: drops down the choices to filter it by.
     fn open_filter(&self, index: i32) {
         self.close_filter();
-        let Some(column) = self.options.get().columns.at(index) else {
+        let Some(column) = self.columns().at(index) else {
             return;
         };
         // A click on the arrow while its list is open closes the list, then gets here.
@@ -3851,9 +4223,8 @@ impl App {
             self.fit_content();
             return;
         }
-        let Options {
-            columns, widths, ..
-        } = self.options.get();
+        let columns = self.columns();
+        let widths = self.options.get().widths;
         for (index, column) in columns.by_index().enumerate() {
             let width = widths.pixels(column, self.scale.get());
             if index == 0 {
@@ -4012,7 +4383,7 @@ impl App {
         let mut longest: Vec<&Entry> = entries.iter().collect();
         const MEASURED: usize = 50;
         if longest.len() > MEASURED {
-            let length = |entry: &&Entry| std::cmp::Reverse(entry.name.len());
+            let length = |entry: &&Entry| std::cmp::Reverse(entry.file_name().len());
             longest.select_nth_unstable_by_key(MEASURED, length);
             longest.truncate(MEASURED);
         }
@@ -4043,7 +4414,7 @@ impl App {
             let item = self.find_tree_item(Path::new(&entry.name));
             tree_item(self.tree, item).0
         } else {
-            entry.name.clone()
+            entry.file_name().to_owned()
         }
     }
 
@@ -4103,7 +4474,9 @@ impl App {
         let mut lines = vec![self.label(entry)];
         let mut texts = Vec::new();
         if content {
-            if !entry.is_dir {
+            if self.searching() {
+                lines.push(entry.folder().to_owned());
+            } else if !entry.is_dir {
                 lines.push(format!("Type: {type_name}"));
             }
             let mut end = Vec::new();
@@ -4412,7 +4785,7 @@ impl App {
         if item.mask & LVIF_TEXT != 0 {
             let (dst, cap) = (item.pszText, item.cchTextMax);
             unsafe {
-                match self.options.get().columns.at(item.iSubItem) {
+                match self.columns().at(item.iSubItem) {
                     Some(Column::Name) => write_text(dst, cap, &self.label(entry)),
                     Some(Column::Modified) => write_filetime(dst, cap, entry.modified),
                     Some(Column::Type) => write_text(dst, cap, &kind.type_name),
@@ -4428,6 +4801,7 @@ impl App {
                     Some(Column::Attributes) => {
                         write_text(dst, cap, &fs_model::attribute_letters(entry.attributes))
                     }
+                    Some(Column::Folder) => write_text(dst, cap, entry.folder()),
                     Some(Column::Size) | None => write_text(dst, cap, ""),
                 }
             }
@@ -4604,7 +4978,7 @@ impl App {
                 let parent = tree_next(self.tree, TVGN_PARENT, item);
                 parent != 0 && parent != self.this_pc()
             }
-            Target::Item(_) => !self.showing_this_pc(),
+            Target::Item(_) => !self.showing_drives(),
             Target::Quick(_) | Target::CurrentFolder => false,
         }
     }
@@ -4645,7 +5019,7 @@ impl App {
         let paths = match target {
             Target::Tree(item) => vec![tree_item_path(self.tree, item)],
             // A right-click selects the clicked item, so act on the whole selection.
-            Target::Item(_) => self.selected_list_paths(),
+            Target::Item(_) => fs_model::without_nested(self.selected_list_paths()),
             Target::Quick(_) | Target::CurrentFolder => return,
         };
         if paths.is_empty() {
@@ -4656,7 +5030,11 @@ impl App {
         }
 
         // Show what's left.
-        if let Target::Tree(item) = target
+        if self.searching() {
+            // They can have been anywhere in the folder.
+            let folders = paths.iter().filter_map(|p| p.parent());
+            self.folders_changed(folders.map(Path::to_path_buf).collect(), &[]);
+        } else if let Target::Tree(item) = target
             && !paths[0].exists()
         {
             // The folder went from the tree: move up to its parent and re-read that.
@@ -4949,20 +5327,27 @@ impl App {
             );
         }
         // Paths that ran through the renamed folder now run through its new name.
-        let moved = |p: &PathBuf| match p.strip_prefix(from) {
-            Ok(rest) => to.join(rest),
-            Err(_) => p.clone(),
-        };
         for list in [&self.back, &self.forward] {
-            let updated: Vec<PathBuf> = list.borrow().iter().map(moved).collect();
-            *list.borrow_mut() = updated;
+            for place in list.borrow_mut().iter_mut() {
+                if let Some(path) = fs_model::moved_path(&place.path, from, to) {
+                    place.path = path;
+                }
+            }
         }
-        let current = moved(&self.current.borrow());
-        self.show_folder(current);
+        let current = self.current.borrow().clone();
+        let moved = fs_model::moved_path(&current, from, to);
+        // Search results go by their paths, and other items by their names.
+        let name = if self.searching() && moved.is_none() {
+            self.rename_results(from, to);
+            to.to_str()
+        } else {
+            self.show_folder(moved.unwrap_or(current));
+            to.file_name().and_then(|n| n.to_str())
+        };
         notify_changed(to.parent().unwrap_or(to));
 
         // Select the renamed item in the list, if it's in the folder being shown.
-        if let Some(name) = to.file_name().and_then(|n| n.to_str()) {
+        if let Some(name) = name {
             self.select_entry(name);
         }
     }
@@ -5049,6 +5434,7 @@ impl App {
                 let entry = entries.get(index as usize).filter(|e| e.is_dir)?;
                 Some(self.current.borrow().join(&entry.name))
             }
+            Target::CurrentFolder if self.searching() => None,
             Target::Tree(_) | Target::Quick(_) | Target::CurrentFolder => self.folder_of(target),
         }
     }
@@ -5152,6 +5538,8 @@ impl App {
                 self.folder_changed(&folder);
             }
         }
+        // The results of a search can be in any of them.
+        self.refresh_results();
     }
 
     /// Ctrl+A: in the tree or list, selects everything in the list and moves the keyboard
@@ -5164,7 +5552,10 @@ impl App {
             unsafe { SetFocus(self.list) };
         } else if !focus.is_null() {
             let parent = unsafe { GetParent(focus) };
-            if focus == self.address || parent == self.tree || parent == self.list {
+            if [self.address, self.search_box].contains(&focus)
+                || parent == self.tree
+                || parent == self.list
+            {
                 send(focus, EM_SETSEL, 0, -1);
             }
         }
@@ -5404,6 +5795,9 @@ impl App {
         }
         let pin_choice = self.pin_choice(target);
         let is_folder = self.folder_of(target).is_some();
+        let in_results = self.searching()
+            && matches!(target, Target::Item(_))
+            && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) == 1;
         let open_with = self.open_with_for(target).map(Rc::new);
         *self.open_with.borrow_mut() = open_with.clone();
         let new_menu = self.new_menu_for(target);
@@ -5419,6 +5813,10 @@ impl App {
                 SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
                 if let Some(open_with) = &open_with {
                     open_with.add_to(menu, 1);
+                }
+                if in_results {
+                    let text = w!("Open file &location");
+                    AppendMenuW(menu, MF_STRING, MENU_LOCATION as usize, text);
                 }
                 if is_this_pc || is_folder {
                     AppendMenuW(
@@ -5511,6 +5909,7 @@ impl App {
         match (command, target) {
             (MENU_OPEN, Target::Tree(item)) => self.select_tree_item(item),
             (MENU_OPEN, Target::Item(index)) => self.activate(index),
+            (MENU_LOCATION, Target::Item(index)) => self.open_location(index),
             (MENU_OPEN, Target::Quick(index)) => self.open_quick_link(index),
             (MENU_PIN, _) => {
                 if let Some(choice) = pin_choice {
@@ -5619,8 +6018,10 @@ impl App {
                 return (Some(folder), (self.list, index));
             }
         }
+        // Search results are in folders of their own, so there is nowhere to put it.
         let current = self.current.borrow().clone();
-        ((!current.as_os_str().is_empty()).then_some(current), none)
+        let can_drop = !current.as_os_str().is_empty() && !self.searching();
+        (can_drop.then_some(current), none)
     }
 
     /// Highlights the folder a drop would go into, as Explorer does.
@@ -5896,7 +6297,7 @@ impl App {
                     VK_BACK => self.go_up(),
                     VK_F5 => {
                         self.read_quick_links();
-                        self.refresh();
+                        self.reload();
                     }
                     _ => {}
                 }
@@ -5933,12 +6334,41 @@ impl App {
                 self.update_buttons();
                 Some(0)
             }
+            // A click on the folder being searched, which is already selected, goes back to it.
+            // It is posted, for when the tree is done with the click.
+            (ID_TREE, NM_CLICK) if self.searching() => {
+                let mut hit: TVHITTESTINFO = unsafe { std::mem::zeroed() };
+                unsafe {
+                    GetCursorPos(&mut hit.pt);
+                    ScreenToClient(self.tree, &mut hit.pt);
+                }
+                let item = send(self.tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize);
+                if item != 0
+                    && item == self.selected_tree_item()
+                    && hit.flags & TVHT_ONITEMBUTTON == 0
+                {
+                    unsafe { PostMessageW(self.main, WM_COMMAND, CMD_LEAVE_SEARCH as usize, 0) };
+                }
+                Some(0)
+            }
+            // What the list says when it has no items.
+            (ID_LIST, LVN_GETEMPTYMARKUP) => {
+                let nm = unsafe { &mut *(hdr as *mut NMLVEMPTYMARKUP) };
+                let text = match &*self.search.borrow() {
+                    Some(search) if search.running.is_none() => "No items match your search.",
+                    _ => return Some(0),
+                };
+                nm.dwFlags = EMF_CENTERED;
+                let size = nm.szMarkup.len() as i32;
+                unsafe { write_text(nm.szMarkup.as_mut_ptr(), size, text) };
+                Some(1)
+            }
             (ID_TREE, TVN_KEYDOWN) | (ID_LIST, LVN_KEYDOWN) => {
                 // NMTVKEYDOWN and NMLVKEYDOWN have the same layout.
                 let key = unsafe { (*(hdr as *const NMLVKEYDOWN)).wVKey };
                 match key {
                     VK_BACK => self.go_up(),
-                    VK_F5 => self.refresh(),
+                    VK_F5 => self.reload(),
                     VK_F2 => {
                         let target = if from == ID_TREE {
                             Target::Tree(self.selected_tree_item())
@@ -6079,7 +6509,7 @@ impl App {
                     .entries
                     .borrow()
                     .get(nm.item.iItem as usize)
-                    .map(|e| fs_model::name_stem_len(&e.name, e.is_dir));
+                    .map(|e| fs_model::name_stem_len(e.file_name(), e.is_dir));
                 let Some(stem) = stem else { return Some(1) };
                 let edit = send(self.list, LVM_GETEDITCONTROL, 0, 0) as HWND;
                 if !edit.is_null() {
@@ -6203,7 +6633,8 @@ impl App {
                 CMD_BACK => self.go_back(),
                 CMD_FORWARD => self.go_forward(),
                 CMD_UP => self.go_up(),
-                CMD_REFRESH => self.refresh(),
+                CMD_REFRESH => self.reload(),
+                CMD_LEAVE_SEARCH => self.leave_search(),
                 command @ CMD_CUT..=CMD_DELETE => self.run_command(command),
                 _ => return None,
             },
@@ -6244,6 +6675,9 @@ impl App {
             WM_MOUSELEAVE => self.crumb_hover_at(-1, -1),
             WM_LBUTTONDOWN if self.in_address_box(x, ((lparam >> 16) & 0xFFFF) as i16 as i32) => {
                 self.address_click(x, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+            }
+            WM_LBUTTONDOWN if self.in_search_frame(x, ((lparam >> 16) & 0xFFFF) as i16 as i32) => {
+                self.search_click(x);
             }
             WM_LBUTTONUP | WM_CAPTURECHANGED if self.dragging.get() => {
                 self.dragging.set(false);
@@ -7341,6 +7775,7 @@ pub fn run() {
         size_drop_buttons(command_bar, font, scale);
 
         let address = create_child(main, w!("EDIT"), ES_AUTOHSCROLL as u32, 0, 0, font);
+        let search_box = create_child(main, w!("EDIT"), ES_AUTOHSCROLL as u32, 0, 0, font);
         let tree = create_child(
             main,
             WC_TREEVIEWW,
@@ -7410,16 +7845,19 @@ pub fn run() {
             SHGFI_USEFILEATTRIBUTES | SHGFI_OPENICON,
         );
         let options = Options::load();
-        for (index, column) in options.columns.by_index().enumerate() {
+        let columns = options.columns.for_search(false);
+        for (index, column) in columns.by_index().enumerate() {
             let width = options.widths.pixels(column, scale);
             insert_column(list, index, column, width);
         }
-        set_column_order(list, options.columns);
+        set_column_order(list, columns);
         SetWindowSubclass(list, Some(list_proc), 1, main as usize);
 
         let app = App {
             main,
             address,
+            search_box,
+            search: RefCell::new(None),
             fonts: Cell::new(fonts),
             crumbs: RefCell::new(Vec::new()),
             crumb_boxes: RefCell::new(Vec::new()),
@@ -7546,11 +7984,12 @@ pub fn run() {
                 && msg.hwnd == main
                 && matches!(
                     msg.wParam,
-                    TIMER_FOLDER_CHANGED | TIMER_OPTIONS_CHANGED | TIMER_QUICK_LINKS
+                    TIMER_FOLDER_CHANGED | TIMER_OPTIONS_CHANGED | TIMER_QUICK_LINKS | TIMER_SEARCH
                 )
             {
                 APP.with(|cell| match cell.get() {
                     Some(app) if msg.wParam == TIMER_FOLDER_CHANGED => app.update_changed_folder(),
+                    Some(app) if msg.wParam == TIMER_SEARCH => app.update_search(),
                     Some(app) if msg.wParam == TIMER_QUICK_LINKS => app.show_quick_links(),
                     Some(app) => app.load_options(),
                     None => {}
@@ -7561,16 +8000,24 @@ pub fn run() {
             // forward buttons, wherever the focus or mouse is in the window.
             // Escape in the tree or list cancels a cut, as in Explorer.
             // In the address bar, Enter goes to the path typed and Escape puts it back.
-            // Ctrl+L, Alt+D and F4 start typing a path, as in Explorer.
+            // Ctrl+L, Alt+D and F4 start typing a path, as in Explorer, and Ctrl+F, Ctrl+E and F3
+            // a search.
             if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
                 let key = msg.wParam as u16;
                 let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
                 let handled = APP.with(|cell| {
                     let app = cell.get()?;
                     let in_address = GetFocus() == app.address;
+                    let in_search = GetFocus() == app.search_box;
                     match (msg.message, key) {
                         (WM_KEYDOWN, VK_RETURN) if in_address => app.address_enter(),
                         (WM_KEYDOWN, VK_ESCAPE) if in_address => app.cancel_address_edit(),
+                        (WM_KEYDOWN, VK_RETURN) if in_search => app.search_enter(),
+                        (WM_KEYDOWN, VK_ESCAPE) if in_search => app.cancel_search(),
+                        (WM_KEYDOWN, VK_F5) if in_search => app.reload(),
+                        (WM_KEYDOWN, VK_F3) => app.begin_search(),
+                        // E and F
+                        (WM_KEYDOWN, 0x45 | 0x46) if ctrl => app.begin_search(),
                         (WM_KEYDOWN, VK_F4) => app.begin_address_edit(),
                         (WM_KEYDOWN, 0x4C) if ctrl => app.begin_address_edit(),
                         (WM_SYSKEYDOWN, 0x44) => app.begin_address_edit(),
