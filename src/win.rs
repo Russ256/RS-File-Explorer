@@ -3293,29 +3293,23 @@ impl App {
 
     // ---- Quick access ----
 
-    /// Starts or stops showing the Quick access panel, as the options say. While it is off,
-    /// nothing is read or kept.
+    /// Starts or stops showing the Quick access panel, as the options say. The links are read
+    /// and watched while it is off too, for the taskbar's list (`jump_list`).
     fn update_quick_access(&self) {
-        let watching = self.quick_watch.replace(0);
-        if watching != 0 {
-            unsafe { SHChangeNotifyDeregister(watching) };
-        }
-        if self.options.get().quick_access {
+        if self.quick_watch.get() == 0 {
             self.quick_watch
                 .set(quick::watch(self.main, WM_QUICK_CHANGED));
-            self.read_quick_links();
-        } else {
-            unsafe { KillTimer(self.main, TIMER_QUICK_CHANGED) };
+        }
+        if !self.options.get().quick_access {
             self.set_quick_links(Vec::new());
         }
+        self.read_quick_links();
     }
 
     /// Starts reading the links again. `show_quick_links` follows.
     fn read_quick_links(&self) {
         unsafe { KillTimer(self.main, TIMER_QUICK_CHANGED) };
-        if self.options.get().quick_access {
-            quick::start_reading(self.main, WM_QUICK_READ);
-        }
+        quick::start_reading(self.main, WM_QUICK_READ);
     }
 
     /// Shows the links that were read, if they changed. Called when `TIMER_QUICK_LINKS` goes

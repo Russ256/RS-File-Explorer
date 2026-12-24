@@ -22,6 +22,7 @@ use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
 
 use crate::dnd::{method, release};
 use crate::fs_model;
+use crate::jump_list;
 use crate::recycle;
 
 /// The pinned and often used folders. Can hold a pinned Desktop that Explorer doesn't show,
@@ -228,7 +229,8 @@ fn read() -> Vec<QuickLink> {
 static READING: Mutex<(u32, Option<Vec<QuickLink>>)> = Mutex::new((0, None));
 
 /// Reads the links on a thread of its own, as Windows takes over a tenth of a second to give
-/// them, and sends `message` to `window` when `take_links` has them.
+/// them, and sends `message` to `window` when `take_links` has them. The thread then puts them
+/// on the taskbar's list too.
 pub fn start_reading(window: HWND, message: u32) {
     let number = {
         let mut reading = READING.lock().unwrap();
@@ -240,13 +242,18 @@ pub fn start_reading(window: HWND, message: u32) {
     std::thread::spawn(move || {
         unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
         let links = read();
-        unsafe { CoUninitialize() };
         let mut reading = READING.lock().unwrap();
         // If another reading was started since, this one may be out of date.
-        if reading.0 == number {
-            reading.1 = Some(links);
+        let latest = reading.0 == number;
+        if latest {
+            reading.1 = Some(links.clone());
             unsafe { PostMessageW(window as HWND, message, 0, 0) };
         }
+        drop(reading);
+        if latest {
+            jump_list::update(&links);
+        }
+        unsafe { CoUninitialize() };
     });
 }
 

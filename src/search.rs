@@ -194,7 +194,7 @@ const IID_IENUMSHELLITEMS: GUID = GUID::from_u128(0x70629033_e363_4a28_a567_0db7
 const THIS_PC: PCWSTR = w!("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
 
 /// A COM object, released when dropped.
-struct Com(*mut c_void);
+pub struct Com(pub *mut c_void);
 
 impl Drop for Com {
     fn drop(&mut self) {
@@ -203,7 +203,7 @@ impl Drop for Com {
 }
 
 /// Calls something that hands out a COM object.
-fn get(call: impl FnOnce(*mut *mut c_void) -> HRESULT) -> Result<Com, HRESULT> {
+pub fn get(call: impl FnOnce(*mut *mut c_void) -> HRESULT) -> Result<Com, HRESULT> {
     let mut object = null_mut();
     match call(&mut object) {
         error if error < 0 => Err(error),
@@ -212,11 +212,11 @@ fn get(call: impl FnOnce(*mut *mut c_void) -> HRESULT) -> Result<Com, HRESULT> {
     }
 }
 
-fn check(result: HRESULT) -> Result<(), HRESULT> {
+pub fn check(result: HRESULT) -> Result<(), HRESULT> {
     if result < 0 { Err(result) } else { Ok(()) }
 }
 
-fn create(class: &GUID, kind: &GUID) -> Result<Com, HRESULT> {
+pub fn create(class: &GUID, kind: &GUID) -> Result<Com, HRESULT> {
     get(|out| unsafe { CoCreateInstance(class, null_mut(), CLSCTX_INPROC_SERVER, kind, out) })
 }
 
