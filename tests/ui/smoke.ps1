@@ -42,6 +42,23 @@ public static class Native {
     static extern int AccessibleObjectFromWindow(IntPtr window, uint part, ref Guid kind,
         [MarshalAs(UnmanagedType.Interface)] out IAccessible found);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr size, StringBuilder text);
+
+    // The text of a message box, or null if none with this title is open.
+    public static string MessageText(string title) {
+        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", title);
+        if (box == IntPtr.Zero) return null;
+        StringBuilder all = new StringBuilder();
+        IntPtr label = IntPtr.Zero;
+        while ((label = FindWindowExW(box, label, "Static", null)) != IntPtr.Zero) {
+            StringBuilder text = new StringBuilder(500);
+            SendMessageW(label, 0x000D /* WM_GETTEXT */, (IntPtr)text.Capacity, text);
+            all.Append(text);
+        }
+        return all.ToString();
+    }
+
     static void AddParts(IntPtr window, List<Part> parts) {
         Guid kind = typeof(IAccessible).GUID;
         IAccessible all;
@@ -228,6 +245,17 @@ try {
     Check 'the folder is listed' { (Find-Item 'one.txt') -and (Find-Item 'Alpha') }
     Start-Sleep 2
     Save-Screen '1-start'
+
+    Click-Button 'See more'
+    Save-Screen 'about-menu'
+    Send-Keys 'b'
+    $version = (Get-Item $Exe).VersionInfo.ProductVersion
+    Check 'About shows the version' {
+        "$([Native]::MessageText('About RS File Explorer'))".EndsWith("Version $version")
+    }
+    Save-Screen 'about'
+    Send-Keys '{ENTER}'
+    Check 'About closes' { $null -eq [Native]::MessageText('About RS File Explorer') }
 
     Click-Item 'one.txt'
     Send-Keys '^c'
