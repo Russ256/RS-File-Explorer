@@ -509,7 +509,7 @@ try {
                 $row = New-Object System.Drawing.Bitmap 24, 1
                 $canvas = [System.Drawing.Graphics]::FromImage($row)
                 $canvas.CopyFromScreen($item.Left + 2, $item.Top + $item.Height / 2, 0, 0, $row.Size)
-                -not (0..23 | Where-Object { $row.GetPixel($_, 0).GetBrightness() -lt 0.85 })
+                -not (0..23 | Where-Object { $row.GetPixel($_, 0).GetBrightness() -lt 0.95 })
             }
         }
         Send-Keys '{ESC}{ESC}'
