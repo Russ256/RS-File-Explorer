@@ -88,10 +88,10 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Change the view | Click View on the toolbar and pick one; a dot marks the one in use. Or press Ctrl+Shift+1 to 8, in the order of the menu, or hold Ctrl and turn the mouse wheel over the contents. The views with big icons, tiles and content show thumbnails of photos and other files that have them. The view applies to every folder in the window, and new windows start with the one picked last. The column headings are only in the details view; in the others, sort with the toolbar, and filters stay on until you go to another folder |
 | Filter the contents | Point at a column heading, click the arrow at its right-hand end and tick what to show, as in Explorer: types, sizes, dates ("Last week"), first letters and so on, whichever the folder has. Ticks in one column add to each other, and filters on several columns combine. A ✓ marks a filtered column's heading. Esc, or a click elsewhere, closes the list. Untick everything to clear a filter; going to another folder, or hiding the column, clears it too |
 | Choose the columns | Right-click the column headings and tick the ones to show: Date modified, Type, Size, Date created, Date accessed, File extension and Attributes. Name is always shown, as in Explorer. Drag a heading to move its column. The choice, order and widths are remembered and apply to every folder and open window |
-| Show hidden files and folders | Click ⋯ on the toolbar, pick Options and tick Show hidden files, folders, and drives. They show with faded icons. This is File Explorer's own setting, so it changes there too |
+| Show hidden files and folders | Click ⋯ on the toolbar, pick Options and tick Show hidden files, folders, and drives. They show with faded icons. This is File Explorer's own setting, so it changes there too, unless the two are [kept separate](#settings-shared-with-file-explorer) |
 | Filter by exact dates | Click ⋯ on the toolbar, pick Options and tick Show a calendar in the filters of date columns. Those filters then have a calendar above the choices: click a day, or drag across several, and untick the box above it to clear them. Off unless ticked, and remembered |
 | Show or hide the navigation pane | Click View on the toolbar, point at Show and click Navigation pane. Without it, the contents take up the whole width. It is shown unless unticked, and the choice is remembered and applies to every open window |
-| Fit more items in | Click View on the toolbar, point at Show and click Compact view. The rows in both panes are then closer together, by as much as in Explorer, in the details, list and small icons views. Off unless ticked. This is File Explorer's own setting, so it changes there too |
+| Fit more items in | Click View on the toolbar, point at Show and click Compact view. The rows in both panes are then closer together, by as much as in Explorer, in the details, list and small icons views. Off unless ticked. This is File Explorer's own setting, so it changes there too, unless the two are [kept separate](#settings-shared-with-file-explorer) |
 | Resize the panes | Drag the gap between them. New windows start with the position it was last dragged to |
 
 The folder being shown updates by itself when something outside the app changes it: files and
@@ -103,7 +103,15 @@ folder above it is shown. Some network drives don't report changes; use Refresh 
 
 The View tab of Options has the list Advanced settings, like the one in File Explorer. Nine of the
 settings on it are File Explorer's own, so a change made in either applies to both, straight away and
-in every open window (for the icons on the desktop, press F5 there):
+in every open window (for the icons on the desktop, press F5 there).
+
+To keep them separate, untick **Share these settings with File Explorer** at the top of the list. The
+app then has its own values of all nine, which start as they were, and a change made in either no longer
+affects the other. Tick it again to go back to File Explorer's. The app remembers its own values for the
+next time they are separate. The list shows the values that will apply as soon as the tick changes, and
+nothing is saved until OK or Apply.
+
+The nine settings are:
 
 - **Always show icons, never thumbnails**, in the views with big pictures.
 - **Decrease space between items (compact view)**, which is also under View, Show.
@@ -120,7 +128,7 @@ in every open window (for the icons on the desktop, press F5 there):
 - **Show hidden files, folders, and drives**, with faded icons.
 - **Show status bar**.
 
-The app's other options are its own, kept in the registry under
+The app's other options are always its own, kept in the registry under
 `HKEY_CURRENT_USER\Software\RS File Explorer`.
 
 ## Low memory by design

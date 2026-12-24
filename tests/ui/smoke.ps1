@@ -1184,6 +1184,58 @@ try {
             (Get-Setting 'HideFileExt') -eq 0 -and (Find-Item 'one.txt')
     }
 
+    # Keeping the settings separate from File Explorer's.
+    $share = 'Share these settings with File Explorer'
+    Set-Setting 'ShowStatusBar' 1
+    Check 'the settings are shared at first' { [Native]::HasStatusBar($app.MainWindowHandle) }
+    Pick-Options @($share, 'Show status bar') '17-separate'
+    Check 'separate settings change only the app' {
+        (Get-ItemProperty $own).ShareWithExplorer -eq 0 -and (Get-ItemProperty $own).ShowStatusBar -eq 0 -and
+            (Get-Setting 'ShowStatusBar') -eq 1 -and -not [Native]::HasStatusBar($app.MainWindowHandle)
+    }
+    Check 'and the others start as they were' { (Find-Item 'one.txt') -and (Find-Item 'hidden.txt') }
+    Set-Setting 'HideFileExt' 1
+    Set-Setting 'Hidden' 2
+    Set-Setting 'IconsOnly' 1
+    Start-Sleep 3
+    Check 'a change in Explorer leaves the app alone' { (Find-Item 'one.txt') -and (Find-Item 'hidden.txt') }
+    Send-Keys '^+2'
+    Send-Keys '{F5}'
+    Check 'the app has thumbnails though Explorer has icons only' { Test-Thumbnail }
+    Save-Screen '17-separate-thumbnails'
+    Pick-Options @('Always show icons, never thumbnails')
+    Start-Sleep 2
+    Check 'the app can have icons only too' { (Find-Item 'picture.png') -and -not (Test-Thumbnail) }
+    Pick-Options @('Always show icons, never thumbnails')
+    Check 'and thumbnails again, without changing Explorer' {
+        (Test-Thumbnail) -and (Get-Setting 'IconsOnly') -eq 1
+    }
+    Send-Keys '^+6'
+    Open-Options 'View'
+    Click-Options $share
+    Start-Sleep 1
+    Save-Screen '17-shared-again'
+    Send-Keys '{ENTER}'
+    Check 'sharing again uses what Explorer has' {
+        (Find-Item 'one') -and -not (Find-Item 'hidden.txt') -and -not (Find-Item 'hidden') -and
+            [Native]::HasStatusBar($app.MainWindowHandle)
+    }
+    Check 'and changes nothing there' {
+        (Get-Setting 'HideFileExt') -eq 1 -and (Get-Setting 'Hidden') -eq 2 -and
+            (Get-Setting 'IconsOnly') -eq 1 -and (Get-Setting 'ShowStatusBar') -eq 1
+    }
+    Pick-Options @($share)
+    Check "the app's own settings come back" {
+        (Find-Item 'one.txt') -and (Find-Item 'hidden.txt') -and -not [Native]::HasStatusBar($app.MainWindowHandle)
+    }
+    Pick-Options @($share, 'Hide extensions for known file types')
+    Check 'a setting changed along with sharing changes in Explorer' {
+        (Get-Setting 'HideFileExt') -eq 0 -and (Get-Setting 'Hidden') -eq 2 -and (Find-Item 'one.txt')
+    }
+    Set-Setting 'Hidden' 1
+    Set-Setting 'IconsOnly' 0
+    Check 'and Explorer changes the app again' { Find-Item 'hidden.txt' }
+
     # Browse folders, which isn't shared with File Explorer.
     $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
     Set-Setting 'ShowStatusBar' 1
