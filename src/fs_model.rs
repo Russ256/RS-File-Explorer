@@ -1127,6 +1127,14 @@ pub fn archived_line(path: &str, is_dir: bool, size: u64, modified: u64) -> Stri
     format!("{path}|{}|{size}|{modified}", u8::from(is_dir))
 }
 
+/// A time counted in days since 1899, as the shell gives that of an item in a ZIP file, as a
+/// FILETIME. Those are to the second at best.
+pub fn filetime_from_days(days: f64) -> u64 {
+    // From 1601 to the end of 1899.
+    let seconds = (days + 109_205.0) * 86_400.0;
+    (seconds + 0.5) as u64 * 10_000_000
+}
+
 /// Reads an item from the line that the process that searches gave. None if it is gone or
 /// isn't to be listed.
 pub fn read_found_line(line: &str, hidden_items: HiddenItems) -> Option<Entry> {
@@ -2042,6 +2050,15 @@ mod tests {
         assert!(entry.is_real_folder() && !entry.in_archive);
         fs::remove_dir_all(&folder).unwrap();
         assert_eq!(read_found_line(&line, HiddenItems::None), None);
+    }
+
+    #[test]
+    fn times_in_days_become_filetimes() {
+        // The Unix epoch, and noon two days later.
+        assert_eq!(filetime_from_days(25_569.0), 116_444_736_000_000_000);
+        let later = 116_444_736_000_000_000 + 60 * 3600 * 10_000_000;
+        assert_eq!(filetime_from_days(25_571.5), later);
+        assert_eq!(filetime_from_days(-200_000.0), 0);
     }
 
     #[test]

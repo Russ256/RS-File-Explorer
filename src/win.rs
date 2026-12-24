@@ -48,6 +48,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, PCWSTR, w};
 
+use crate::archive;
 use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
 use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
@@ -5178,7 +5179,7 @@ impl App {
             return;
         };
         if self.is_in_archive(index) {
-            self.run_in_archive(Path::new(&name), w!("open"));
+            self.open_in_archive(Path::new(&name), is_dir);
             return;
         }
         if is_dir && self.options.get().own_window {
@@ -5207,26 +5208,49 @@ impl App {
         };
     }
 
-    /// Does what the shell has for an item inside a ZIP file or the like, which has no path that
-    /// other programs could use: it unpacks a file to open it, and Explorer shows a folder.
-    fn run_in_archive(&self, path: &Path, verb: PCWSTR) {
+    /// Opens an item inside a ZIP file or the like. A file is unpacked for its app first, and
+    /// Explorer shows a folder.
+    fn open_in_archive(&self, path: &Path, is_dir: bool) {
+        if is_dir {
+            let explorer = wide(&expand_environment("%SystemRoot%\\explorer.exe"));
+            let arg = wide(&fs_model::command_line_arg(&path.to_string_lossy()));
+            unsafe {
+                ShellExecuteW(
+                    self.main,
+                    w!("open"),
+                    explorer.as_ptr(),
+                    arg.as_ptr(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            return;
+        }
+        match archive::unpack(self.main, path) {
+            Ok(Some(file)) => self.open_file(&file),
+            // Cancelled, or Windows has said what was wrong.
+            Ok(None) => {}
+            Err(_) => {
+                let text = w!("This file couldn't be unpacked to open it.");
+                let title = w!("RS File Explorer");
+                unsafe { MessageBoxW(self.main, text, title, MB_OK | MB_ICONERROR) };
+            }
+        }
+    }
+
+    /// Properties of an item inside a ZIP file or the like, which only the shell knows.
+    fn show_archived_properties(&self, path: &Path) {
         let path = wide_path(path);
         unsafe {
             let mut pidl = null_mut();
             if SHParseDisplayName(path.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) < 0 {
-                MessageBoxW(
-                    self.main,
-                    w!("Windows couldn't find this item in its file any more."),
-                    w!("RS File Explorer"),
-                    MB_OK | MB_ICONERROR,
-                );
                 return;
             }
             let mut run: SHELLEXECUTEINFOW = std::mem::zeroed();
             run.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
             run.fMask = SEE_MASK_INVOKEIDLIST;
             run.hwnd = self.main;
-            run.lpVerb = verb;
+            run.lpVerb = w!("properties");
             run.lpIDList = pidl.cast();
             run.nShow = SW_SHOWNORMAL;
             ShellExecuteExW(&mut run);
@@ -6152,7 +6176,7 @@ impl App {
         }
         if let Some(path) = self.target_path(target) {
             if matches!(target, Target::Item(index) if self.is_in_archive(index)) {
-                self.run_in_archive(&path, w!("properties"));
+                self.show_archived_properties(&path);
                 return;
             }
             let path = wide_path(&path);

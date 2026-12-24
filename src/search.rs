@@ -26,6 +26,9 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, GetProcessId, INFINITE, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
+use windows_sys::Win32::System::Time::{
+    FileTimeToSystemTime, SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime,
+};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
@@ -391,26 +394,75 @@ fn name(item: &Com, kind: SIGDN) -> Option<String> {
 /// The line for an item that is inside a ZIP file or the like. None if it is something else.
 fn archived(item: &Com) -> Option<String> {
     type GetAttributes = unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> HRESULT;
-    type GetTime =
-        unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut FILETIME) -> HRESULT;
     type GetNumber =
         unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut u64) -> HRESULT;
     let path = name(item, SIGDN_DESKTOPABSOLUTEPARSING)?;
     fs_model::archive_of(Path::new(&path))?;
     let item = item.query(&IID_ISHELLITEM2).ok()?;
-    let (mut attributes, mut time, mut size) = (0, FILETIME::default(), 0);
+    let (mut attributes, mut size) = (0, 0);
     unsafe {
-        // IShellItem::GetAttributes, and IShellItem2's GetFileTime and GetUInt64. What an item
-        // doesn't have stays 0.
+        // IShellItem::GetAttributes and IShellItem2::GetUInt64. What an item doesn't have
+        // stays 0.
         let get_attributes: GetAttributes = method(item.0, 6);
         get_attributes(item.0, SFGAO_FOLDER | SFGAO_STREAM, &mut attributes);
-        let get_time: GetTime = method(item.0, 14);
-        get_time(item.0, &DATE_MODIFIED, &mut time);
         let get_number: GetNumber = method(item.0, 18);
         get_number(item.0, &SIZE, &mut size);
     }
     // An archive in the archive is both.
     let is_dir = attributes & (SFGAO_FOLDER | SFGAO_STREAM) == SFGAO_FOLDER;
-    let time = u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
-    Some(fs_model::archived_line(&path, is_dir, size, time))
+    Some(fs_model::archived_line(
+        &path,
+        is_dir,
+        size,
+        modified(&item),
+    ))
+}
+
+/// When an item in an archive, as an IShellItem2, was changed, or 0 if that isn't known.
+fn modified(item: &Com) -> u64 {
+    /// A PROPVARIANT.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Value {
+        kind: u16,
+        reserved: [u16; 3],
+        value: u64,
+        rest: u64,
+    }
+    const VT_DATE: u16 = 7;
+    const VT_FILETIME: u16 = 64;
+    type GetProperty =
+        unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut Value) -> HRESULT;
+    let mut value = Value::default();
+    unsafe {
+        // IShellItem2::GetProperty, as GetFileTime takes no VT_DATE.
+        let get: GetProperty = method(item.0, 12);
+        if get(item.0, &DATE_MODIFIED, &mut value) < 0 {
+            return 0;
+        }
+    }
+    match value.kind {
+        VT_FILETIME => value.value,
+        VT_DATE => to_utc(fs_model::filetime_from_days(f64::from_bits(value.value))),
+        _ => 0,
+    }
+}
+
+/// Turns a FILETIME that is in local time, as ZIP files have it, into a usual one.
+fn to_utc(local: u64) -> u64 {
+    let time = FILETIME {
+        dwLowDateTime: local as u32,
+        dwHighDateTime: (local >> 32) as u32,
+    };
+    unsafe {
+        let (mut from, mut to) = (std::mem::zeroed(), std::mem::zeroed());
+        let mut time_utc = FILETIME::default();
+        let done = FileTimeToSystemTime(&time, &mut from) != 0
+            && TzSpecificLocalTimeToSystemTime(null(), &from, &mut to) != 0
+            && SystemTimeToFileTime(&to, &mut time_utc) != 0;
+        if !done {
+            return 0;
+        }
+        u64::from(time_utc.dwHighDateTime) << 32 | u64::from(time_utc.dwLowDateTime)
+    }
 }

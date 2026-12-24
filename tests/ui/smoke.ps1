@@ -985,6 +985,7 @@ try {
     Set-Content "$folder\packing\In zebraword\zebraword packed.txt" 'packed'
     Compress-Archive "$folder\packing\*" "$folder\pack.zip"
     Remove-Item -Recurse "$folder\packing"
+    Set-Content "$folder\pack.zip" -Stream 'Zone.Identifier' "[ZoneTransfer]`r`nZoneId=3"
     Set-Content "$folder\zebraword plain.txt" 'plain'
     Send-Keys '^f'
     Send-Keys 'zebraword{ENTER}'
@@ -1023,6 +1024,21 @@ try {
     Start-Sleep 1
     Save-Screen '13-search-in-zip-opened'
     & $opened | Stop-Process
+    $unpacked = @(Get-ChildItem -Recurse -File "$env:TEMP\RS File Explorer")
+    Check 'it was unpacked for that, marked as from the internet like the ZIP file' {
+        $unpacked.Count -eq 1 -and $unpacked[0].IsReadOnly -and (Get-Content $unpacked[0].FullName) -eq 'packed' -and
+            (Get-Content $unpacked[0].FullName -Stream 'Zone.Identifier') -contains 'ZoneId=3'
+    }
+    Remove-Item -Recurse -Force "$env:TEMP\RS File Explorer"
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    Click-Item 'In zebraword'
+    Send-Keys '{ENTER}'
+    $shown = { (New-Object -ComObject Shell.Application).Windows() | Where-Object LocationName -eq 'In zebraword' }
+    Check 'Explorer shows a folder in a ZIP file' $shown
+    Start-Sleep 1
+    Save-Screen '13-search-in-zip-folder'
+    & $shown | ForEach-Object { $_.Quit() }
+    Start-Sleep 1
     [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
     Click-Item 'zebraword packed.txt' -Right
     Click-Menu 'Open file location'
