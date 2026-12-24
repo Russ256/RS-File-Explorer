@@ -5015,23 +5015,17 @@ impl App {
         }
     }
 
-    /// "Open with" for the selected files, when the menu is for them. As in Explorer, there is
-    /// none when a folder is selected too.
+    /// "Open with" for the selected file. As in Explorer, there is none for a folder, or when
+    /// several items are selected.
     fn open_with_for(&self, target: Target) -> Option<OpenWith> {
-        // Explorer has no Open for more files than this, and looking them all up takes time.
-        const MOST: usize = 15;
         let Target::Item(_) = target else {
             return None;
         };
-        if send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) as usize > MOST {
+        let several = send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 1;
+        if several || self.folder_of(target).is_some() {
             return None;
         }
-        let items = self.selected_list_items();
-        if items.iter().any(|&(_, is_dir)| is_dir) {
-            return None;
-        }
-        let files: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
-        OpenWith::new(&files)
+        OpenWith::new(self.target_path(target)?)
     }
 
     // ---- Drag and drop ----
