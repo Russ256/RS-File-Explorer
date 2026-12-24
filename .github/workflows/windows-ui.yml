@@ -59,6 +59,21 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build
         run: cargo build --release
+      # For the tests of Linux in the navigation pane, which are skipped if this fails. WSL 1, as
+      # the runner can't start the virtual machine of WSL 2.
+      - name: Install a small Linux
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $site = 'https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64'
+          $file = "$env:RUNNER_TEMP\alpine.tar.gz"
+          Invoke-WebRequest "$site/alpine-minirootfs-3.22.0-x86_64.tar.gz" -OutFile $file
+          $wanted = ((Invoke-RestMethod "$site/alpine-minirootfs-3.22.0-x86_64.tar.gz.sha256") -split ' ')[0]
+          if ((Get-FileHash $file).Hash -ne $wanted) { throw 'Not the file that was meant' }
+          wsl.exe --import rsfe-linux "$env:RUNNER_TEMP\rsfe-linux" $file --version 1
+          if ($LASTEXITCODE) { throw "wsl --import gave $LASTEXITCODE" }
+          wsl.exe --distribution rsfe-linux -- uname -a
       - name: Drive the app
         shell: powershell
         run: ./tests/ui/smoke.ps1 -Exe target/release/rs-file-explorer.exe -Shots shots -LogShots

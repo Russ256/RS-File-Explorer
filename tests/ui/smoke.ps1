@@ -90,6 +90,14 @@ public static class Native {
         return parts.ToArray();
     }
 
+    // The rows of the tree and of Quick access.
+    public static Part[] TreeRows(IntPtr main) {
+        List<Part> parts = new List<Part>();
+        IntPtr tree = IntPtr.Zero;
+        while ((tree = FindWindowExW(main, tree, "SysTreeView32", null)) != IntPtr.Zero) AddParts(tree, parts);
+        return parts.ToArray();
+    }
+
     // The rows of the list in the Options dialog.
     public static Part[] OptionRows() {
         List<Part> parts = new List<Part>();
@@ -299,6 +307,19 @@ function Click-At([int] $x, [int] $y, [switch] $Right) {
     [Native]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
     [Native]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 700
+}
+
+function Find-InTree([string] $name) {
+    [Native]::TreeRows($app.MainWindowHandle) | Where-Object Name -eq $name | Select-Object -First 1
+}
+
+function Click-InTree([string] $name, [switch] $Right) {
+    if (-not (Wait-For { Find-InTree $name })) {
+        Save-Screen 'missing-in-tree'
+        throw "$name is not in the tree, only: $([Native]::TreeRows($app.MainWindowHandle).Name -join ', ')"
+    }
+    $row = Find-InTree $name
+    Click-At ($row.Left + $row.Width / 2) ($row.Top + $row.Height / 2) -Right:$Right
 }
 
 function Click-Item([string] $name, [switch] $Right) {
@@ -537,6 +558,12 @@ Set-Setting 'HideFileExt' 0
 # Windows Server shows no thumbnails unless it is told to.
 Set-Setting 'IconsOnly' 0
 
+# The Linux distributions, as WSL keeps them, and one that is made to look installed. While that
+# is there, WSL itself may fail, as the rest of what it keeps is missing.
+$linuxKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+$fakeLinux = "$linuxKey\{00000000-0000-0000-0000-0000$('{0:x8}' -f $PID)}"
+$hadLinuxKey = Test-Path $linuxKey
+
 $app = $null
 try {
     # What it says if it panics is kept, to be shown if it stops by itself.
@@ -655,6 +682,36 @@ try {
     }
     Send-Keys '{ESC}'
 
+    # Run as administrator. This computer's user is one already, and Windows doesn't ask it.
+    Set-Content "$folder\script.bat" '@echo ran> "%~dp0ran.log"'
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$folder\to-script.lnk")
+    $shortcut.TargetPath = "$folder\script.bat"
+    $shortcut.Save()
+    # A shortcut's extension is never shown.
+    Check 'the script and its shortcut are listed' { (Find-Item 'script.bat') -and (Find-Item 'to-script') }
+    foreach ($name in 'one.txt', 'Alpha') {
+        Click-Item $name -Right
+        Check "$name has no Run as administrator" {
+            (Find-MenuItem 'Properties') -and -not (Find-MenuItem 'Run as administrator')
+        }
+        Send-Keys '{ESC}'
+    }
+    Click-Item 'tool.exe' -Right
+    Check 'a program has Run as administrator' { Find-MenuItem 'Run as administrator' }
+    Send-Keys '{ESC}'
+    foreach ($name in 'script.bat', 'to-script') {
+        Click-Item $name -Right
+        Save-Screen "7-run-as-administrator-$name"
+        Click-Menu 'Run as administrator'
+        Check "Run as administrator runs $name" { Test-Path "$folder\ran.log" }
+        Start-Sleep 1
+        Remove-Item "$folder\ran.log" -ErrorAction SilentlyContinue
+        [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    }
+    # The steps below count what is in the folder.
+    Remove-Item "$folder\script.bat", "$folder\to-script.lnk"
+    Check 'the script and its shortcut are gone' { -not (Find-Item 'script.bat') -and -not (Find-Item 'to-script') }
+
     # The icons and shortcuts of the right-click menus.
     foreach ($name in 'one.txt', 'picture.png', 'tool.exe', 'Alpha') {
         Click-Item $name -Right
@@ -689,6 +746,75 @@ try {
     Send-Keys '%{LEFT}'
     Send-Keys '%{LEFT}'
     Check 'back in the folder' { Find-Item 'one.txt' }
+
+    # Linux, first with a real distribution if there is one that Windows itself can read.
+    $realLinux = '\\wsl.localhost\rsfe-linux'
+    $installed = Get-ChildItem $linuxKey -ErrorAction SilentlyContinue |
+        Where-Object { $_.GetValue('DistributionName') -eq 'rsfe-linux' }
+    $why = 'none is installed'
+    if ($installed) {
+        try { Get-ChildItem $realLinux -ErrorAction Stop | Out-Null; $why = '' } catch { $why = "$_" }
+    }
+    if (-not $why) {
+        Send-Keys '^l'
+        Send-Keys '\\wsl.localhost{ENTER}'
+        Check 'Linux lists the real distribution' { Find-Item 'rsfe-linux' }
+        Click-InTree 'Linux'
+        Send-Keys '{RIGHT}'
+        Click-InTree 'rsfe-linux'
+        Check 'the files of a distribution are listed' { (Find-Item 'etc') -and (Find-Item 'home') }
+        Save-Screen '20-linux-files'
+        Click-Item 'home'
+        Send-Keys '{ENTER}'
+        Check 'a Linux folder opens' { $app.Refresh(); $app.MainWindowTitle -like 'home -*' }
+        Send-Keys '^+n'
+        Send-Keys 'made here{ENTER}'
+        Check 'a folder can be made in Linux' { Test-Path "$realLinux\home\made here" }
+        Send-Keys '^l'
+        Send-Keys '/etc{ENTER}'
+        Check 'a path typed as in Linux works' { Find-Item 'passwd' }
+        Check 'links that lead nowhere in Windows are listed' { Find-Item 'mtab' }
+        Save-Screen '20-linux-etc'
+        Send-Keys '%{UP}'
+        Send-Keys '%{UP}'
+        Check 'up from a distribution is Linux' { $app.Refresh(); $app.MainWindowTitle -like 'Linux -*' }
+    } else {
+        Write-Host "SKIP  the files of a Linux distribution: $why"
+        Add-Result ':heavy_minus_sign: Skipped' "the files of a Linux distribution: $why"
+    }
+
+    # Then with one that only looks installed.
+    New-Item $fakeLinux -Force | Out-Null
+    Set-ItemProperty $fakeLinux 'DistributionName' 'Pretend-1.0'
+    Set-ItemProperty $fakeLinux 'State' 1 -Type DWord
+    Send-Keys '^l'
+    Send-Keys '\\wsl.localhost{ENTER}'
+    Send-Keys '{F5}'
+    Check 'Linux lists a new distribution' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'Linux -*' -and (Find-Item 'Pretend-1.0')
+    }
+    Check 'Linux is in the tree' { Find-InTree 'Linux' }
+    Save-Screen '20-linux'
+    Click-Item 'Pretend-1.0' -Right
+    Check 'a distribution can be opened but not deleted' {
+        (Find-MenuItem 'Open') -and -not (Find-MenuItem 'Delete')
+    }
+    Check-MenuIcons 'a Linux distribution'
+    Send-Keys '{ESC}'
+    Click-InTree 'Linux' -Right
+    Check-MenuIcons 'Linux'
+    Send-Keys '{ESC}'
+    Send-Keys '^+2'
+    Start-Sleep 1
+    Save-Screen '20-linux-large-icons'
+    Send-Keys '^+6'
+    Remove-Item $fakeLinux
+    Send-Keys '{F5}'
+    Check 'a distribution that was removed goes' { -not (Find-Item 'Pretend-1.0') }
+    Send-Keys '^l'
+    Send-Keys "$folder{ENTER}"
+    Check 'back from Linux' { Find-Item 'one.txt' }
 
     # The spacing of the menus and their submenus.
     Click-Item 'one.txt' -Right
@@ -983,6 +1109,7 @@ try {
     function Get-Boxes { "$('Index', 'System', 'Archives', 'Contents' | ForEach-Object { [Native]::OptionButton($boxes[$_])[3] })" }
     New-Item -ItemType Directory "$folder\packing\In zebraword" | Out-Null
     Set-Content "$folder\packing\In zebraword\zebraword packed.txt" 'packed'
+    Set-Content "$folder\packing\zebraword run.bat" '@echo ran'
     Compress-Archive "$folder\packing\*" "$folder\pack.zip"
     Remove-Item -Recurse "$folder\packing"
     Set-Content "$folder\pack.zip" -Stream 'Zone.Identifier' "[ZoneTransfer]`r`nZoneId=3"
@@ -1006,6 +1133,11 @@ try {
     }
     Start-Sleep 1
     Save-Screen '13-search-in-zip'
+    Click-Item 'zebraword run.bat' -Right
+    Check 'a script in a ZIP file has no Run as administrator' {
+        (Find-MenuItem 'Open') -and -not (Find-MenuItem 'Run as administrator')
+    }
+    Send-Keys '{ESC}'
     Click-Item 'zebraword packed.txt' -Right
     Check 'what is in a ZIP file can be opened' { Find-MenuItem 'Open' }
     Check 'but not deleted, renamed or cut' {
@@ -1254,6 +1386,58 @@ try {
             (Get-Setting 'HideFileExt') -eq 0 -and (Find-Item 'one.txt')
     }
 
+    # Keeping the settings separate from File Explorer's.
+    $share = 'Share these settings with File Explorer'
+    Set-Setting 'ShowStatusBar' 1
+    Check 'the settings are shared at first' { [Native]::HasStatusBar($app.MainWindowHandle) }
+    Pick-Options @($share, 'Show status bar') '17-separate'
+    Check 'separate settings change only the app' {
+        (Get-ItemProperty $own).ShareWithExplorer -eq 0 -and (Get-ItemProperty $own).ShowStatusBar -eq 0 -and
+            (Get-Setting 'ShowStatusBar') -eq 1 -and -not [Native]::HasStatusBar($app.MainWindowHandle)
+    }
+    Check 'and the others start as they were' { (Find-Item 'one.txt') -and (Find-Item 'hidden.txt') }
+    Set-Setting 'HideFileExt' 1
+    Set-Setting 'Hidden' 2
+    Set-Setting 'IconsOnly' 1
+    Start-Sleep 3
+    Check 'a change in Explorer leaves the app alone' { (Find-Item 'one.txt') -and (Find-Item 'hidden.txt') }
+    Send-Keys '^+2'
+    Send-Keys '{F5}'
+    Check 'the app has thumbnails though Explorer has icons only' { Test-Thumbnail }
+    Save-Screen '17-separate-thumbnails'
+    Pick-Options @('Always show icons, never thumbnails')
+    Start-Sleep 2
+    Check 'the app can have icons only too' { (Find-Item 'picture.png') -and -not (Test-Thumbnail) }
+    Pick-Options @('Always show icons, never thumbnails')
+    Check 'and thumbnails again, without changing Explorer' {
+        (Test-Thumbnail) -and (Get-Setting 'IconsOnly') -eq 1
+    }
+    Send-Keys '^+6'
+    Open-Options 'View'
+    Click-Options $share
+    Start-Sleep 1
+    Save-Screen '17-shared-again'
+    Send-Keys '{ENTER}'
+    Check 'sharing again uses what Explorer has' {
+        (Find-Item 'one') -and -not (Find-Item 'hidden.txt') -and -not (Find-Item 'hidden') -and
+            [Native]::HasStatusBar($app.MainWindowHandle)
+    }
+    Check 'and changes nothing there' {
+        (Get-Setting 'HideFileExt') -eq 1 -and (Get-Setting 'Hidden') -eq 2 -and
+            (Get-Setting 'IconsOnly') -eq 1 -and (Get-Setting 'ShowStatusBar') -eq 1
+    }
+    Pick-Options @($share)
+    Check "the app's own settings come back" {
+        (Find-Item 'one.txt') -and (Find-Item 'hidden.txt') -and -not [Native]::HasStatusBar($app.MainWindowHandle)
+    }
+    Pick-Options @($share, 'Hide extensions for known file types')
+    Check 'a setting changed along with sharing changes in Explorer' {
+        (Get-Setting 'HideFileExt') -eq 0 -and (Get-Setting 'Hidden') -eq 2 -and (Find-Item 'one.txt')
+    }
+    Set-Setting 'Hidden' 1
+    Set-Setting 'IconsOnly' 0
+    Check 'and Explorer changes the app again' { Find-Item 'hidden.txt' }
+
     # Browse folders, which isn't shared with File Explorer.
     $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
     Set-Setting 'ShowStatusBar' 1
@@ -1416,6 +1600,8 @@ try {
         $app.WaitForExit(5000) | Out-Null
     }
     Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
+    Remove-Item $fakeLinux -ErrorAction SilentlyContinue
+    if (-not $hadLinuxKey -and -not (Get-ChildItem $linuxKey -ErrorAction SilentlyContinue)) { Remove-Item $linuxKey -ErrorAction SilentlyContinue }
     foreach ($name in $settings) { Set-Setting $name $before[$name] }
     Set-Setting 'FullPath' $fullPathBefore 'CabinetState'
 }

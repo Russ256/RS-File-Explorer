@@ -58,6 +58,7 @@ use crate::fs_model::{
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
+use crate::linux;
 use crate::new_menu::NewMenu;
 use crate::open_with::{self, OpenWith, Opener};
 use crate::options::{self, ExplorerSettings, Options, Underline, WM_OPTIONS_PICKED};
@@ -228,6 +229,7 @@ const MENU_NEW_WINDOW: i32 = 10;
 const MENU_PIN: i32 = 11;
 const MENU_TERMINAL: i32 = 12;
 const MENU_LOCATION: i32 = 13;
+const MENU_RUN_AS_ADMIN: i32 = 14;
 /// The space above and below the icons of menus, which sets their items apart.
 const MENU_ICON_MARGIN: f32 = 3.0;
 
@@ -740,16 +742,22 @@ fn tree_next(tree: HWND, flag: u32, item: HTREEITEM) -> HTREEITEM {
 }
 
 /// Rebuilds the folder path of a tree item from the item and its parents. "This PC", the
-/// root, has an empty path.
+/// first root, has an empty path. The other root is Linux.
 fn tree_item_path(tree: HWND, mut item: HTREEITEM) -> PathBuf {
     let mut names = Vec::new();
     loop {
         let parent = tree_next(tree, TVGN_PARENT, item);
-        if parent == 0 {
+        let this_pc = tree_next(tree, TVGN_ROOT, 0);
+        if item == 0 || item == this_pc {
             return PathBuf::new();
         }
+        if parent == 0 {
+            let mut path = PathBuf::from(linux::root());
+            path.extend(names.iter().rev());
+            return path;
+        }
         let (text, param) = tree_item(tree, item);
-        if tree_next(tree, TVGN_PARENT, parent) == 0 {
+        if parent == this_pc {
             let mut path = PathBuf::from(format!("{}:\\", param as u8 as char));
             path.extend(names.iter().rev());
             return path;
@@ -1250,8 +1258,8 @@ impl App {
                 if options != saved {
                     options::save_search(options);
                 }
-                // This PC itself has only drives.
-                let subfolders = options.subfolders || self.showing_drives();
+                // This PC itself has only drives, and Linux only distributions.
+                let subfolders = options.subfolders || self.showing_roots();
                 self.start_search(Query { text, subfolders });
             }
         }
@@ -1777,7 +1785,7 @@ impl App {
             self.cancel_address_edit();
             return;
         };
-        if path.is_dir() {
+        if path.is_dir() || fs_model::is_linux_root(&path) {
             self.cancel_address_edit();
             self.go_to(&path);
         } else if path.is_file() {
@@ -1820,9 +1828,20 @@ impl App {
         self.current.borrow().as_os_str().is_empty()
     }
 
-    /// Whether the contents pane lists the drives.
-    fn showing_drives(&self) -> bool {
-        self.showing_this_pc() && !self.searching()
+    /// The root of the tree that holds the Linux distributions, or 0 if there are none.
+    fn linux(&self) -> HTREEITEM {
+        tree_next(self.tree, TVGN_NEXT, self.this_pc())
+    }
+
+    /// Whether the contents pane lists the Linux distributions.
+    fn showing_linux(&self) -> bool {
+        fs_model::is_linux_root(&self.current.borrow()) && !self.searching()
+    }
+
+    /// Whether the contents pane lists the drives or the Linux distributions. Those can't be
+    /// renamed, deleted and so on, and nothing can be put beside them.
+    fn showing_roots(&self) -> bool {
+        self.showing_this_pc() && !self.searching() || self.showing_linux()
     }
 
     /// Starts the tree: "This PC", open, with the drives in it.
@@ -1831,6 +1850,33 @@ impl App {
         let item = tree_insert(self.tree, TVI_ROOT, TVI_LAST, "This PC", icon, icon, 0);
         self.sync_drives();
         send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
+        self.sync_linux();
+    }
+
+    /// Brings "Linux" in the tree up to date with the distributions that are installed, leaving
+    /// the branches under them open. As in Explorer, it is only there if there are any, and
+    /// the user hasn't taken it out.
+    fn sync_linux(&self) {
+        let distributions = linux_entries();
+        let mut item = self.linux();
+        if distributions.is_empty() || linux::is_unpinned() {
+            if item != 0 {
+                send(self.tree, TVM_DELETEITEM, 0, item);
+            }
+            return;
+        }
+        if item == 0 {
+            let icon = linux::icon().unwrap_or_else(|| self.distribution_icon());
+            let icon = self.row_icon(icon);
+            item = tree_insert(self.tree, TVI_ROOT, TVI_LAST, "Linux", icon, icon, 0);
+        }
+        self.sync_item(item, Path::new(linux::root()), &distributions);
+    }
+
+    /// The icon of a Linux distribution, in the system image list: that of a network share,
+    /// which is what it is to Windows.
+    fn distribution_icon(&self) -> i32 {
+        stock_icon(SIID_SERVERSHARE).unwrap_or(self.folder_icon)
     }
 
     /// Brings the drives in the tree up to date, leaving the branches under them open.
@@ -1941,6 +1987,7 @@ impl App {
             return;
         }
         let path = tree_item_path(self.tree, item);
+        let _busy = BusyCursor::for_folder(&path);
         let folders = self.read_folder(&path, true).unwrap_or_default();
         if folders.is_empty() {
             tree_set_has_children(self.tree, item, false);
@@ -1955,10 +2002,12 @@ impl App {
 
     /// Adds a subfolder of `parent` (whose path is `path`) to the tree.
     fn insert_folder(&self, parent: HTREEITEM, path: &Path, name: &str, hidden: bool) {
-        let icons = (
-            self.row_icon(self.folder_icon),
-            self.row_icon(self.folder_open_icon),
-        );
+        let icons = if parent == self.linux() {
+            (self.distribution_icon(), self.distribution_icon())
+        } else {
+            (self.folder_icon, self.folder_open_icon)
+        };
+        let icons = (self.row_icon(icons.0), self.row_icon(icons.1));
         let child = tree_insert(
             self.tree,
             parent,
@@ -1994,40 +2043,58 @@ impl App {
 
     fn find_child(&self, parent: HTREEITEM, name: &str) -> HTREEITEM {
         let mut child = tree_next(self.tree, TVGN_CHILD, parent);
+        let mut found = 0;
         while child != 0 {
-            if tree_item(self.tree, child).0.eq_ignore_ascii_case(name) {
+            let text = tree_item(self.tree, child).0;
+            if text == name {
                 return child;
+            }
+            // Linux can have both "Notes" and "notes" in a folder, so go on looking.
+            if found == 0 && text.eq_ignore_ascii_case(name) {
+                found = child;
             }
             child = tree_next(self.tree, TVGN_NEXT, child);
         }
-        0
+        found
+    }
+
+    /// The tree item that a path starts from, and the names under it that lead to the folder.
+    /// The item is 0 if the tree doesn't have it, as for a network share.
+    fn tree_start(&self, path: &Path) -> (HTREEITEM, Vec<String>) {
+        use std::path::Component;
+        if let Some((_, names)) = fs_model::linux_path(path) {
+            return (self.linux(), names);
+        }
+        // An empty path is "This PC"; any other starts with a drive (or a network share).
+        let mut item = self.this_pc();
+        let mut names = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => item = self.find_drive(prefix),
+                Component::Normal(name) => names.push(name.to_string_lossy().into_owned()),
+                _ => {}
+            }
+        }
+        (item, names)
     }
 
     /// Finds a folder's item in the tree, opening branches on the way. Returns the item and
     /// whether it is the folder itself; if the tree doesn't have the folder (a hidden one,
     /// say, or one that no longer exists), the deepest folder on its path that it does have.
     fn open_tree_to(&self, path: &Path) -> (HTREEITEM, bool) {
-        use std::path::Component;
-        // An empty path is "This PC"; any other starts with a drive (or a network share).
-        let mut item = self.this_pc();
-        for component in path.components() {
-            match component {
-                Component::Prefix(prefix) => item = self.find_drive(prefix),
-                Component::Normal(name) if item != 0 => {
-                    send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
-                    let child = self.find_child(item, &name.to_string_lossy());
-                    if child == 0 {
-                        return (item, false);
-                    }
-                    item = child;
-                }
-                _ => {}
-            }
-            if item == 0 {
-                return (0, false);
-            }
+        let (mut item, names) = self.tree_start(path);
+        if item == 0 {
+            return (0, false);
         }
-        (item, item != 0)
+        for name in names {
+            send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
+            let child = self.find_child(item, &name);
+            if child == 0 {
+                return (item, false);
+            }
+            item = child;
+        }
+        (item, true)
     }
 
     /// Goes to a folder, or "This PC" for an empty path (from the address bar, Back, Forward or
@@ -2125,7 +2192,7 @@ impl App {
 
     /// Enables the toolbar's buttons that have something to act on.
     fn update_commands(&self) {
-        let in_folder = !self.showing_drives();
+        let in_folder = !self.showing_roots();
         // Nothing can be put in the results of a search.
         let searching = self.searching();
         // Drives can't be cut, copied, renamed or deleted.
@@ -2516,8 +2583,11 @@ impl App {
             let menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING, SUBFOLDERS, w!("&All subfolders"));
             menu_icons.add(menu, 0, &icons::ALL_SUBFOLDERS, mark(query.subfolders));
-            // This PC itself has only drives.
-            let grey = if self.showing_drives() { MF_GRAYED } else { 0 };
+            // This PC itself has only drives, and Linux only distributions. (Those aren't what
+            // is shown now, but where the search is.)
+            let folder = self.current.borrow().clone();
+            let has_files = !folder.as_os_str().is_empty() && !fs_model::is_linux_root(&folder);
+            let grey = if !has_files { MF_GRAYED } else { 0 };
             AppendMenuW(menu, MF_STRING | grey, FOLDER_ONLY, w!("&Current folder"));
             menu_icons.add(menu, 1, &icons::CURRENT_FOLDER, mark(!query.subfolders));
             let (first, last) = (SUBFOLDERS as u32, FOLDER_ONLY as u32);
@@ -2765,7 +2835,7 @@ impl App {
                 PROPERTIES,
                 w!("&Properties\tAlt+Enter"),
                 glyph(w!("\u{E90F}")),
-                true,
+                !self.is_linux(target),
             )],
             vec![
                 (OPTIONS, w!("&Options"), glyph(w!("\u{E713}")), true),
@@ -2874,15 +2944,18 @@ impl App {
             self.reload_branch(item);
         }
         if !self.searching() {
+            // The tree has gone elsewhere if this was Linux and its last distribution is gone.
+            let path = self.current.borrow().clone();
             self.show_folder(path);
         }
     }
 
-    /// Re-reads a tree item's subfolders, keeping it open if it was. For "This PC", looks for
-    /// drives that came or went.
+    /// Re-reads a tree item's subfolders, keeping it open if it was. For "This PC" and Linux,
+    /// looks for drives and distributions that came or went.
     fn reload_branch(&self, item: HTREEITEM) {
-        if item == self.this_pc() {
+        if item == self.this_pc() || item == self.linux() {
             self.sync_drives();
+            self.sync_linux();
             return;
         }
         let state = send(
@@ -2932,6 +3005,8 @@ impl App {
         let key = if fs_model::is_drive_root(&entry.name) {
             // Noted by `sync_drives`.
             entry.name.clone()
+        } else if self.showing_linux() {
+            "\\linux".to_owned()
         } else if entry.is_dir {
             "\\folder".to_owned()
         } else {
@@ -2946,11 +3021,14 @@ impl App {
         } else {
             (wide(&format!("file.{key}")), FILE_ATTRIBUTE_NORMAL)
         };
-        let info = shell_info(
+        let mut info = shell_info(
             &sample,
             attributes,
             SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME,
         );
+        if key == "\\linux" {
+            info.iIcon = self.distribution_icon();
+        }
         let mut type_name = from_wide(&info.szTypeName);
         if type_name.is_empty() {
             type_name = if key.is_empty() {
@@ -2992,6 +3070,9 @@ impl App {
         if path.as_os_str().is_empty() {
             return Ok(self.drive_entries());
         }
+        if fs_model::is_linux_root(path) {
+            return Ok(linux_entries());
+        }
         fs_model::read_folder(
             path,
             folders_only,
@@ -3009,6 +3090,7 @@ impl App {
     }
 
     fn show_folder(&self, path: PathBuf) {
+        let _busy = BusyCursor::for_folder(&path);
         // Watch before reading, so a change made in between isn't missed.
         self.watch_folder(&path);
         self.end_search();
@@ -3075,7 +3157,7 @@ impl App {
     /// can while Explorer shows the folder.)
     fn watch_folder(&self, folder: &Path) {
         self.stop_watching();
-        if folder.as_os_str().is_empty() {
+        if folder.as_os_str().is_empty() || fs_model::is_linux_root(folder) {
             return;
         }
         // The folder holding it is watched too, to notice this one being renamed or deleted.
@@ -3558,8 +3640,8 @@ impl App {
             return None;
         }
         let items = match target {
-            Target::Tree(item) if item == self.this_pc() => return None,
-            Target::Tree(item) => vec![(tree_item_path(self.tree, item), true)],
+            // Nor can "This PC" and Linux be pinned.
+            Target::Tree(_) => vec![(self.target_path(target)?, true)],
             Target::Item(_) if self.archived_selected() => return None,
             Target::Item(_) => self.selected_list_items(),
             Target::Quick(index) => {
@@ -3635,10 +3717,10 @@ impl App {
 
     /// Applies and saves options picked in this window.
     fn change_options(&self, options: Options) {
-        let old = self.options.get().explorer;
+        let old = self.options.get();
         self.apply_options(options);
         // Both, even if the first fails.
-        if !(options.save() & options.explorer.save(old)) {
+        if !(options.save() & options.save_shared(old)) {
             unsafe {
                 MessageBoxW(
                     self.main,
@@ -3713,7 +3795,7 @@ impl App {
         self.select_quick_link();
         self.set_clicks();
         let (was, now) = (old.explorer, options.explorer);
-        self.pictures.set_icons_only(now.icons_only);
+        self.pictures.set_icons_only(now.icons_only, options.share);
         if was.compact != now.compact {
             self.close_filter();
             self.keep_place(|| {
@@ -3773,10 +3855,16 @@ impl App {
         }
         // Removing the selected folder from the tree would select, and show, another one.
         self.quiet_select.set(true);
-        let mut drive = tree_next(self.tree, TVGN_CHILD, self.this_pc());
-        while drive != 0 {
-            self.reread_branches(drive);
-            drive = tree_next(self.tree, TVGN_NEXT, drive);
+        for root in [self.this_pc(), self.linux()] {
+            // Without Linux that is 0, whose first child would be This PC.
+            let mut item = match root {
+                0 => 0,
+                root => tree_next(self.tree, TVGN_CHILD, root),
+            };
+            while item != 0 {
+                self.reread_branches(item);
+                item = tree_next(self.tree, TVGN_NEXT, item);
+            }
         }
         let current = self.current.borrow().clone();
         let shown = !current.as_os_str().is_empty();
@@ -4039,12 +4127,15 @@ impl App {
         }
     }
 
-    /// How to group these items. Drives aren't grouped, as they have none of the columns.
+    /// How to group these items. Drives and Linux distributions aren't grouped, as they have none
+    /// of the columns.
     fn grouped_by(&self, entries: &[Entry]) -> Option<(Column, bool)> {
         let drives = entries
             .first()
             .is_some_and(|entry| fs_model::is_drive_root(&entry.name));
-        self.group_by.get().filter(|_| !drives)
+        self.group_by
+            .get()
+            .filter(|_| !drives && !self.showing_linux())
     }
 
     /// The groups that items sorted by `sort_entries` are in. None if they aren't grouped.
@@ -5032,7 +5123,10 @@ impl App {
         };
         let folder = self.current.borrow();
         let faded = self.is_faded(entry);
-        if self.pictures.draw(dc, &square, entry, &folder, faded) {
+        // Asking for a Linux distribution's would start it.
+        if !fs_model::is_linux_root(&folder)
+            && self.pictures.draw(dc, &square, entry, &folder, faded)
+        {
             return;
         }
         let icon = self.kinds.borrow()[entry.kind as usize].system_icon;
@@ -5195,11 +5289,24 @@ impl App {
 
     /// Opens a file with its usual app, or runs it if it is a program.
     fn open_file(&self, path: &Path) {
+        self.shell_execute(path, w!("open"));
+    }
+
+    /// "Run as administrator": Windows asks for permission first. For a shortcut, it runs the
+    /// program that it leads to.
+    fn run_as_admin(&self, target: Target) {
+        if let Some(path) = self.target_path(target) {
+            self.shell_execute(&path, w!("runas"));
+        }
+    }
+
+    /// Has Windows do one of the things that a file's type has, by its name in the registry.
+    fn shell_execute(&self, path: &Path, verb: PCWSTR) {
         let path = wide_path(path);
         unsafe {
             ShellExecuteW(
                 self.main,
-                w!("open"),
+                verb,
                 path.as_ptr(),
                 null(),
                 null(),
@@ -5279,6 +5386,7 @@ impl App {
 
     // ---- Right-click menu and Properties ----
 
+    /// The path of a target. "This PC" has none, and Linux none that files can be in.
     fn target_path(&self, target: Target) -> Option<PathBuf> {
         let path = match target {
             Target::Tree(item) => tree_item_path(self.tree, item),
@@ -5289,7 +5397,8 @@ impl App {
             Target::Quick(index) => self.quick_links.borrow().get(index)?.path.clone(),
             Target::CurrentFolder => self.current.borrow().clone(),
         };
-        (!path.as_os_str().is_empty()).then_some(path)
+        let holds_files = !path.as_os_str().is_empty() && !fs_model::is_linux_root(&path);
+        holds_files.then_some(path)
     }
 
     /// The item the keyboard is on in the focused pane, for the menu key and Alt+Enter.
@@ -5348,12 +5457,22 @@ impl App {
         }
     }
 
+    /// Whether a target is Linux itself, which holds the distributions.
+    fn is_linux(&self, target: Target) -> bool {
+        match target {
+            Target::Tree(item) => item != 0 && item == self.linux(),
+            Target::CurrentFolder => fs_model::is_linux_root(&self.current.borrow()),
+            _ => false,
+        }
+    }
+
     /// "Open in new window": starts another copy of the app showing the folder or drive, or
     /// "This PC", which is what it shows without a folder to open.
     fn open_in_new_window(&self, target: Target) {
         let arg = match self.folder_of(target) {
             Some(folder) => fs_model::command_line_arg(&folder.to_string_lossy()),
             None if self.is_this_pc(target) => String::new(),
+            None if self.is_linux(target) => fs_model::command_line_arg(linux::root()),
             None => return,
         };
         let Ok(exe) = std::env::current_exe() else {
@@ -5405,16 +5524,17 @@ impl App {
         };
     }
 
-    /// Files and folders can be deleted; "This PC", drives, what is inside a ZIP file and the folder
-    /// being shown (from empty space in the list) can't.
+    /// Files and folders can be deleted; "This PC", drives, Linux and its distributions, what is
+    /// inside a ZIP file, and the folder being shown (from empty space in the list) can't.
     fn can_delete(&self, target: Target) -> bool {
         match target {
             Target::Tree(item) => {
+                // Neither a root nor right under one.
                 let parent = tree_next(self.tree, TVGN_PARENT, item);
-                parent != 0 && parent != self.this_pc()
+                parent != 0 && tree_next(self.tree, TVGN_PARENT, parent) != 0
             }
             Target::Item(index) => {
-                !self.showing_drives() && !self.is_in_archive(index) && !self.archived_selected()
+                !self.showing_roots() && !self.is_in_archive(index) && !self.archived_selected()
             }
             Target::Quick(_) | Target::CurrentFolder => false,
         }
@@ -5720,20 +5840,12 @@ impl App {
 
     /// Finds a folder's item in the tree, without opening any branches.
     fn find_tree_item(&self, path: &Path) -> HTREEITEM {
-        use std::path::Component;
-        // An empty path is "This PC"; any other starts with a drive (or a network share).
-        let mut item = self.this_pc();
-        for component in path.components() {
-            match component {
-                Component::Prefix(prefix) => item = self.find_drive(prefix),
-                Component::Normal(name) if item != 0 => {
-                    item = self.find_child(item, &name.to_string_lossy());
-                }
-                _ => {}
-            }
+        let (mut item, names) = self.tree_start(path);
+        for name in names {
             if item == 0 {
                 return 0;
             }
+            item = self.find_child(item, &name);
         }
         item
     }
@@ -6218,8 +6330,9 @@ impl App {
         } else {
             return;
         };
-        let is_this_pc = self.is_this_pc(target);
-        if self.target_path(target).is_none() && !is_this_pc {
+        let is_linux = self.is_linux(target);
+        let is_root = is_linux || self.is_this_pc(target);
+        if self.target_path(target).is_none() && !is_root {
             return;
         }
 
@@ -6258,6 +6371,7 @@ impl App {
         let new_menu = self.new_menu_for(target);
         *self.new_menu.borrow_mut() = new_menu.clone();
         let open_icon = self.open_icon(target, open_with.as_deref());
+        let can_run_as_admin = self.can_run_as_admin(target, open_with.as_deref());
         let glyph = MenuPicture::Glyph;
         let mut menu_icons = MenuIcons::new(self.icon_size());
         let command = unsafe {
@@ -6283,11 +6397,16 @@ impl App {
                         menu_icons.add_unmarked(menu, 1, glyph(w!("\u{E7AC}")), true);
                     }
                 }
+                if can_run_as_admin {
+                    let text = w!("Ru&n as administrator");
+                    let shield = glyph(w!("\u{E7EF}"));
+                    menu_icons.append(menu, MENU_RUN_AS_ADMIN, text, shield, true);
+                }
                 if in_results {
                     let text = w!("Open file &location");
                     menu_icons.append(menu, MENU_LOCATION, text, glyph(w!("\u{E8DA}")), true);
                 }
-                if is_this_pc || is_folder {
+                if is_root || is_folder {
                     let text = w!("Open in new &window");
                     menu_icons.append(menu, MENU_NEW_WINDOW, text, glyph(w!("\u{E8A7}")), true);
                 }
@@ -6312,7 +6431,7 @@ impl App {
                 let copy = glyph(w!("\u{E8C8}"));
                 menu_icons.append(menu, MENU_COPY, w!("&Copy\tCtrl+C"), copy, true);
             }
-            if !is_this_pc {
+            if !is_root {
                 let text = w!("Copy &as path\tCtrl+Shift+C");
                 let picture = MenuPicture::Drawn(&icons::COPY_PATH);
                 menu_icons.append(menu, MENU_COPY_PATH, text, picture, true);
@@ -6322,7 +6441,7 @@ impl App {
                 let paste = glyph(w!("\u{E77F}"));
                 menu_icons.append(menu, MENU_PASTE, w!("&Paste\tCtrl+V"), paste, can_paste);
             }
-            if !is_this_pc {
+            if !is_root {
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
             if self.can_delete(target) {
@@ -6345,7 +6464,8 @@ impl App {
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
             let text = w!("P&roperties\tAlt+Enter");
-            menu_icons.append(menu, MENU_PROPERTIES, text, glyph(w!("\u{E90F}")), true);
+            let picture = glyph(w!("\u{E90F}"));
+            menu_icons.append(menu, MENU_PROPERTIES, text, picture, !is_linux);
             let command = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -6376,6 +6496,7 @@ impl App {
         match (command, target) {
             (MENU_OPEN, Target::Tree(item)) => self.select_tree_item(item),
             (MENU_OPEN, Target::Item(index)) => self.activate(index),
+            (MENU_RUN_AS_ADMIN, _) => self.run_as_admin(target),
             (MENU_LOCATION, Target::Item(index)) => self.open_location(index),
             (MENU_OPEN, Target::Quick(index)) => self.open_quick_link(index),
             (MENU_PIN, _) => {
@@ -6496,32 +6617,44 @@ impl App {
         }
     }
 
+    /// The extension, with its dot, of the file that opening a target opens: for a shortcut, that
+    /// of the file it leads to, which `open_with` has. None if the target isn't a file.
+    fn opened_extension(&self, target: Target, open_with: Option<&OpenWith>) -> Option<String> {
+        let Target::Item(index) = target else {
+            return None;
+        };
+        let entries = self.entries.borrow();
+        let entry = entries.get(index as usize).filter(|e| !e.is_dir)?;
+        let extension = match open_with {
+            Some(open_with) => open_with.extension(),
+            None => fs_model::dotted_extension(entry.file_name()),
+        };
+        Some(extension.to_string())
+    }
+
+    /// Whether the right-click menu has "Run as administrator": for one program, a script such as
+    /// a .bat file, or a shortcut to either. Not for one in a ZIP file, which has to be unpacked.
+    fn can_run_as_admin(&self, target: Target, open_with: Option<&OpenWith>) -> bool {
+        send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) <= 1
+            && !self.archived_selected()
+            && (self.opened_extension(target, open_with))
+                .is_some_and(|extension| open_with::runs_as_admin(&extension))
+    }
+
     /// The icon for Open on the right-click menu, as `icon_size` rows of pixels ready for a menu:
     /// a file's is that of the app that opens it, and anything else has its own. None if the
     /// file's type has no app.
     fn open_icon(&self, target: Target, open_with: Option<&OpenWith>) -> Option<Vec<u32>> {
-        if let Target::Item(index) = target {
-            let (name, is_dir) = {
-                let entries = self.entries.borrow();
-                let entry = entries.get(index as usize)?;
-                (entry.file_name().to_string(), entry.is_dir)
-            };
-            if !is_dir {
-                // For a shortcut, `open_with` has the type of the file that it leads to.
-                let extension = match open_with {
-                    Some(open_with) => open_with.extension(),
-                    None => fs_model::dotted_extension(&name),
-                };
-                match open_with::opener(extension) {
-                    Opener::App(app) => {
-                        let icon = open_with::opener_icon(&app, self.icon_size())?;
-                        let pixels = self.menu_pixels(icon);
-                        unsafe { DeleteObject(icon) };
-                        return pixels;
-                    }
-                    Opener::Itself => {}
-                    Opener::None => return None,
+        if let Some(extension) = self.opened_extension(target, open_with) {
+            match open_with::opener(&extension) {
+                Opener::App(app) => {
+                    let icon = open_with::opener_icon(&app, self.icon_size())?;
+                    let pixels = self.menu_pixels(icon);
+                    unsafe { DeleteObject(icon) };
+                    return pixels;
                 }
+                Opener::Itself => {}
+                Opener::None => return None,
             }
         }
         let icon = match target {
@@ -7725,7 +7858,8 @@ fn filetime_now() -> u64 {
 }
 
 /// The address bar's parts for a folder: its drive (by its shell name, "Local Disk (C:)")
-/// or network share, then each folder down to it. For an empty path, "This PC".
+/// or network share, or Linux and its distribution, then each folder down to it. For an empty
+/// path, "This PC".
 fn build_crumbs(path: &Path) -> Vec<Crumb> {
     use std::path::Component;
     if path.as_os_str().is_empty() {
@@ -7735,6 +7869,20 @@ fn build_crumbs(path: &Path) -> Vec<Crumb> {
         }];
     }
     let mut crumbs = Vec::new();
+    if let Some((mut so_far, names)) = fs_model::linux_path(path) {
+        crumbs.push(Crumb {
+            label: "Linux".into(),
+            path: so_far.clone(),
+        });
+        for name in names {
+            so_far.push(&name);
+            crumbs.push(Crumb {
+                label: name,
+                path: so_far.clone(),
+            });
+        }
+        return crumbs;
+    }
     let mut so_far = PathBuf::new();
     for component in path.components() {
         match component {
@@ -7778,12 +7926,44 @@ fn expand_environment(text: &str) -> String {
 
 /// A folder's name as the shell shows it: "Documents", or "Local Disk (C:)" for a drive.
 fn display_name(path: &Path) -> String {
+    if let Some((_, names)) = fs_model::linux_path(path) {
+        return names.into_iter().next_back().unwrap_or("Linux".into());
+    }
     let info = shell_info(&wide_path(path), 0, SHGFI_DISPLAYNAME);
     let name = from_wide(&info.szDisplayName);
     if name.is_empty() {
         path.display().to_string()
     } else {
         name
+    }
+}
+
+/// The Linux distributions, as the contents of Linux.
+fn linux_entries() -> Vec<Entry> {
+    let entry = |name| Entry {
+        name,
+        is_dir: true,
+        ..Entry::default()
+    };
+    linux::distributions().into_iter().map(entry).collect()
+}
+
+/// Shows that the app is busy, until dropped.
+struct BusyCursor(HCURSOR);
+
+impl BusyCursor {
+    /// For reading a folder, if that is a Linux distribution's: Windows may first have to start
+    /// it, which takes a few seconds.
+    fn for_folder(path: &Path) -> Option<BusyCursor> {
+        let (_, names) = fs_model::linux_path(path)?;
+        let wait = || unsafe { SetCursor(LoadCursorW(null_mut(), IDC_WAIT)) };
+        (!names.is_empty()).then(|| BusyCursor(wait()))
+    }
+}
+
+impl Drop for BusyCursor {
+    fn drop(&mut self) {
+        unsafe { SetCursor(self.0) };
     }
 }
 
@@ -8766,7 +8946,8 @@ pub fn run() {
         APP.with(|cell| {
             let _ = cell.set(app);
             let app = cell.get().expect("app was just set");
-            app.pictures.set_icons_only(options.explorer.icons_only);
+            app.pictures
+                .set_icons_only(options.explorer.icons_only, options.share);
             app.set_clicks();
             app.size_rows();
             app.add_this_pc();
@@ -8797,7 +8978,7 @@ pub fn run() {
         // A folder to open with, from "Open in new window" (or a shortcut or command line).
         if let Some(arg) = std::env::args_os().nth(1) {
             let path = PathBuf::from(arg);
-            if path.is_dir() {
+            if path.is_dir() || fs_model::is_linux_root(&path) {
                 APP.with(|cell| {
                     if let Some(app) = cell.get() {
                         // Back shouldn't lead to "This PC", which was only passed through.

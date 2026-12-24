@@ -96,11 +96,14 @@ impl Running {
                     break;
                 };
                 // The index can have items that are gone, and ones that aren't to be shown.
-                // Drives and the folder itself aren't in the folder.
+                // Drives, Linux distributions and the folder itself aren't in the folder.
                 let Some(entry) = fs_model::read_found_line(&line, hidden_items) else {
                     continue;
                 };
-                if Path::new(&entry.name) == folder || fs_model::is_drive_root(&entry.name) {
+                let path = Path::new(&entry.name);
+                let is_distribution =
+                    fs_model::linux_path(path).is_some_and(|(_, names)| names.len() < 2);
+                if path == folder || fs_model::is_drive_root(&entry.name) || is_distribution {
                     continue;
                 }
                 if count == LIMIT {
