@@ -6,14 +6,15 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, REG_BINARY, REG_DWORD, REG_NOTIFY_CHANGE_LAST_SET,
-    REG_OPTION_NON_VOLATILE, REG_QWORD, REG_ROUTINE_FLAGS, REG_VALUE_TYPE, RRF_RT_REG_BINARY,
-    RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RegCreateKeyExW, RegGetValueW, RegNotifyChangeKeyValue,
-    RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_BINARY, REG_DWORD,
+    REG_NOTIFY_CHANGE_LAST_SET, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_ROUTINE_FLAGS,
+    REG_VALUE_TYPE, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RRF_RT_REG_SZ,
+    RegCreateKeyExW, RegGetValueW, RegNotifyChangeKeyValue, RegSetKeyValueW,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
@@ -25,13 +26,27 @@ const VIEW_TAB: PCWSTR = 3 as PCWSTR;
 const LIST: i32 = 100;
 const SAME_WINDOW: i32 = 110;
 const OWN_WINDOW: i32 = 111;
-/// The picture beside those two, and the icons of shell32.dll that Explorer has there: one window
-/// for the first, and several for the second.
-const PICTURE: i32 = 112;
+const SINGLE_CLICK: i32 = 120;
+const DOUBLE_CLICK: i32 = 121;
+const UNDERLINE_AS_BROWSER: i32 = 122;
+const UNDERLINE_POINTED: i32 = 123;
+/// The pictures beside the choices of window and of click, and the icons of shell32.dll that
+/// Explorer has there: one window or several, and a hand or an arrow.
+const WINDOW_PICTURE: i32 = 112;
+const CLICK_PICTURE: i32 = 124;
 const ONE_WINDOW_ICON: PCWSTR = 184 as PCWSTR;
 const WINDOWS_ICON: PCWSTR = 185 as PCWSTR;
-/// The place in `Options::ticks` of the choice between those two. The rest are on the View tab.
+const HAND_ICON: PCWSTR = 186 as PCWSTR;
+const ARROW_ICON: PCWSTR = 187 as PCWSTR;
+/// The choices on the General tab: their places in `Options::ticks`, and the buttons for on and
+/// off. The options before them are on the View tab.
+const CHOICES: [(isize, i32, i32); 3] = [
+    (OWN_WINDOW_BIT, OWN_WINDOW, SAME_WINDOW),
+    (SINGLE_CLICK_BIT, SINGLE_CLICK, DOUBLE_CLICK),
+    (14, UNDERLINE_AS_BROWSER, UNDERLINE_POINTED),
+];
 const OWN_WINDOW_BIT: isize = 12;
+const SINGLE_CLICK_BIT: isize = 13;
 /// Where a dialog has room for a number of ours, which windows-sys doesn't say.
 const DWLP_USER: i32 = 2 * size_of::<isize>() as i32;
 
@@ -68,6 +83,8 @@ const CALENDAR: PCWSTR = w!("FilterCalendar");
 const QUICK_ACCESS: PCWSTR = w!("QuickAccess");
 const LINK_IN_TREE: PCWSTR = w!("QuickAccessInTree");
 const OPEN_IN_OWN_WINDOW: PCWSTR = w!("OpenInOwnWindow");
+const OPEN_WITH_SINGLE_CLICK: PCWSTR = w!("SingleClick");
+const UNDERLINE: PCWSTR = w!("UnderlineAsBrowser");
 const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
 const COLUMNS: PCWSTR = w!("ColumnOrder");
 const WIDTHS: PCWSTR = w!("ColumnWidths");
@@ -93,6 +110,12 @@ pub struct Options {
     /// Open a folder from the contents pane in a window of its own. Off unless turned on.
     /// Explorer has this too, but the two are separate.
     pub own_window: bool,
+    /// Open an item in the contents pane with one click, and select it by pointing at it. Off
+    /// unless turned on, and separate from Explorer's, like the next.
+    pub single_click: bool,
+    /// With `single_click`, underline names as the browser does links, and not only the one
+    /// that is pointed at. Off unless turned on.
+    pub underline_as_browser: bool,
     /// Show the pane on the left, with the Quick access links and the tree. On unless turned
     /// off, which is done from the View menu.
     pub navigation_pane: bool,
@@ -114,6 +137,8 @@ impl Options {
             quick_access: number(QUICK_ACCESS).is_none_or(|value| value != 0),
             link_in_tree: number(LINK_IN_TREE).is_none_or(|value| value != 0),
             own_window: number(OPEN_IN_OWN_WINDOW).is_some_and(|value| value != 0),
+            single_click: number(OPEN_WITH_SINGLE_CLICK).is_some_and(|value| value != 0),
+            underline_as_browser: number(UNDERLINE).is_some_and(|value| value != 0),
             navigation_pane: number(NAVIGATION_PANE).is_none_or(|value| value != 0),
             columns: number(COLUMNS).map_or(Columns::default(), Columns::from_bits),
             widths: read(WIDTHS, RRF_RT_REG_BINARY).map_or(Widths::default(), Widths::from_bytes),
@@ -127,11 +152,15 @@ impl Options {
         let quick_access = u32::from(self.quick_access).to_le_bytes();
         let link_in_tree = u32::from(self.link_in_tree).to_le_bytes();
         let own_window = u32::from(self.own_window).to_le_bytes();
+        let single_click = u32::from(self.single_click).to_le_bytes();
+        let underline = u32::from(self.underline_as_browser).to_le_bytes();
         let navigation_pane = u32::from(self.navigation_pane).to_le_bytes();
         let saved = write(CALENDAR, REG_DWORD, &calendar)
             && write(QUICK_ACCESS, REG_DWORD, &quick_access)
             && write(LINK_IN_TREE, REG_DWORD, &link_in_tree)
             && write(OPEN_IN_OWN_WINDOW, REG_DWORD, &own_window)
+            && write(OPEN_WITH_SINGLE_CLICK, REG_DWORD, &single_click)
+            && write(UNDERLINE, REG_DWORD, &underline)
             && write(NAVIGATION_PANE, REG_DWORD, &navigation_pane)
             && write(COLUMNS, REG_QWORD, &self.columns.bits().to_le_bytes())
             && write(WIDTHS, REG_BINARY, &self.widths.to_bytes());
@@ -153,16 +182,50 @@ impl Options {
     }
 
     /// What can be picked in the dialog, in the order that `LISTED` counts in.
-    fn ticks(&mut self) -> [&mut bool; 13] {
+    fn ticks(&mut self) -> [&mut bool; 15] {
         let [a, b, c, d, e, f, g, h, i] = self.explorer.all();
         let own = [
             &mut self.calendar,
             &mut self.quick_access,
             &mut self.link_in_tree,
             &mut self.own_window,
+            &mut self.single_click,
+            &mut self.underline_as_browser,
         ];
-        let [j, k, l, m] = own;
-        [a, b, c, d, e, f, g, h, i, j, k, l, m]
+        let [j, k, l, m, n, o] = own;
+        [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o]
+    }
+}
+
+/// Which names are underlined in the contents pane.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Underline {
+    No,
+    /// The one that is pointed at.
+    Pointed,
+    All,
+}
+
+impl Options {
+    pub fn underline(&self) -> Underline {
+        if !self.single_click {
+            return Underline::No;
+        }
+        if !self.underline_as_browser {
+            return Underline::Pointed;
+        }
+        // Explorer asks Internet Explorer's setting, which is still in Internet Options, and
+        // then the computer's, which an administrator can set. Without either, all are.
+        let key = w!("Software\\Microsoft\\Internet Explorer\\Main");
+        let links = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+            .into_iter()
+            .find_map(|root| read_in::<16>(root, key, w!("Anchor Underline"), RRF_RT_REG_SZ));
+        // The first letter of yes, hover or no is enough.
+        match links.map(|value| value[0].to_ascii_lowercase()) {
+            Some(b'n') => Underline::No,
+            Some(b'h') => Underline::Pointed,
+            _ => Underline::All,
+        }
     }
 }
 
@@ -422,11 +485,21 @@ fn read_from<const N: usize>(
     name: PCWSTR,
     kinds: REG_ROUTINE_FLAGS,
 ) -> Option<[u8; N]> {
+    read_in(HKEY_CURRENT_USER, key, name, kinds)
+}
+
+/// The same, from any key.
+fn read_in<const N: usize>(
+    root: HKEY,
+    key: PCWSTR,
+    name: PCWSTR,
+    kinds: REG_ROUTINE_FLAGS,
+) -> Option<[u8; N]> {
     let mut value = [0u8; N];
     let mut size = N as u32;
     let result = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             key,
             name,
             kinds,
@@ -492,15 +565,18 @@ pub fn show_dialog(owner: HWND, mut options: Options) {
 
 /// The bits of the options that are on, on one tab, and of those that the tab has.
 fn read_page(page: HWND) -> (isize, isize) {
-    const OWN: isize = 1 << OWN_WINDOW_BIT;
     unsafe {
         let list = GetDlgItem(page, LIST);
-        if list.is_null() {
-            let own = IsDlgButtonChecked(page, OWN_WINDOW) == BST_CHECKED;
-            (isize::from(own) << OWN_WINDOW_BIT, OWN)
-        } else {
-            (read_list(list), OWN - 1)
+        if !list.is_null() {
+            return (read_list(list), (1 << OWN_WINDOW_BIT) - 1);
         }
+        let mut bits = (0, 0);
+        for (bit, on, _) in CHOICES {
+            let picked = IsDlgButtonChecked(page, on) == BST_CHECKED;
+            bits.0 |= isize::from(picked) << bit;
+            bits.1 |= 1 << bit;
+        }
+        bits
     }
 }
 
@@ -569,20 +645,36 @@ fn read_list(list: HWND) -> isize {
     bits
 }
 
-/// Sets the picture beside the choice of window on the General tab, or takes it away.
-fn show_picture(page: HWND, own_window: Option<bool>) {
+/// Sets a picture on the General tab to an icon of shell32.dll, or takes it away.
+fn set_picture(page: HWND, picture: i32, name: Option<PCWSTR>) {
     unsafe {
-        let icon = own_window.map_or(null_mut(), |own| {
-            let name = if own { WINDOWS_ICON } else { ONE_WINDOW_ICON };
+        let icon = name.map_or(null_mut(), |name| {
             let size = GetSystemMetricsForDpi(SM_CXICON, GetDpiForWindow(page));
             let shell = GetModuleHandleW(w!("shell32.dll"));
             LoadImageW(shell, name, IMAGE_ICON, size, size, 0)
         });
         let set = (STM_SETIMAGE, IMAGE_ICON as usize, icon as isize);
-        let old = SendDlgItemMessageW(page, PICTURE, set.0, set.1, set.2);
+        let old = SendDlgItemMessageW(page, picture, set.0, set.1, set.2);
         if old != 0 {
             DestroyIcon(old as HICON);
         }
+    }
+}
+
+/// Makes the General tab show what goes with the choices picked on it: the pictures, and
+/// whether there is a choice of underlines.
+fn show_choices(page: HWND, bits: isize) {
+    let icon = |bit, on, off| Some(if bits >> bit & 1 != 0 { on } else { off });
+    let window = icon(OWN_WINDOW_BIT, WINDOWS_ICON, ONE_WINDOW_ICON);
+    set_picture(page, WINDOW_PICTURE, window);
+    set_picture(
+        page,
+        CLICK_PICTURE,
+        icon(SINGLE_CLICK_BIT, HAND_ICON, ARROW_ICON),
+    );
+    for button in [UNDERLINE_AS_BROWSER, UNDERLINE_POINTED] {
+        let single = bits >> SINGLE_CLICK_BIT & 1;
+        unsafe { EnableWindow(GetDlgItem(page, button), single as i32) };
     }
 }
 
@@ -598,10 +690,11 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
             WM_INITDIALOG => {
                 let bits = (*(lparam as *const PROPSHEETPAGEW)).lParam;
                 if list.is_null() {
-                    let own = bits >> OWN_WINDOW_BIT & 1 != 0;
-                    let picked = if own { OWN_WINDOW } else { SAME_WINDOW };
-                    CheckRadioButton(page, SAME_WINDOW, OWN_WINDOW, picked);
-                    show_picture(page, Some(own));
+                    for (bit, on, off) in CHOICES {
+                        let picked = if bits >> bit & 1 != 0 { on } else { off };
+                        CheckDlgButton(page, picked, BST_CHECKED);
+                    }
+                    show_choices(page, bits);
                 } else {
                     fill_list(list, bits);
                 }
@@ -612,7 +705,7 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
             WM_TICKED | WM_COMMAND => {
                 let bits = read_page(page).0;
                 if list.is_null() {
-                    show_picture(page, Some(bits != 0));
+                    show_choices(page, bits);
                 }
                 let changed = bits != GetWindowLongPtrW(page, DWLP_USER);
                 let message = if changed { PSM_CHANGED } else { PSM_UNCHANGED };
@@ -620,7 +713,8 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                 1
             }
             WM_DESTROY if list.is_null() => {
-                show_picture(page, None);
+                set_picture(page, WINDOW_PICTURE, None);
+                set_picture(page, CLICK_PICTURE, None);
                 1
             }
             WM_NOTIFY => {

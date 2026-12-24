@@ -59,7 +59,7 @@ use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
 use crate::new_menu::NewMenu;
 use crate::open_with::{self, OpenWith, Opener};
-use crate::options::{self, ExplorerSettings, Options, WM_OPTIONS_PICKED};
+use crate::options::{self, ExplorerSettings, Options, Underline, WM_OPTIONS_PICKED};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, QuickLink};
 use crate::recycle;
@@ -381,6 +381,8 @@ struct ItemParts {
 #[derive(Clone, Copy)]
 struct Fonts {
     text: HFONT,
+    /// The same, underlined, for names that open with a single click.
+    underlined: HFONT,
     /// Height of one line of text in it.
     text_h: i32,
     /// The icon font, at the sizes of the toolbars' icons, the arrows on the Sort and View
@@ -406,6 +408,8 @@ impl Fonts {
                 dpi(scale),
             );
             let text = CreateFontIndirectW(&metrics.lfMessageFont);
+            metrics.lfMessageFont.lfUnderline = 1;
+            let underlined = CreateFontIndirectW(&metrics.lfMessageFont);
             let dc = GetDC(null_mut());
             let old = SelectObject(dc, text);
             let mut tm: TEXTMETRICW = std::mem::zeroed();
@@ -414,6 +418,7 @@ impl Fonts {
             ReleaseDC(null_mut(), dc);
             Fonts {
                 text,
+                underlined,
                 text_h: tm.tmHeight,
                 icon: create_icon_font(DROP_ICON * scale, FW_NORMAL, CLEARTYPE_QUALITY),
                 arrow: create_icon_font(DROP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
@@ -426,7 +431,14 @@ impl Fonts {
 
     /// Deletes the fonts, once nothing uses them.
     fn delete(self) {
-        for font in [self.text, self.icon, self.arrow, self.pin, self.group_arrow] {
+        for font in [
+            self.text,
+            self.underlined,
+            self.icon,
+            self.arrow,
+            self.pin,
+            self.group_arrow,
+        ] {
             unsafe { DeleteObject(font) };
         }
     }
@@ -442,6 +454,8 @@ struct App {
     /// The search of the folder being shown, while its results are shown instead.
     search: RefCell<Option<Search>>,
     fonts: Cell<Fonts>,
+    /// Which items in the list are underlined (see `set_clicks`).
+    underline: Cell<Underline>,
     crumbs: RefCell<Vec<Crumb>>,
     crumb_boxes: RefCell<Vec<CrumbBox>>,
     /// How many of the first crumbs didn't fit and are behind "«".
@@ -3632,6 +3646,32 @@ impl App {
         }
     }
 
+    /// Has the list open items with one click or two, as the options say, and underline them.
+    fn set_clicks(&self) {
+        let options = self.options.get();
+        let underline = options.underline();
+        // With one click to open, pointing at an item for a moment selects it.
+        let mut style = 0;
+        if options.single_click {
+            style |= LVS_EX_ONECLICKACTIVATE | LVS_EX_TRACKSELECT;
+        }
+        if underline != Underline::No {
+            style |= LVS_EX_UNDERLINEHOT;
+        }
+        if underline == Underline::All {
+            style |= LVS_EX_UNDERLINECOLD;
+        }
+        let all = LVS_EX_ONECLICKACTIVATE
+            | LVS_EX_TRACKSELECT
+            | LVS_EX_UNDERLINEHOT
+            | LVS_EX_UNDERLINECOLD;
+        let set = LVM_SETEXTENDEDLISTVIEWSTYLE;
+        send(self.list, set, all as usize, style as isize);
+        if self.underline.replace(underline) != underline {
+            unsafe { InvalidateRect(self.list, null(), 1) };
+        }
+    }
+
     /// Changes the options and brings both panes up to date, keeping the open branches, the
     /// selection and the scroll position. The folder being shown stays, even if it is hidden.
     fn apply_options(&self, options: Options) {
@@ -3653,6 +3693,7 @@ impl App {
             self.select_shown_folder();
         }
         self.select_quick_link();
+        self.set_clicks();
         let (was, now) = (old.explorer, options.explorer);
         self.pictures.set_icons_only(now.icons_only);
         if was.compact != now.compact {
@@ -4803,7 +4844,9 @@ impl App {
         ) as u32;
         let dropping = self.drop_highlight.get() == (self.list, index as isize);
         let selected = dropping || state & LVIS_SELECTED != 0;
-        let hot = draw.uItemState & CDIS_HOT != 0;
+        // The list doesn't always say so in the state.
+        let hot = draw.uItemState & CDIS_HOT != 0
+            || send(self.list, LVM_GETHOTITEM, 0, 0) == index as isize;
         let in_use = dropping
             || unsafe { GetFocus() } == self.list
             || send(self.list, LVM_GETEDITCONTROL, 0, 0) != 0;
@@ -4817,6 +4860,9 @@ impl App {
         let dc = draw.hdc;
         unsafe {
             let saved = SaveDC(dc);
+            // When the pointer moves onto an item, the list has it drawn over what is there,
+            // which would make the text look bold.
+            FillRect(dc, &bounds, GetSysColorBrush(COLOR_WINDOW));
             let name_color = {
                 let entries = self.entries.borrow();
                 entries.get(index as usize).and_then(|e| self.name_color(e))
@@ -4851,7 +4897,21 @@ impl App {
             }
             self.paint_picture(dc, index, picture);
             SetBkMode(dc, TRANSPARENT as i32);
-            SelectObject(dc, self.fonts.get().text);
+            let fonts = self.fonts.get();
+            let underlined = match self.underline.get() {
+                Underline::No => false,
+                Underline::Pointed => hot,
+                Underline::All => true,
+            };
+            // All of the texts, as Explorer underlines all of the columns.
+            SelectObject(
+                dc,
+                if underlined {
+                    fonts.underlined
+                } else {
+                    fonts.text
+                },
+            );
             for (i, (text, mut rect)) in texts.into_iter().enumerate() {
                 SetTextColor(dc, if i == 0 { text_color } else { faint_color });
                 DrawTextW(
@@ -5089,7 +5149,7 @@ impl App {
         }
     }
 
-    /// Double-click or Enter on an item: go into a folder, or open it in a window of its own if
+    /// Double-click (or a click, if the options say so) or Enter on an item: go into a folder, or open it in a window of its own if
     /// the options say so, or open a file with its usual app.
     fn activate(&self, index: i32) {
         let Some((name, is_dir)) = self
@@ -8521,6 +8581,7 @@ pub fn run() {
             search_box,
             search: RefCell::new(None),
             fonts: Cell::new(fonts),
+            underline: Cell::new(Underline::No),
             crumbs: RefCell::new(Vec::new()),
             crumb_boxes: RefCell::new(Vec::new()),
             crumbs_hidden: Cell::new(0),
@@ -8597,6 +8658,7 @@ pub fn run() {
             let _ = cell.set(app);
             let app = cell.get().expect("app was just set");
             app.pictures.set_icons_only(options.explorer.icons_only);
+            app.set_clicks();
             app.size_rows();
             app.add_this_pc();
             app.update_buttons();
