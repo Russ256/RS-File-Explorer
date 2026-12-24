@@ -2,7 +2,9 @@
 # the disk and the window after each step. Needs a desktop and Windows PowerShell.
 param(
     [Parameter(Mandatory)] [string] $Exe,
-    [Parameter(Mandatory)] [string] $Shots
+    [Parameter(Mandatory)] [string] $Shots,
+    # Also writes the pictures to the log, for a reader that can't download them.
+    [switch] $LogShots
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,7 +25,11 @@ function Save-Screen([string] $name) {
     $picture = New-Object System.Drawing.Bitmap $area.Width, $area.Height
     $canvas = [System.Drawing.Graphics]::FromImage($picture)
     $canvas.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
-    $picture.Save((Join-Path $Shots "$name.png"))
+    $file = Join-Path $Shots "$name.png"
+    $picture.Save($file)
+    if ($LogShots) {
+        Write-Host "SHOT $name $([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($file)))"
+    }
     $canvas.Dispose()
     $picture.Dispose()
 }
@@ -48,20 +54,31 @@ function Check([string] $what, [scriptblock] $condition) {
     }
 }
 
-function Find-Named([string] $name, $type) {
+# The rows are list items in some views and data items in others.
+function Find-Item([string] $name) {
     $is = [System.Windows.Automation.AutomationElement]
-    $both = New-Object System.Windows.Automation.AndCondition @(
-        (New-Object System.Windows.Automation.PropertyCondition $is::NameProperty, $name),
-        (New-Object System.Windows.Automation.PropertyCondition $is::ControlTypeProperty, $type))
+    $type = [System.Windows.Automation.ControlType]
+    $row = New-Object System.Windows.Automation.OrCondition @(
+        (New-Object System.Windows.Automation.PropertyCondition $is::ControlTypeProperty, $type::ListItem),
+        (New-Object System.Windows.Automation.PropertyCondition $is::ControlTypeProperty, $type::DataItem))
+    $named = New-Object System.Windows.Automation.PropertyCondition $is::NameProperty, $name
+    $both = New-Object System.Windows.Automation.AndCondition @($row, $named)
     $script:window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $both)
 }
 
-function Find-Item([string] $name) {
-    Find-Named $name ([System.Windows.Automation.ControlType]::ListItem)
+function Write-Tree {
+    $all = $script:window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($one in $all) {
+        Write-Host "TREE  $($one.Current.ControlType.ProgrammaticName) [$($one.Current.ClassName)] $($one.Current.Name)"
+    }
 }
 
 function Click-Item([string] $name) {
-    if (-not (Wait-For { Find-Item $name })) { throw "$name is not in the list" }
+    if (-not (Wait-For { Find-Item $name })) {
+        Write-Tree
+        throw "$name is not in the list"
+    }
     $box = (Find-Item $name).Current.BoundingRectangle
     [Native.Input]::SetCursorPos([int]($box.Left + 40), [int]($box.Top + $box.Height / 2)) | Out-Null
     [Native.Input]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)

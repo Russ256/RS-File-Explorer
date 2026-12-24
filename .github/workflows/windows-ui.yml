@@ -30,7 +30,7 @@ jobs:
         run: cargo test
       - name: Drive the app
         shell: powershell
-        run: ./tests/ui/smoke.ps1 -Exe target/release/rs-file-explorer.exe -Shots shots
+        run: ./tests/ui/smoke.ps1 -Exe target/release/rs-file-explorer.exe -Shots shots -LogShots
       - uses: actions/upload-artifact@v7
         if: always()
         with:
