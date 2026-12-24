@@ -558,13 +558,11 @@ Set-Setting 'HideFileExt' 0
 # Windows Server shows no thumbnails unless it is told to.
 Set-Setting 'IconsOnly' 0
 
-# The Linux distributions, as WSL keeps them. This one only looks installed.
+# The Linux distributions, as WSL keeps them, and one that is made to look installed. While that
+# is there, WSL itself may fail, as the rest of what it keeps is missing.
 $linuxKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
 $fakeLinux = "$linuxKey\{00000000-0000-0000-0000-0000$('{0:x8}' -f $PID)}"
 $hadLinuxKey = Test-Path $linuxKey
-New-Item $fakeLinux -Force | Out-Null
-Set-ItemProperty $fakeLinux 'DistributionName' 'Pretend-1.0'
-Set-ItemProperty $fakeLinux 'State' 1 -Type DWord
 
 $app = $null
 try {
@@ -719,10 +717,50 @@ try {
     Send-Keys '%{LEFT}'
     Check 'back in the folder' { Find-Item 'one.txt' }
 
-    # Linux, with the distribution that only looks installed and, if there is one, a real one.
+    # Linux, first with a real distribution if there is one that Windows itself can read.
+    $realLinux = '\\wsl.localhost\rsfe-linux'
+    $installed = Get-ChildItem $linuxKey -ErrorAction SilentlyContinue |
+        Where-Object { $_.GetValue('DistributionName') -eq 'rsfe-linux' }
+    $why = 'none is installed'
+    if ($installed) {
+        try { Get-ChildItem $realLinux -ErrorAction Stop | Out-Null; $why = '' } catch { $why = "$_" }
+    }
+    if (-not $why) {
+        Send-Keys '^l'
+        Send-Keys '\\wsl.localhost{ENTER}'
+        Check 'Linux lists the real distribution' { Find-Item 'rsfe-linux' }
+        Click-InTree 'Linux'
+        Send-Keys '{RIGHT}'
+        Click-InTree 'rsfe-linux'
+        Check 'the files of a distribution are listed' { (Find-Item 'etc') -and (Find-Item 'home') }
+        Save-Screen '20-linux-files'
+        Click-Item 'home'
+        Send-Keys '{ENTER}'
+        Check 'a Linux folder opens' { $app.Refresh(); $app.MainWindowTitle -like 'home -*' }
+        Send-Keys '^+n'
+        Send-Keys 'made here{ENTER}'
+        Check 'a folder can be made in Linux' { Test-Path "$realLinux\home\made here" }
+        Send-Keys '^l'
+        Send-Keys '/etc{ENTER}'
+        Check 'a path typed as in Linux works' { Find-Item 'passwd' }
+        Check 'links that lead nowhere in Windows are listed' { Find-Item 'mtab' }
+        Save-Screen '20-linux-etc'
+        Send-Keys '%{UP}'
+        Send-Keys '%{UP}'
+        Check 'up from a distribution is Linux' { $app.Refresh(); $app.MainWindowTitle -like 'Linux -*' }
+    } else {
+        Write-Host "SKIP  the files of a Linux distribution: $why"
+        Add-Result ':heavy_minus_sign: Skipped' "the files of a Linux distribution: $why"
+    }
+
+    # Then with one that only looks installed.
+    New-Item $fakeLinux -Force | Out-Null
+    Set-ItemProperty $fakeLinux 'DistributionName' 'Pretend-1.0'
+    Set-ItemProperty $fakeLinux 'State' 1 -Type DWord
     Send-Keys '^l'
     Send-Keys '\\wsl.localhost{ENTER}'
-    Check 'Linux lists the distributions' {
+    Send-Keys '{F5}'
+    Check 'Linux lists a new distribution' {
         $app.Refresh()
         $app.MainWindowTitle -like 'Linux -*' -and (Find-Item 'Pretend-1.0')
     }
@@ -741,30 +779,6 @@ try {
     Start-Sleep 1
     Save-Screen '20-linux-large-icons'
     Send-Keys '^+6'
-    if (Get-ChildItem $linuxKey | Where-Object { $_.GetValue('DistributionName') -eq 'rsfe-linux' }) {
-        Click-InTree 'Linux'
-        Send-Keys '{RIGHT}'
-        Click-InTree 'rsfe-linux'
-        Check 'the files of a distribution are listed' { (Find-Item 'etc') -and (Find-Item 'home') }
-        Save-Screen '20-linux-files'
-        Click-Item 'home'
-        Send-Keys '{ENTER}'
-        Check 'a Linux folder opens' { $app.Refresh(); $app.MainWindowTitle -like 'home -*' }
-        Send-Keys '^+n'
-        Send-Keys 'made here{ENTER}'
-        Check 'a folder can be made in Linux' { Test-Path '\\wsl.localhost\rsfe-linux\home\made here' }
-        Send-Keys '^l'
-        Send-Keys '/etc{ENTER}'
-        Check 'a path typed as in Linux works' { Find-Item 'passwd' }
-        Check 'links that lead nowhere in Windows are listed' { Find-Item 'mtab' }
-        Save-Screen '20-linux-etc'
-        Send-Keys '%{UP}'
-        Send-Keys '%{UP}'
-        Check 'up from a distribution is Linux' { Find-Item 'Pretend-1.0' }
-    } else {
-        Write-Host 'SKIP  the files of a Linux distribution, as none is installed'
-        Add-Result ':heavy_minus_sign: Skipped' 'the files of a Linux distribution'
-    }
     Remove-Item $fakeLinux
     Send-Keys '{F5}'
     Check 'a distribution that was removed goes' { -not (Find-Item 'Pretend-1.0') }
