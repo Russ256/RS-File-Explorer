@@ -228,6 +228,9 @@ fn read() -> Vec<QuickLink> {
 /// How many readings have been started, and what the last of them found, until it is taken.
 static READING: Mutex<(u32, Option<Vec<QuickLink>>)> = Mutex::new((0, None));
 
+/// Held by the thread that is changing the taskbar's list.
+static UPDATING_JUMP_LIST: Mutex<()> = Mutex::new(());
+
 /// Reads the links on a thread of its own, as Windows takes over a tenth of a second to give
 /// them, and sends `message` to `window` when `take_links` has them. The thread then puts them
 /// on the taskbar's list too.
@@ -242,17 +245,20 @@ pub fn start_reading(window: HWND, message: u32) {
     std::thread::spawn(move || {
         unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
         let links = read();
-        let mut reading = READING.lock().unwrap();
         // If another reading was started since, this one may be out of date.
-        let latest = reading.0 == number;
-        if latest {
+        let mut reading = READING.lock().unwrap();
+        if reading.0 == number {
             reading.1 = Some(links.clone());
             unsafe { PostMessageW(window as HWND, message, 0, 0) };
         }
         drop(reading);
+        // One at a time, so that an older reading can't be the last to change the list.
+        let updating = UPDATING_JUMP_LIST.lock().unwrap();
+        let latest = READING.lock().unwrap().0 == number;
         if latest {
             jump_list::update(&links);
         }
+        drop(updating);
         unsafe { CoUninitialize() };
     });
 }

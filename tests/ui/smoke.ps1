@@ -252,13 +252,28 @@ function Send-Keys([string] $keys) {
     Start-Sleep -Milliseconds 700
 }
 
-# Finds something by its name in the taskbar or the list that a right-click there opens, which
-# are windows of Windows' own.
-function Find-InShell([string] $name) {
+# The taskbar, and the list that a right-click on it opened. That list isn't among the desktop's
+# windows, but it has the focus, so it is found from there.
+function Get-ShellParts {
+    $desktop = [System.Windows.Automation.AutomationElement]::RootElement
     $all = [System.Windows.Automation.Condition]::TrueCondition
-    $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $all) |
-        Where-Object { $_.Current.ClassName -match 'Shell_TrayWnd|CoreWindow|Xaml|JumpList' }
-    $windows | ForEach-Object { $_.FindAll('Descendants', $all) } |
+    $windows = @($desktop.FindAll('Children', $all) | Where-Object { $_.Current.ClassName -eq 'Shell_TrayWnd' })
+    try {
+        $window = [System.Windows.Automation.AutomationElement]::FocusedElement
+        while ($window -and $window.Current.ProcessId -ne $app.Id) {
+            $parent = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($window)
+            if (-not $parent -or $parent -eq $desktop) {
+                $windows += $window
+                break
+            }
+            $window = $parent
+        }
+    } catch { } # It closed meanwhile.
+    $windows | ForEach-Object { $_.FindAll('Descendants', $all) }
+}
+
+function Find-InShell([string] $name) {
+    Get-ShellParts |
         Where-Object { $_.Current.Name -like $name -and $_.Current.BoundingRectangle.Width -gt 0 } |
         Select-Object -First 1
 }
@@ -266,10 +281,7 @@ function Find-InShell([string] $name) {
 function Click-InShell([string] $name, [switch] $Right) {
     if (-not (Wait-For { Find-InShell $name })) {
         Save-Screen 'missing-in-shell'
-        [System.Windows.Automation.AutomationElement]::RootElement.FindAll('Children',
-            [System.Windows.Automation.Condition]::TrueCondition) |
-            ForEach-Object { Write-Host "      window: $($_.Current.ClassName) '$($_.Current.Name)'" }
-        throw "$name is not on the taskbar or its list"
+        throw "$name is not on the taskbar or its list, only: $((Get-ShellParts).Current.Name -join ', ')"
     }
     $box = (Find-InShell $name).Current.BoundingRectangle
     Click-At ($box.Left + $box.Width / 2) ($box.Top + $box.Height / 2) -Right:$Right
