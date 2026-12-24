@@ -19,19 +19,21 @@ On Windows, use the MSVC toolchain (its Windows SDK supplies the resource compil
 
 ### Working from Linux
 
-On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **skip `win.rs`, `dnd.rs`, `filter.rs`, `groups.rs`, `jump_list.rs`, `new_menu.rs`, `open_with.rs`, `options.rs`, `pictures.rs`, `quick.rs` and `search.rs`**, which are `#[cfg(windows)]`. The unit tests do run, but passing them says nothing about the UI code. Always check that against a Windows target too:
+On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **skip `win.rs`, `com.rs`, `dnd.rs`, `filter.rs`, `groups.rs`, `jump_list.rs`, `new_menu.rs`, `open_with.rs`, `options.rs`, `pictures.rs`, `quick.rs` and `search.rs`**, which are `#[cfg(windows)]`. The unit tests do run, but passing them says nothing about the UI code. Always check that against a Windows target too:
 
 ```
 rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu
-cargo clippy --target x86_64-pc-windows-msvc            # needs llvm-rc (package llvm), but no Windows linker
-cargo build --release --target x86_64-pc-windows-gnu    # needs gcc-mingw-w64-x86-64; makes a runnable .exe
+# As CI does. Needs llvm-rc (package llvm), but no Windows linker.
+cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+# Makes a runnable .exe. Needs gcc-mingw-w64-x86-64.
+cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 `.github/workflows/ci.yml` runs the formatting check, the unit tests and Clippy (for the Windows target, with warnings as errors) on pull requests and `main`; run the same before pushing. `claude-review.yml` has Claude review pull requests, and `claude.yml` answers `@claude` in comments. `.github/workflows/release.yml` is run by hand to publish a release (see `README.md`); it stamps the version typed in, so `Cargo.toml`'s isn't raised for a release.
 
 ### UI tests
 
-The "Windows UI" workflow (`.github/workflows/windows-ui.yml`) builds every pull request on a real Windows Server 2025 desktop and runs `tests/ui/smoke.ps1`, which uses the app with the mouse and keyboard, checks the disk and the list after each step, and takes pictures. When a change can be seen or used, add steps for it to that script (`Click-Item`, `Click-Button`, `Click-Menu`, `Send-Keys`, `Check`, `Save-Screen`) and look at the pictures. A click on the name of an item that is already selected starts a rename.
+The "Windows UI" workflow (`.github/workflows/windows-ui.yml`) builds every pull request that changes more than `.md` files on a real Windows Server 2025 desktop and runs `tests/ui/smoke.ps1`, which uses the app with the mouse and keyboard, checks the disk and the list after each step, and takes pictures. When a change can be seen or used, add steps for it to that script (`Click-Item`, `Drag-Item`, `Click-Button`, `Click-Menu`, `Send-Keys`, `Check`, `Save-Screen`) and look at the pictures. A click on the name of an item that is already selected starts a rename.
 
 This workflow and CI each list every test and its result on the run's summary page (`.github/test-report.awk` makes CI's table).
 
@@ -49,23 +51,32 @@ A session that was given a generated branch name, such as `claude/project-thread
 
 - `fs_model.rs` and `recycle.rs` have no UI code and hold nearly all the unit tests. `fs_model.rs` has folder reading, sorting, naming, typed-path parsing and the drop rules; `recycle.rs` parses `$Recycle.Bin` to restore deleted items. Put decision logic here, as plain functions, so it can be tested on any OS.
 - `win.rs` is the whole window: the `App` struct, `run()` (window setup and the message loop), `App::handle` (window messages) and `App::on_notify` (notifications from the tree, list, Quick access panel and toolbars).
-- `dnd.rs` does OLE drag and drop. `windows-sys` has no COM interfaces, so it calls them by vtable index and builds its own `IDropTarget` vtable. It passes events to `win.rs` through a callback.
+- `com.rs` is what the files that use COM share. `windows-sys` has no COM interfaces, so they are called by vtable index (`com::method`), and `Com` holds one and releases it. It also has the conversions between Rust's and Windows' text.
+- `dnd.rs` does OLE drag and drop, and builds its own `IDropTarget` vtable. `data_object_for` makes what is dragged, also for `open_with.rs`; the items can be from different folders, as search results are. It passes events to `win.rs` through a callback.
 - `filter.rs` is the list of tick boxes, with an optional calendar for dates (`Options::calendar`), that drops down from a column heading. It keeps no state, and posts what is ticked to `win.rs`.
 - `groups.rs` gives the virtual list groups with headings, as Explorer does, through two undocumented interfaces of the list control: `IListView`, called by vtable index, and `IOwnerDataCallback`, which it implements.
-- `quick.rs` reads and changes Windows' own Quick access list, through undocumented shell folders and commands, by vtable index as in `dnd.rs`. The app stores no links itself.
+- `quick.rs` reads and changes Windows' own Quick access list, through undocumented shell folders and commands, by vtable index. The app stores no links itself.
 - `jump_list.rs` puts the Quick access links on the list that right-clicking the taskbar button shows. Windows stores that list. `quick::start_reading` updates it after each reading, on its thread, so the links are read and watched even with `Options::quick_access` off.
-- `new_menu.rs` is the New menu, on the toolbar and the right-click menu. It hosts the shell extension that Explorer uses for it, by vtable index as in `dnd.rs`, and `App::handle` passes it the menu's messages while a menu it is on is open. The extension makes the item and tells the `Site` it was given, and `WM_NEW_ITEM` then shows the item and starts naming it.
-- `open_with.rs` puts "Open with" on the right-click menu of files. It hosts the shell extension that Explorer uses for it, by vtable index as in `dnd.rs`; `App::handle` passes it the menu's messages while the menu is open. For types where the extension has no submenu but Windows 11's menu does (`.log`), it makes one from the apps Windows recommends.
+- `new_menu.rs` is the New menu, on the toolbar and the right-click menu. It hosts the shell extension that Explorer uses for it, by vtable index, and `App::handle` passes it the menu's messages while a menu it is on is open. The extension makes the item and tells the `Site` it was given, and `WM_NEW_ITEM` then shows the item and starts naming it.
+- `open_with.rs` puts "Open with" on the right-click menu of files. It hosts the shell extension that Explorer uses for it, by vtable index; `App::handle` passes it the menu's messages while the menu is open. For types where the extension has no submenu but Windows 11's menu does (`.log`), it makes one from the apps Windows recommends.
 - `pictures.rs` makes the thumbnails and big icons on a thread of its own. `Pictures::draw` asks for one that isn't ready, and `WM_PICTURES_READY` says when to draw it.
-- `search.rs` searches with the shell's search folders, as Explorer does, by vtable index as in `dnd.rs`. A search can't be stopped, so each runs in a process of its own: the app started with `--search`, which writes the paths found to its output and exits when its input is closed. To leave out the subfolders (`Query::subfolders`), it searches a saved search (`fs_model::folder_only_search`) that it keeps in a temporary file. File contents and System files are Windows' own settings in the registry (`options::WindowsSetting`), shared with Explorer; Windows reads them when a search starts. `Running` is the app's end of that.
+- `search.rs` searches with the shell's search folders, as Explorer does, by vtable index. A search can't be stopped, so each runs in a process of its own: the app started with `--search` (or `--search-folder-only`), which writes the paths found to its output and exits when its input is closed. To leave out the subfolders (`Query::subfolders`), it searches a saved search (`fs_model::folder_only_search`) that it keeps in a temporary file. File contents and System files are Windows' own settings in the registry (`options::WindowsSetting`), shared with Explorer; Windows reads them when a search starts. `Running` is the app's end of that, and starts the process with `CreateProcessW` (see Size).
 - `icons.rs` draws icons for the menus of the View, Search options and See more buttons, with the ticks and dots of the first two in front of them (Windows hides its own behind an icon), from lines and boxes, without any Windows code. `MenuIcons` in `win.rs` puts them on the menus, and makes the other icons of See more and the right-click menu from the icon font. Open's icon there is from `App::open_icon`, which asks `open_with::opener` for the file's app. As any menu opens, `App::space_menu` gives all its items pictures of one height, which sets them equally far apart, so a new menu needs nothing for that; it also draws the ticks and dots of items without icons.
 - `options.rs` is the Options dialog and its registry storage. The dialog's layout is a resource in `build.rs`, along with the icon and manifest; control ids must match in both files.
+
+### Size
+
+The release build is optimized for size, and some ordinary parts of the standard library are left out because each adds a lot to it. The Windows UI run's summary says how big the program is. Compare the size before and after a change that uses something new, and avoid:
+
+- `std::process::Command` (about 35 KB): `search.rs` starts its process with `CreateProcessW`.
+- Formatting floating-point numbers: `fs_model::format_bytes` uses whole numbers.
+- Generic code that is compiled again for each type or closure it is used with, sorts above all: `fs_model::sort_entries` takes a `&dyn Fn` for this reason.
 
 ### State and re-entrancy
 
 One `App` lives in a thread-local and is only ever borrowed as `&self`, so its fields are `Cell`/`RefCell`. `SendMessageW` and most control calls can re-enter `App::handle` or `on_notify` before returning. Do not hold a `RefCell` borrow across one that can lead back to the same field: clone the value out first, as in `self.current.borrow().clone()`.
 
-Shell file operations, menus, message boxes and drags run message loops of their own. Work that could move list items under them (`TIMER_FOLDER_CHANGED`, `TIMER_OPTIONS_CHANGED`) is therefore handled in the main loop in `run()`, not in `handle`, and is put off while `items_in_use()`. `TIMER_QUICK_LINKS` (new Quick access links) is handled there too, but is not put off. Keyboard shortcuts that work across controls are also handled in that loop.
+Shell file operations, menus, message boxes and drags run message loops of their own. Work that could move list items under them (`TIMER_FOLDER_CHANGED`, `TIMER_OPTIONS_CHANGED`) is therefore handled in the main loop in `run()`, not in `handle`, and is put off while `items_in_use()`. `TIMER_QUICK_LINKS` (new Quick access links) is handled there too, but is not put off. Keyboard shortcuts that work across controls are also handled in that loop. Use `ctrl_held` for those with Ctrl: AltGr, which types letters such as é, looks like Ctrl and Alt together.
 
 ### Tree and list
 

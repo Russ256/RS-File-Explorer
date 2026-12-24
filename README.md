@@ -111,7 +111,7 @@ than a GUI framework, so there is no GPU renderer or font atlas to load:
   only when it is drawn. Only one compact record per item in the current folder is kept.
 - Thumbnails and big icons are made only for items that are drawn, and only in the views that
   show them. They are kept up to a limit of 32 MB, and dropped on leaving the folder.
-- The release build is optimized for size (about 300 KB) and needs only Windows' own DLLs.
+- The release build is optimized for size (about 500 KB) and needs only Windows' own DLLs.
 
 ## Building
 
