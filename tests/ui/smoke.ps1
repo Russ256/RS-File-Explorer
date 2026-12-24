@@ -69,11 +69,20 @@ public static class Native {
         return parts.ToArray();
     }
 
-    public static Part[] Buttons(IntPtr main) {
-        List<Part> parts = new List<Part>();
+    // The middle of a button of the lower toolbar, counted from 1 with the separators, or null.
+    public static int[] Button(IntPtr main, int place) {
         IntPtr bar = IntPtr.Zero;
-        while ((bar = FindWindowExW(main, bar, "ToolbarWindow32", null)) != IntPtr.Zero) AddParts(bar, parts);
-        return parts.ToArray();
+        while ((bar = FindWindowExW(main, bar, "ToolbarWindow32", null)) != IntPtr.Zero) {
+            Guid kind = typeof(IAccessible).GUID;
+            IAccessible all;
+            if (AccessibleObjectFromWindow(bar, 0xFFFFFFFC, ref kind, out all) != 0) continue;
+            // The upper one, with Back and Forward, has only a few.
+            if (all.accChildCount < 10) continue;
+            int left, top, width, height;
+            all.accLocation(out left, out top, out width, out height, place);
+            return new int[] { left + width / 2, top + height / 2 };
+        }
+        return null;
     }
 
     // The items of the menus that are open, submenus too.
@@ -165,12 +174,11 @@ function Click-Item([string] $name, [switch] $Right) {
     Click-At ($row.Left + 40) ($row.Top + $row.Height / 2) -Right:$Right
 }
 
+# The app draws the words on these buttons itself, so they are found by their place.
+$places = @{ 'New' = 1; 'Sort' = 9; 'View' = 10; 'See more' = 12 }
 function Click-Button([string] $name) {
-    $button = [Native]::Buttons($app.MainWindowHandle) | Where-Object Name -eq $name | Select-Object -First 1
-    if (-not $button) {
-        throw "No $name button, only: $([Native]::Buttons($app.MainWindowHandle).Name -join ', ')"
-    }
-    Click-At ($button.Left + $button.Width / 2) ($button.Top + $button.Height / 2)
+    $x, $y = [Native]::Button($app.MainWindowHandle, $places[$name])
+    Click-At $x $y
 }
 
 function Find-MenuItem([string] $name) {
@@ -301,11 +309,9 @@ try {
     }
     Send-Keys '{ESC}'
 
-    # Group by. The folder has folders, a program, a log, a picture and text files.
-    $types = @(Get-ChildItem $folder | ForEach-Object { if ($_.PSIsContainer) { '' } else { $_.Extension } } |
-        Select-Object -Unique).Count
+    # Group by. The types are folder, program, picture and text document, which .log files are too.
     Group-By 'Type'
-    Check "Group by Type makes $types groups" { [Native]::Groups($app.MainWindowHandle) -eq $types }
+    Check 'Group by Type makes 4 groups' { [Native]::Groups($app.MainWindowHandle) -eq 4 }
     Check 'the rows are in the order of their groups' {
         $names = [Native]::Rows($app.MainWindowHandle).Name
         $picture = [array]::IndexOf($names, 'picture.png')
