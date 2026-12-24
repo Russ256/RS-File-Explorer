@@ -4844,7 +4844,9 @@ impl App {
         ) as u32;
         let dropping = self.drop_highlight.get() == (self.list, index as isize);
         let selected = dropping || state & LVIS_SELECTED != 0;
-        let hot = draw.uItemState & CDIS_HOT != 0;
+        // The list doesn't always say so in the state.
+        let hot = draw.uItemState & CDIS_HOT != 0
+            || send(self.list, LVM_GETHOTITEM, 0, 0) == index as isize;
         let in_use = dropping
             || unsafe { GetFocus() } == self.list
             || send(self.list, LVM_GETEDITCONTROL, 0, 0) != 0;
@@ -4858,6 +4860,9 @@ impl App {
         let dc = draw.hdc;
         unsafe {
             let saved = SaveDC(dc);
+            // When the pointer moves onto an item, the list has it drawn over what is there,
+            // which would make the text look bold.
+            FillRect(dc, &bounds, GetSysColorBrush(COLOR_WINDOW));
             let name_color = {
                 let entries = self.entries.borrow();
                 entries.get(index as usize).and_then(|e| self.name_color(e))

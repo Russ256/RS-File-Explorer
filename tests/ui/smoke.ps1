@@ -1220,6 +1220,14 @@ try {
     }
     Point-Item 'Zulu'
     Save-Screen '19-pointed-at'
+    foreach ($view in @(7, 'tiles'), @(8, 'content'), @(6, 'details')) {
+        Send-Keys "^+$($view[0])"
+        Start-Sleep 1
+        Point-Item 'Zulu'
+        Point-Item 'events.log'
+        Save-Screen "19-pointed-at-in-$($view[1])"
+    }
+    Point-Item 'Zulu'
     Send-Keys '{F2}'
     Send-Keys 'Zulu 2{ENTER}'
     Check 'pointing at an item selects it' { Test-Path "$folder\Zulu 2" }
@@ -1258,12 +1266,23 @@ try {
     Open-Options 'General'
     Click-OptionButton '&Double-click to open an item (single-click to select)'
     Send-Keys '{ENTER}'
-    Click-Item 'Alpha'
-    Check 'a click only selects again' { Find-Item 'one.txt' }
+    Send-Keys '^+7'
+    Start-Sleep 1
+    Point-Item 'Zulu'
+    Point-Item 'events.log'
+    Save-Screen '19-pointed-at-with-double-click'
+    Send-Keys '^+6'
+    Start-Sleep 1
+    Click-Item 'page.html'
+    Check 'a click only selects again' {
+        (Find-Item 'one.txt') -and -not (Get-Process msedge -ErrorAction SilentlyContinue |
+            Where-Object MainWindowTitle -like '*page*')
+    }
     Check 'and File Explorer still has its own clicks' {
         $now = (Get-ItemProperty $explorerKey).ShellState
         "$explorers" -eq "$(if ($now) { [BitConverter]::ToString($now) })"
     }
+    Send-Keys '{HOME}' # to Alpha
     Send-Keys '{ENTER}'
     Check 'Enter opens it' { Find-Item 'Inner' }
     Save-Screen '5-inner-folder'
