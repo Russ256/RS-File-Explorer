@@ -4,7 +4,7 @@ A small, fast file explorer for Windows, written in Rust.
 
 The window is split in two:
 
-- **Left:** your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
+- **Left:** Home and your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
 - **Right:** the contents of the selected folder, with name, date modified, type and size,
   or whichever columns you pick.
 
@@ -41,12 +41,14 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Action | How |
 | --- | --- |
 | Show a folder's contents | Click it in the tree |
-| See the drives | Click This PC at the top of the tree, or go up from a drive. The app starts there, unless it is given a folder to show. The ⟳ button or F5 looks for drives that were plugged in or removed |
+| Use the Home page | Click Home, at the top on the left. As in Explorer, it has your Quick access folders, the pinned ones and then those you use often, and under them the files you used last, with the date and where each is. Click a heading to close that part or open it again. Double-click a folder to go there, or a file to open it; the right-click menu of a file also has Open file location. The lists are Windows' own: what is on them can be turned off in File Explorer's Folder Options, under Privacy. Files that were deleted are left out. A search typed on Home is of This PC. The page always looks the same, so Sort and the choice of views are greyed there |
+| Choose where the app opens | Click ⋯ on the toolbar, pick Options and then, at the top of the General tab, Home or This PC. It is Home unless changed. File Explorer has this option too, but the two are separate. A folder to show, given when the app is started, goes before it |
+| See the drives | Click This PC at the top of the tree, or go up from a drive. The ⟳ button or F5 looks for drives that were plugged in or removed |
 | See the computer's properties | Right-click This PC and pick Properties (or press Alt+Enter): opens the About page in Windows' Settings, as Explorer does |
 | Go into a folder | Double-click it (or select it and press Enter) on the right |
 | Use Quick access | The links above the tree are the ones pinned in Windows' own Explorer, in the same order and with its pin icon at the end. Click one to go there. To add to them, right-click a folder or drive (in the tree or the list; several selected folders work too) and pick Pin to Quick access; to take one away, right-click it and pick Unpin from Quick access. Both are also under ⋯ on the toolbar, for what is selected on the right or, with nothing selected, the folder being shown. The list is shared with Explorer, so a change made in either shows in both. As in Explorer, files can't be pinned here |
 | Open a folder from the taskbar | Right-click the app's button on the taskbar, whether it is pinned there or just open, and pick one of your Quick access links. It opens in a new window. Windows keeps this list, so it works while the app is closed. The app has to have been started once, and picks up links pinned or unpinned while it was closed when it is next started |
-| Hide Quick access | Click ⋯ on the toolbar, pick Options and untick Show the Quick access panel. On unless unticked, and remembered. While it is off, the right-click menu doesn't offer to pin. The links stay on the taskbar's right-click list |
+| Hide Quick access | Click ⋯ on the toolbar, pick Options and untick Show the Quick access panel. Only Home is then left above the tree. On unless unticked, and remembered. While it is off, the right-click menu offers to pin only on the Home page. The links stay on the taskbar's right-click list |
 | Keep quick links apart from the tree | Clicking a folder's quick link also opens the tree to that folder and highlights it there. To leave the tree as it is and highlight only the link, click ⋯ on the toolbar, pick Options and untick Show a clicked link's folder in the tree too. On unless unticked, and remembered |
 | Open in a new window | Right-click a folder or drive (in the tree or the list) and pick Open in new window. The app can also be started with a folder to show, e.g. `rs-file-explorer.exe "D:\Photos"` |
 | Open a terminal in a folder | Right-click a folder or drive (in the tree, the list or Quick access), or empty space on the right for the folder being shown, and pick Open in Terminal. It opens Windows Terminal or, on a computer without it, Windows PowerShell |

@@ -42,23 +42,26 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 /// dialog around them. The styles are WS_CHILD, WS_DISABLED, WS_CAPTION (which names the tab) and
 /// DS_SHELLFONT, as numbers so that no SDK headers are needed. Those of the list, which is filled
 /// in by options.rs, are WS_CHILD, WS_VISIBLE, WS_BORDER, WS_TABSTOP, TVS_FULLROWSELECT and
-/// TVS_SHOWSELALWAYS, and those of the pictures are WS_CHILD, WS_VISIBLE and SS_ICON.
+/// TVS_SHOWSELALWAYS, those of the pictures are WS_CHILD, WS_VISIBLE and SS_ICON, and those of
+/// the drop-down list are WS_CHILD, WS_VISIBLE, WS_VSCROLL, WS_TABSTOP and CBS_DROPDOWNLIST.
 const OPTIONS_PAGES: &str = r#"
 2 DIALOGEX 0, 0, 240, 168
 STYLE 0x48C00048
 CAPTION "General"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-    GROUPBOX "Browse folders", -1, 7, 7, 226, 46
-    CONTROL "", 112, "Static", 0x50000003, 14, 20, 20, 20
-    AUTORADIOBUTTON "Open each folder in the sa&me window", 110, 42, 18, 184, 12, 0x00030000
-    AUTORADIOBUTTON "Open each folder in its own &window", 111, 42, 33, 184, 12
-    GROUPBOX "Click items as follows", -1, 7, 60, 226, 76, 0x00020000
-    CONTROL "", 124, "Static", 0x50000003, 14, 73, 20, 20
-    AUTORADIOBUTTON "&Single-click to open an item (point to select)", 120, 42, 71, 184, 12, 0x00030000
-    AUTORADIOBUTTON "&Double-click to open an item (single-click to select)", 121, 42, 116, 184, 12
-    AUTORADIOBUTTON "Underline icon titles consistent with my &browser", 122, 54, 86, 172, 12, 0x00030000
-    AUTORADIOBUTTON "Underline icon titles only when I &point at them", 123, 54, 101, 172, 12
+    LTEXT "&Open RS File Explorer to:", -1, 7, 9, 96, 10
+    CONTROL "", 130, "ComboBox", 0x50210003, 106, 7, 127, 60
+    GROUPBOX "Browse folders", -1, 7, 27, 226, 46
+    CONTROL "", 112, "Static", 0x50000003, 14, 40, 20, 20
+    AUTORADIOBUTTON "Open each folder in the sa&me window", 110, 42, 38, 184, 12, 0x00030000
+    AUTORADIOBUTTON "Open each folder in its own &window", 111, 42, 53, 184, 12
+    GROUPBOX "Click items as follows", -1, 7, 80, 226, 76, 0x00020000
+    CONTROL "", 124, "Static", 0x50000003, 14, 93, 20, 20
+    AUTORADIOBUTTON "&Single-click to open an item (point to select)", 120, 42, 91, 184, 12, 0x00030000
+    AUTORADIOBUTTON "&Double-click to open an item (single-click to select)", 121, 42, 136, 184, 12
+    AUTORADIOBUTTON "Underline icon titles consistent with my &browser", 122, 54, 106, 172, 12, 0x00030000
+    AUTORADIOBUTTON "Underline icon titles only when I &point at them", 123, 54, 121, 172, 12
 END
 3 DIALOGEX 0, 0, 240, 168
 STYLE 0x48C00048

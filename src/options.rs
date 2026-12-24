@@ -30,6 +30,10 @@ const SINGLE_CLICK: i32 = 120;
 const DOUBLE_CLICK: i32 = 121;
 const UNDERLINE_AS_BROWSER: i32 = 122;
 const UNDERLINE_POINTED: i32 = 123;
+/// The list of what to open the app to, and what is on it: the first for on.
+const START: i32 = 130;
+const START_CHOICES: [PCWSTR; 2] = [w!("Home"), w!("This PC")];
+const START_HOME_BIT: isize = 15;
 /// The pictures beside the choices of window and of click, and the icons of shell32.dll that
 /// Explorer has there: one window or several, and a hand or an arrow.
 const WINDOW_PICTURE: i32 = 112;
@@ -85,6 +89,7 @@ const LINK_IN_TREE: PCWSTR = w!("QuickAccessInTree");
 const OPEN_IN_OWN_WINDOW: PCWSTR = w!("OpenInOwnWindow");
 const OPEN_WITH_SINGLE_CLICK: PCWSTR = w!("SingleClick");
 const UNDERLINE: PCWSTR = w!("UnderlineAsBrowser");
+const START_AT_HOME: PCWSTR = w!("StartAtHome");
 const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
 const COLUMNS: PCWSTR = w!("ColumnOrder");
 const WIDTHS: PCWSTR = w!("ColumnWidths");
@@ -116,6 +121,9 @@ pub struct Options {
     /// With `single_click`, underline names as the browser does links, and not only the one
     /// that is pointed at. Off unless turned on.
     pub underline_as_browser: bool,
+    /// Start at the Home page, and not at This PC. On unless turned off, as in Explorer, whose
+    /// own choice is separate.
+    pub start_at_home: bool,
     /// Show the pane on the left, with the Quick access links and the tree. On unless turned
     /// off, which is done from the View menu.
     pub navigation_pane: bool,
@@ -139,6 +147,7 @@ impl Options {
             own_window: number(OPEN_IN_OWN_WINDOW).is_some_and(|value| value != 0),
             single_click: number(OPEN_WITH_SINGLE_CLICK).is_some_and(|value| value != 0),
             underline_as_browser: number(UNDERLINE).is_some_and(|value| value != 0),
+            start_at_home: number(START_AT_HOME).is_none_or(|value| value != 0),
             navigation_pane: number(NAVIGATION_PANE).is_none_or(|value| value != 0),
             columns: number(COLUMNS).map_or(Columns::default(), Columns::from_bits),
             widths: read(WIDTHS, RRF_RT_REG_BINARY).map_or(Widths::default(), Widths::from_bytes),
@@ -154,6 +163,7 @@ impl Options {
         let own_window = u32::from(self.own_window).to_le_bytes();
         let single_click = u32::from(self.single_click).to_le_bytes();
         let underline = u32::from(self.underline_as_browser).to_le_bytes();
+        let start_at_home = u32::from(self.start_at_home).to_le_bytes();
         let navigation_pane = u32::from(self.navigation_pane).to_le_bytes();
         let saved = write(CALENDAR, REG_DWORD, &calendar)
             && write(QUICK_ACCESS, REG_DWORD, &quick_access)
@@ -161,6 +171,7 @@ impl Options {
             && write(OPEN_IN_OWN_WINDOW, REG_DWORD, &own_window)
             && write(OPEN_WITH_SINGLE_CLICK, REG_DWORD, &single_click)
             && write(UNDERLINE, REG_DWORD, &underline)
+            && write(START_AT_HOME, REG_DWORD, &start_at_home)
             && write(NAVIGATION_PANE, REG_DWORD, &navigation_pane)
             && write(COLUMNS, REG_QWORD, &self.columns.bits().to_le_bytes())
             && write(WIDTHS, REG_BINARY, &self.widths.to_bytes());
@@ -182,7 +193,7 @@ impl Options {
     }
 
     /// What can be picked in the dialog, in the order that `LISTED` counts in.
-    fn ticks(&mut self) -> [&mut bool; 15] {
+    fn ticks(&mut self) -> [&mut bool; 16] {
         let [a, b, c, d, e, f, g, h, i] = self.explorer.all();
         let own = [
             &mut self.calendar,
@@ -191,9 +202,10 @@ impl Options {
             &mut self.own_window,
             &mut self.single_click,
             &mut self.underline_as_browser,
+            &mut self.start_at_home,
         ];
-        let [j, k, l, m, n, o] = own;
-        [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o]
+        let [j, k, l, m, n, o, p] = own;
+        [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p]
     }
 }
 
@@ -576,6 +588,9 @@ fn read_page(page: HWND) -> (isize, isize) {
             bits.0 |= isize::from(picked) << bit;
             bits.1 |= 1 << bit;
         }
+        let home = SendDlgItemMessageW(page, START, CB_GETCURSEL, 0, 0) == 0;
+        bits.0 |= isize::from(home) << START_HOME_BIT;
+        bits.1 |= 1 << START_HOME_BIT;
         bits
     }
 }
@@ -694,6 +709,11 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                         let picked = if bits >> bit & 1 != 0 { on } else { off };
                         CheckDlgButton(page, picked, BST_CHECKED);
                     }
+                    for text in START_CHOICES {
+                        SendDlgItemMessageW(page, START, CB_ADDSTRING, 0, text as isize);
+                    }
+                    let start = (bits >> START_HOME_BIT & 1 == 0) as usize;
+                    SendDlgItemMessageW(page, START, CB_SETCURSEL, start, 0);
                     show_choices(page, bits);
                 } else {
                     fill_list(list, bits);
