@@ -38,11 +38,12 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 </assembly>
 "#;
 
-/// Resource ids 2 and 3: the tabs of Folder Options, as in File Explorer. Windows makes the
+/// Resource ids 2 to 4: the tabs of Folder Options, as in File Explorer. Windows makes the
 /// dialog around them. The styles are WS_CHILD, WS_DISABLED, WS_CAPTION (which names the tab) and
 /// DS_SHELLFONT, as numbers so that no SDK headers are needed. Those of the list, which is filled
 /// in by options.rs, are WS_CHILD, WS_VISIBLE, WS_BORDER, WS_TABSTOP, TVS_FULLROWSELECT and
-/// TVS_SHOWSELALWAYS, and those of the pictures are WS_CHILD, WS_VISIBLE and SS_ICON.
+/// TVS_SHOWSELALWAYS, and those of the pictures are WS_CHILD, WS_VISIBLE and SS_ICON. The tick boxes
+/// with two lines of text are BS_TOP and BS_MULTILINE.
 const OPTIONS_PAGES: &str = r#"
 2 DIALOGEX 0, 0, 240, 178
 STYLE 0x48C00048
@@ -67,6 +68,18 @@ FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
     LTEXT "&Advanced settings:", -1, 7, 7, 226, 10
     CONTROL "", 100, "SysTreeView32", 0x50811020, 7, 19, 226, 152
+END
+4 DIALOGEX 0, 0, 240, 168
+STYLE 0x48C00048
+CAPTION "Search"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+    GROUPBOX "How to search", -1, 7, 7, 226, 42
+    AUTOCHECKBOX "&Don't use the index when searching in file folders for system files (searches might take longer)", 130, 14, 20, 212, 22, 0x00002400
+    GROUPBOX "When searching non-indexed locations", -1, 7, 56, 226, 74
+    AUTOCHECKBOX "Include s&ystem directories", 131, 14, 69, 212, 12
+    AUTOCHECKBOX "Include &compressed files (ZIP, CAB...)", 132, 14, 84, 212, 12
+    AUTOCHECKBOX "Always &search file names and contents (this might take several minutes)", 133, 14, 101, 212, 22, 0x00002400
 END
 "#;
 

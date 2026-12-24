@@ -48,6 +48,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, PCWSTR, w};
 
+use crate::archive;
 use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
 use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
@@ -271,6 +272,8 @@ struct Search {
     stopped: bool,
     /// Whether there was more to find than can be shown.
     cut_short: bool,
+    /// Whether any of the results are inside ZIP files and the like.
+    in_archives: bool,
     /// Results that have since been deleted or moved. They are shown again if they come back,
     /// as Undo can bring them.
     gone: Vec<Entry>,
@@ -1332,6 +1335,7 @@ impl App {
             running: Some(running),
             stopped: false,
             cut_short: false,
+            in_archives: false,
             gone: Vec::new(),
         }));
         self.address_error.borrow_mut().clear();
@@ -1396,6 +1400,11 @@ impl App {
         };
         let started = Instant::now();
         if !news.found.is_empty() {
+            if news.found.iter().any(|entry| entry.in_archive)
+                && let Some(search) = self.search.borrow_mut().as_mut()
+            {
+                search.in_archives = true;
+            }
             let mut all = self.entries.borrow().clone();
             all.append(&mut self.filtered_out.borrow_mut());
             all.extend(news.found);
@@ -1460,11 +1469,16 @@ impl App {
     }
 
     /// "Open file location": goes to the folder that a search result is in, and selects it
-    /// there.
+    /// there. For one in a ZIP file or the like, that file is selected.
     fn open_location(&self, index: i32) {
-        let Some(path) = self.target_path(Target::Item(index)) else {
+        let Some(mut path) = self.target_path(Target::Item(index)) else {
             return;
         };
+        if self.is_in_archive(index)
+            && let Some(archive) = fs_model::archive_of(&path)
+        {
+            path = archive.to_path_buf();
+        }
         if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
             self.go_to(folder);
             self.select_entry(&name.to_string_lossy());
@@ -2182,7 +2196,10 @@ impl App {
         // Nothing can be put in the results of a search.
         let searching = self.searching();
         // Drives can't be cut, copied, renamed or deleted.
-        let selected = in_folder && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0;
+        // Nor can what is in a ZIP file.
+        let selected = in_folder
+            && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0
+            && !self.archived_selected();
         let can_paste =
             in_folder && !searching && unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0;
         for (command, enabled) in [
@@ -3625,6 +3642,7 @@ impl App {
         let items = match target {
             // Nor can "This PC" and Linux be pinned.
             Target::Tree(_) => vec![(self.target_path(target)?, true)],
+            Target::Item(_) if self.archived_selected() => return None,
             Target::Item(_) => self.selected_list_items(),
             Target::Quick(index) => {
                 let links = self.quick_links.borrow();
@@ -5254,6 +5272,10 @@ impl App {
         else {
             return;
         };
+        if self.is_in_archive(index) {
+            self.open_in_archive(Path::new(&name), is_dir);
+            return;
+        }
         if is_dir && self.options.get().own_window {
             self.open_in_new_window(Target::Item(index));
         } else if is_dir {
@@ -5291,6 +5313,75 @@ impl App {
                 SW_SHOWNORMAL,
             )
         };
+    }
+
+    /// Opens an item inside a ZIP file or the like. A file is unpacked for its app first, and
+    /// Explorer shows a folder.
+    fn open_in_archive(&self, path: &Path, is_dir: bool) {
+        if is_dir {
+            let explorer = wide(&expand_environment("%SystemRoot%\\explorer.exe"));
+            let arg = wide(&fs_model::command_line_arg(&path.to_string_lossy()));
+            unsafe {
+                ShellExecuteW(
+                    self.main,
+                    w!("open"),
+                    explorer.as_ptr(),
+                    arg.as_ptr(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            return;
+        }
+        match archive::unpack(self.main, path) {
+            Ok(Some(file)) => self.open_file(&file),
+            // Cancelled, or Windows has said what was wrong.
+            Ok(None) => {}
+            Err(_) => {
+                let text = w!("This file couldn't be unpacked to open it.");
+                let title = w!("RS File Explorer");
+                unsafe { MessageBoxW(self.main, text, title, MB_OK | MB_ICONERROR) };
+            }
+        }
+    }
+
+    /// Properties of an item inside a ZIP file or the like, which only the shell knows.
+    fn show_archived_properties(&self, path: &Path) {
+        let path = wide_path(path);
+        unsafe {
+            let mut pidl = null_mut();
+            if SHParseDisplayName(path.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) < 0 {
+                return;
+            }
+            let mut run: SHELLEXECUTEINFOW = std::mem::zeroed();
+            run.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+            run.fMask = SEE_MASK_INVOKEIDLIST;
+            run.hwnd = self.main;
+            run.lpVerb = w!("properties");
+            run.lpIDList = pidl.cast();
+            run.nShow = SW_SHOWNORMAL;
+            ShellExecuteExW(&mut run);
+            ILFree(pidl);
+        }
+    }
+
+    /// Whether an item of the list is inside a ZIP file or the like.
+    fn is_in_archive(&self, index: i32) -> bool {
+        let entries = self.entries.borrow();
+        entries.get(index as usize).is_some_and(|e| e.in_archive)
+    }
+
+    /// Whether any of the selected items is inside a ZIP file or the like.
+    fn archived_selected(&self) -> bool {
+        // Usually there are none, and then a long selection needn't be gone through.
+        let any = matches!(&*self.search.borrow(), Some(search) if search.in_archives);
+        let next = |index| {
+            let selected = LVNI_SELECTED as isize;
+            send(self.list, LVM_GETNEXTITEM, index as usize, selected)
+        };
+        any && std::iter::successors(Some(next(-1)), |&index| Some(next(index)))
+            .take_while(|&index| index >= 0)
+            .any(|index| self.is_in_archive(index as i32))
     }
 
     // ---- Right-click menu and Properties ----
@@ -5346,7 +5437,7 @@ impl App {
         match target {
             Target::Item(index) => {
                 let entries = self.entries.borrow();
-                let entry = entries.get(index as usize).filter(|e| e.is_dir)?;
+                let entry = entries.get(index as usize).filter(|e| e.is_real_folder())?;
                 Some(self.current.borrow().join(&entry.name))
             }
             Target::Quick(index) => {
@@ -5433,8 +5524,8 @@ impl App {
         };
     }
 
-    /// Files and folders can be deleted; "This PC", drives, Linux and its distributions, and the
-    /// folder being shown (from empty space in the list) can't.
+    /// Files and folders can be deleted; "This PC", drives, Linux and its distributions, what is
+    /// inside a ZIP file, and the folder being shown (from empty space in the list) can't.
     fn can_delete(&self, target: Target) -> bool {
         match target {
             Target::Tree(item) => {
@@ -5442,7 +5533,9 @@ impl App {
                 let parent = tree_next(self.tree, TVGN_PARENT, item);
                 parent != 0 && tree_next(self.tree, TVGN_PARENT, parent) != 0
             }
-            Target::Item(_) => !self.showing_roots(),
+            Target::Item(index) => {
+                !self.showing_roots() && !self.is_in_archive(index) && !self.archived_selected()
+            }
             Target::Quick(_) | Target::CurrentFolder => false,
         }
     }
@@ -5889,7 +5982,7 @@ impl App {
         match target {
             Target::Item(index) => {
                 let entries = self.entries.borrow();
-                let entry = entries.get(index as usize).filter(|e| e.is_dir)?;
+                let entry = entries.get(index as usize).filter(|e| e.is_real_folder())?;
                 Some(self.current.borrow().join(&entry.name))
             }
             Target::CurrentFolder if self.searching() => None,
@@ -6194,6 +6287,10 @@ impl App {
             return;
         }
         if let Some(path) = self.target_path(target) {
+            if matches!(target, Target::Item(index) if self.is_in_archive(index)) {
+                self.show_archived_properties(&path);
+                return;
+            }
             let path = wide_path(&path);
             unsafe { SHObjectProperties(self.main, SHOP_FILEPATH as u32, path.as_ptr(), null()) };
         }
@@ -6536,9 +6633,10 @@ impl App {
     }
 
     /// Whether the right-click menu has "Run as administrator": for one program, a script such as
-    /// a .bat file, or a shortcut to either.
+    /// a .bat file, or a shortcut to either. Not for one in a ZIP file, which has to be unpacked.
     fn can_run_as_admin(&self, target: Target, open_with: Option<&OpenWith>) -> bool {
         send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) <= 1
+            && !self.archived_selected()
             && (self.opened_extension(target, open_with))
                 .is_some_and(|extension| open_with::runs_as_admin(&extension))
     }
@@ -6620,7 +6718,8 @@ impl App {
             return None;
         };
         let several = send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 1;
-        if several || self.folder_of(target).is_some() {
+        // The apps couldn't open what is in a ZIP file.
+        if several || self.folder_of(target).is_some() || self.archived_selected() {
             return None;
         }
         OpenWith::new(self.target_path(target)?, self.px(16.0))
@@ -6691,7 +6790,7 @@ impl App {
         let index = send(self.list, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
         if index >= 0 && hit.flags & LVHT_ONITEM != 0 {
             let entries = self.entries.borrow();
-            if let Some(entry) = entries.get(index as usize).filter(|e| e.is_dir) {
+            if let Some(entry) = entries.get(index as usize).filter(|e| e.is_real_folder()) {
                 let folder = self.current.borrow().join(&entry.name);
                 return (Some(folder), (self.list, index));
             }
@@ -7295,6 +7394,17 @@ impl App {
             }
             WM_NEW_ITEM => self.show_new_item(),
             WM_OPTIONS_PICKED => {
+                if let Some(saved) = options::save_searching(wparam as isize, lparam) {
+                    if !saved {
+                        let text = w!("The search options couldn't be saved.");
+                        let title = w!("RS File Explorer");
+                        unsafe { MessageBoxW(hwnd, text, title, MB_OK | MB_ICONERROR) };
+                    }
+                    if self.searching() {
+                        self.reload();
+                    }
+                    return Some(0);
+                }
                 // The other options are saved with them.
                 self.save_column_widths();
                 self.change_options(self.options.get().with_picked(wparam as isize, lparam));
