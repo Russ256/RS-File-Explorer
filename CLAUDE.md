@@ -33,6 +33,8 @@ cargo build --release --target x86_64-pc-windows-gnu    # needs gcc-mingw-w64-x8
 
 The "Windows UI" workflow (`.github/workflows/windows-ui.yml`) builds every pull request on a real Windows Server 2025 desktop and runs `tests/ui/smoke.ps1`, which uses the app with the mouse and keyboard, checks the disk and the list after each step, and takes pictures. When a change can be seen or used, add steps for it to that script (`Click-Item`, `Click-SeeMore`, `Send-Keys`, `Check`, `Save-Screen`) and look at the pictures. A click on the name of an item that is already selected starts a rename.
 
+This workflow and CI each list every test and its result on the run's summary page (`.github/test-report.awk` makes CI's table).
+
 The pictures are the run's `shots` artifact. A cloud session can't download artifacts, so they are in the job's log too, as `SHOT <name> <base64 PNG>` lines: `gh api repos/Russ256/RS-File-Explorer/actions/jobs/<job id>/logs`.
 
 Runs use the Actions allowance of the owner's GitHub account, so check what you can locally first. The repository uses SHA-256 commit ids, which `actions/checkout` supports only from v6.0.3.
