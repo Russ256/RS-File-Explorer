@@ -13,6 +13,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Accessibility
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 using Accessibility;
 
 public static class Native {
@@ -25,19 +26,49 @@ public static class Native {
     static extern int AccessibleObjectFromWindow(IntPtr window, uint part, ref Guid kind,
         [MarshalAs(UnmanagedType.Interface)] out IAccessible found);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr size, StringBuilder text);
+
+    // The text of a message box, or null if none with this title is open.
+    public static string MessageText(string title) {
+        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", title);
+        if (box == IntPtr.Zero) return null;
+        StringBuilder all = new StringBuilder();
+        IntPtr label = IntPtr.Zero;
+        while ((label = FindWindowExW(box, label, "Static", null)) != IntPtr.Zero) {
+            StringBuilder text = new StringBuilder(500);
+            SendMessageW(label, 0x000D /* WM_GETTEXT */, (IntPtr)text.Capacity, text);
+            all.Append(text);
+        }
+        return all.ToString();
+    }
+
     // The middle of the start of a row in the list, or null if it isn't there.
     public static int[] FindRow(IntPtr window, string name) {
-        IntPtr list = FindWindowExW(window, IntPtr.Zero, "SysListView32", null);
+        return FindIn(FindWindowExW(window, IntPtr.Zero, "SysListView32", null), name);
+    }
+
+    // The middle of a toolbar button, or null if it isn't there.
+    public static int[] FindButton(IntPtr window, string name) {
+        IntPtr bar = IntPtr.Zero;
+        while ((bar = FindWindowExW(window, bar, "ToolbarWindow32", null)) != IntPtr.Zero) {
+            int[] place = FindIn(bar, name);
+            if (place != null) return place;
+        }
+        return null;
+    }
+
+    static int[] FindIn(IntPtr control, string name) {
         Guid kind = typeof(IAccessible).GUID;
         IAccessible rows;
-        if (AccessibleObjectFromWindow(list, 0xFFFFFFFC, ref kind, out rows) != 0) return null;
+        if (AccessibleObjectFromWindow(control, 0xFFFFFFFC, ref kind, out rows) != 0) return null;
         for (int row = 1; row <= rows.accChildCount; row++) {
             string found;
             try { found = rows.get_accName(row); } catch (Exception) { continue; }
             if (found != name) continue;
             int left, top, width, height;
             rows.accLocation(out left, out top, out width, out height, row);
-            return new int[] { left + 40, top + height / 2 };
+            return new int[] { left + Math.Min(40, width / 2), top + height / 2 };
         }
         return null;
     }
@@ -87,16 +118,30 @@ function Find-Item([string] $name) {
     [Native]::FindRow($app.MainWindowHandle, $name)
 }
 
+function Click-At([int] $x, [int] $y) {
+    [Native]::SetCursorPos($x, $y) | Out-Null
+    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 700
+}
+
 function Click-Item([string] $name) {
     if (-not (Wait-For { Find-Item $name })) {
         Save-Screen 'missing-row'
         throw "$name is not in the list"
     }
     $x, $y = Find-Item $name
-    [Native]::SetCursorPos($x, $y) | Out-Null
-    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-    [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 700
+    Click-At $x $y
+}
+
+# Clicks See more, whose text is the icon font's three dots.
+function Click-SeeMore {
+    $place = [Native]::FindButton($app.MainWindowHandle, [string][char]0xE712)
+    if (-not $place) {
+        Save-Screen 'missing-see-more'
+        throw 'See more is not on the toolbar'
+    }
+    Click-At $place[0] $place[1]
 }
 
 function Send-Keys([string] $keys) {
@@ -125,6 +170,17 @@ try {
     Check 'the folder is listed' { (Find-Item 'one.txt') -and (Find-Item 'Alpha') }
     Start-Sleep 2
     Save-Screen '1-start'
+
+    Click-SeeMore
+    Save-Screen 'about-menu'
+    Send-Keys 'b'
+    $version = (Get-Item $Exe).VersionInfo.ProductVersion
+    Check 'About shows the version' {
+        "$([Native]::MessageText('About RS File Explorer'))".EndsWith("Version $version")
+    }
+    Save-Screen 'about'
+    Send-Keys '{ENTER}'
+    Check 'About closes' { $null -eq [Native]::MessageText('About RS File Explorer') }
 
     Click-Item 'one.txt'
     Send-Keys '^c'

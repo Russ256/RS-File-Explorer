@@ -18,7 +18,7 @@ views: extra large, large, medium and small icons, list, details, tiles and cont
 Show menu has ticks for the navigation pane, which is the left-hand side, and for the compact
 view, which fits more items in both panes. After another separator, See more (the three dots)
 drops down the rest: Undo, Redo, Pin to Quick access, Copy path, Select all, Select none, Invert
-selection, Properties and Options, and for a drive Cleanup and Optimize. As in Explorer, what is on it depends on what is selected on
+selection, Properties, Options and About, and for a drive Cleanup and Optimize. As in Explorer, what is on it depends on what is selected on
 the right; with nothing selected, it is for the folder being shown.
 
 The window fits itself to the scaling of the monitor it is on, and does so again when it is
@@ -50,6 +50,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Type or paste a path | Click empty space in the address bar (or press Ctrl+L, Alt+D or F4), type or paste a path and press Enter; Esc cancels. Quotes, / and %VARIABLES% work, and a path without a drive is taken from the folder being shown. A file's path opens the file with its usual app (or runs a program), and the window stays on the folder it was showing |
 | Delete | Right-click and pick Delete, or press the Delete key. Items go to the Recycle Bin |
 | Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options |
+| See the app's version | Click ⋯ at the end of the toolbar and pick About |
 | Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
 | Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut |
 | Copy as path | Right-click and pick Copy as path, click ⋯ on the toolbar and pick Copy path, or press Ctrl+Shift+C: puts the full path in quotes on the clipboard, one line per item, as Explorer does |
