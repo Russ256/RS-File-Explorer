@@ -1,0 +1,181 @@
+# Runs the app in a folder of its own, uses it as a person would, and checks
+# the disk and the window after each step. Needs a desktop and Windows PowerShell,
+# and takes over the mouse and keyboard while it runs.
+param(
+    [Parameter(Mandatory)] [string] $Exe,
+    [Parameter(Mandatory)] [string] $Shots,
+    # Also writes the pictures to the log, for a reader that can't download them.
+    [switch] $LogShots
+)
+
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Accessibility
+Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Accessibility;
+
+public static class Native {
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string kind, string title);
+    [DllImport("oleacc.dll")]
+    static extern int AccessibleObjectFromWindow(IntPtr window, uint part, ref Guid kind,
+        [MarshalAs(UnmanagedType.Interface)] out IAccessible found);
+
+    // The middle of the start of a row in the list, or null if it isn't there.
+    public static int[] FindRow(IntPtr window, string name) {
+        IntPtr list = FindWindowExW(window, IntPtr.Zero, "SysListView32", null);
+        Guid kind = typeof(IAccessible).GUID;
+        IAccessible rows;
+        if (AccessibleObjectFromWindow(list, 0xFFFFFFFC, ref kind, out rows) != 0) return null;
+        for (int row = 1; row <= rows.accChildCount; row++) {
+            string found;
+            try { found = rows.get_accName(row); } catch (Exception) { continue; }
+            if (found != name) continue;
+            int left, top, width, height;
+            rows.accLocation(out left, out top, out width, out height, row);
+            return new int[] { left + 40, top + height / 2 };
+        }
+        return null;
+    }
+}
+'@
+
+$script:failed = 0
+New-Item -ItemType Directory -Force $Shots | Out-Null
+$Shots = (Resolve-Path $Shots).Path
+$Exe = (Resolve-Path $Exe).Path
+
+function Save-Screen([string] $name) {
+    $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $picture = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+    $canvas = [System.Drawing.Graphics]::FromImage($picture)
+    $canvas.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+    $file = Join-Path $Shots "$name.png"
+    $picture.Save($file)
+    if ($LogShots) {
+        Write-Host "SHOT $name $([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($file)))"
+    }
+    $canvas.Dispose()
+    $picture.Dispose()
+}
+
+# Waits up to $seconds for the condition to hold.
+function Wait-For([scriptblock] $condition, [int] $seconds = 8) {
+    $end = (Get-Date).AddSeconds($seconds)
+    do {
+        if (& $condition) { return $true }
+        Start-Sleep -Milliseconds 200
+    } while ((Get-Date) -lt $end)
+    return $false
+}
+
+function Check([string] $what, [scriptblock] $condition) {
+    if (Wait-For $condition) {
+        Write-Host "PASS  $what"
+    } else {
+        Write-Host "FAIL  $what"
+        $script:failed++
+        Save-Screen ('fail-' + ($what -replace '\W+', '-'))
+    }
+}
+
+function Find-Item([string] $name) {
+    [Native]::FindRow($app.MainWindowHandle, $name)
+}
+
+function Click-Item([string] $name) {
+    if (-not (Wait-For { Find-Item $name })) {
+        Save-Screen 'missing-row'
+        throw "$name is not in the list"
+    }
+    $x, $y = Find-Item $name
+    [Native]::SetCursorPos($x, $y) | Out-Null
+    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 700
+}
+
+function Send-Keys([string] $keys) {
+    [System.Windows.Forms.SendKeys]::SendWait($keys)
+    Start-Sleep -Milliseconds 700
+}
+
+$os = Get-CimInstance Win32_OperatingSystem
+$screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
+Write-Host "$($os.Caption) $($os.Version), screen $($screen.Width)x$($screen.Height)"
+
+$folder = Join-Path $env:SystemDrive "\rsfe-test-$PID"
+New-Item -ItemType Directory "$folder\Alpha\Inner" | Out-Null
+Set-Content "$folder\one.txt" 'one'
+Set-Content "$folder\two.txt" 'two'
+$picture = New-Object System.Drawing.Bitmap 300, 200
+[System.Drawing.Graphics]::FromImage($picture).Clear([System.Drawing.Color]::OrangeRed)
+$picture.Save("$folder\picture.png")
+$picture.Dispose()
+
+$app = $null
+try {
+    $app = Start-Process $Exe -ArgumentList $folder -PassThru
+    Check 'the window opens' { $app.Refresh(); $app.MainWindowHandle -ne 0 }
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    Check 'the folder is listed' { (Find-Item 'one.txt') -and (Find-Item 'Alpha') }
+    Start-Sleep 2
+    Save-Screen '1-start'
+
+    Click-Item 'one.txt'
+    Send-Keys '^c'
+    Send-Keys '^v'
+    Check 'copy and paste' { Test-Path "$folder\one - Copy.txt" }
+
+    Click-Item 'two.txt'
+    Send-Keys '{F2}'
+    Send-Keys '^a'
+    Send-Keys 'three.txt{ENTER}'
+    Check 'rename' { (Test-Path "$folder\three.txt") -and -not (Test-Path "$folder\two.txt") }
+    Send-Keys '^z'
+    Check 'undo a rename' { Test-Path "$folder\two.txt" }
+
+    Set-Content "$folder\outside.txt" 'made by another program'
+    Check 'a file made elsewhere appears' { Find-Item 'outside.txt' }
+
+    Click-Item 'two.txt'
+    Send-Keys '{DELETE}'
+    if (-not (Wait-For { -not (Test-Path "$folder\two.txt") } 3)) {
+        Save-Screen '2-delete-question'
+        Send-Keys '{ENTER}'
+    }
+    Check 'delete' { -not (Test-Path "$folder\two.txt") }
+    Send-Keys '^z'
+    Check 'undo a delete' { Test-Path "$folder\two.txt" }
+
+    Click-Item 'Alpha'
+    Send-Keys '+{F10}'
+    Save-Screen '3-right-click-menu'
+    Send-Keys '{ESC}'
+
+    Send-Keys '^+2'
+    Start-Sleep 3
+    Save-Screen '4-large-icons'
+    Send-Keys '^+6'
+
+    # Alpha is still selected, and another click on its name would rename it.
+    Send-Keys '{ENTER}'
+    Check 'open a folder' { Find-Item 'Inner' }
+    Save-Screen '5-inner-folder'
+
+    $app.Refresh()
+    Check 'still running' { -not $app.HasExited }
+} finally {
+    if ($app) {
+        if (-not $app.HasExited) { $app.Kill() }
+        $app.WaitForExit(5000) | Out-Null
+    }
+    Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
+}
+
+Write-Host "$script:failed failed"
+exit [int]($script:failed -gt 0)

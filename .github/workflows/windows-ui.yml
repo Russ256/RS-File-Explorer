@@ -1,0 +1,33 @@
+# Builds the app on real Windows and drives it with the mouse and keyboard.
+# The pictures it takes are kept with the run for a week.
+name: Windows UI
+
+on:
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ui-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: cargo build --release
+      - name: Drive the app
+        shell: powershell
+        run: ./tests/ui/smoke.ps1 -Exe target/release/rs-file-explorer.exe -Shots shots -LogShots
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: shots
+          path: shots
+          retention-days: 7
