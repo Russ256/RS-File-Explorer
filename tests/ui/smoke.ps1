@@ -574,12 +574,13 @@ try {
     }
     Click-Button 'Search options'
     Click-Menu 'Change indexed locations'
-    $indexing = { Get-Process rundll32 -ErrorAction SilentlyContinue |
-            Where-Object MainWindowTitle -eq 'Indexing Options' }
-    Check 'Change indexed locations opens Indexing Options' { & $indexing }
-    Save-Screen '13-search-indexing'
-    & $indexing | Stop-Process
+    Check 'Change indexed locations opens Indexing Options' {
+        $null -ne [Native]::MessageText('Indexing Options')
+    }
     Start-Sleep 1
+    Save-Screen '13-search-indexing'
+    Send-Keys '{ESC}'
+    Check 'Indexing Options closes' { $null -eq [Native]::MessageText('Indexing Options') }
     Click-Button 'Close search'
     Remove-Item "$folder\inside.txt"
 
