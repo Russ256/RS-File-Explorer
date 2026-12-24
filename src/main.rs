@@ -34,8 +34,9 @@ mod win;
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     match args.as_slice() {
-        [_, arg, text, folder] if arg == search::ARG => {
-            search::run(&text.to_string_lossy(), folder.as_ref())
+        [_, arg, text, folder] if arg == search::ARG || arg == search::ARG_FOLDER_ONLY => {
+            let subfolders = arg == search::ARG;
+            search::run(&text.to_string_lossy(), folder.as_ref(), subfolders)
         }
         _ => win::run(),
     }

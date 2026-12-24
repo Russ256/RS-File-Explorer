@@ -1,4 +1,4 @@
-//! Searching a folder and everything in it, with the search that Explorer uses: what is typed
+//! Searching a folder, usually with everything in it, with the search that Explorer uses: what is typed
 //! is read by Windows' own query parser, and the results are the items of a search folder. Where
 //! Windows has an index it uses that, and elsewhere it goes through the files.
 //!
@@ -33,6 +33,8 @@ use crate::fs_model::{self, Entry};
 /// The argument that makes the app search instead of opening a window. What to search for and
 /// the folder come after it.
 pub const ARG: &str = "--search";
+/// The same, leaving out the folder's subfolders.
+pub const ARG_FOLDER_ONLY: &str = "--search-folder-only";
 
 /// The most results that are shown, as each takes some memory.
 const LIMIT: usize = 50_000;
@@ -64,11 +66,11 @@ pub struct Running {
 
 impl Running {
     /// Starts searching a folder, or every drive if its path is empty.
-    pub fn start(text: &str, folder: &Path, show_hidden: bool) -> Running {
+    pub fn start(text: &str, folder: &Path, subfolders: bool, show_hidden: bool) -> Running {
         let news = Arc::new(Mutex::new(News::default()));
         let started = std::env::current_exe().and_then(|exe| {
             Command::new(exe)
-                .arg(ARG)
+                .arg(if subfolders { ARG } else { ARG_FOLDER_ONLY })
                 .arg(text)
                 .arg(folder)
                 .stdin(Stdio::piped())
@@ -115,7 +117,10 @@ impl Running {
             if end.is_some() {
                 let _ = process.kill();
             }
+            let id = process.id();
             let result = process.wait().ok().and_then(|status| status.code());
+            // It does this itself, unless it was killed.
+            let _ = std::fs::remove_file(scope_file(id));
             lock(&for_thread).end = end.or(Some(match result {
                 Some(0) => End::Done,
                 error => End::Failed(error.unwrap_or(E_FAIL)),
@@ -137,11 +142,15 @@ fn lock(news: &Mutex<News>) -> std::sync::MutexGuard<'_, News> {
 }
 
 /// The work of the process that is started for a search. Its exit code is 0, or the error.
-pub fn run(text: &str, folder: &Path) -> ! {
+pub fn run(text: &str, folder: &Path, subfolders: bool) -> ! {
+    fn end(result: i32) -> ! {
+        let _ = std::fs::remove_file(scope_file(std::process::id()));
+        std::process::exit(result)
+    }
     // Wait for the input to be closed.
     std::thread::spawn(|| {
         let _ = std::io::stdin().read(&mut [0]);
-        std::process::exit(0);
+        end(0);
     });
     unsafe {
         // Windows shows that a program is starting until it asks for a message.
@@ -150,8 +159,24 @@ pub fn run(text: &str, folder: &Path) -> ! {
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
     }
     let mut output = std::io::stdout();
-    let result = find(text, folder, |path| writeln!(output, "{path}").is_ok());
-    std::process::exit(result.err().unwrap_or(0))
+    let each = |path| writeln!(output, "{path}").is_ok();
+    let result = if subfolders {
+        find(text, folder, each)
+    } else {
+        // Only a saved search can leave out the subfolders. This one finds everything in the
+        // folder, and is what is then searched.
+        let file = scope_file(std::process::id());
+        match std::fs::write(&file, fs_model::folder_only_search(folder)) {
+            Ok(()) => find(text, &file, each),
+            Err(_) => Err(E_FAIL),
+        }
+    };
+    end(result.err().unwrap_or(0))
+}
+
+/// Where the process with this id keeps the saved search it needs to leave out subfolders.
+fn scope_file(process: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("rs-file-explorer-{process}.search-ms"))
 }
 
 // ---- Windows' search ----
@@ -247,7 +272,7 @@ fn condition(text: &str) -> Result<Com, HRESULT> {
     }
 }
 
-/// Finds the items in a folder and its subfolders, and gives their paths to `each` until it
+/// Finds the items in a folder and its subfolders, or in a saved search, and gives their paths to `each` until it
 /// returns false. An indexed folder takes a moment. Windows goes through others file by file,
 /// which can take minutes, and can't be told to stop.
 fn find(text: &str, folder: &Path, mut each: impl FnMut(String) -> bool) -> Result<(), HRESULT> {

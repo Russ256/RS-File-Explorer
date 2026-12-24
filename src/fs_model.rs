@@ -1427,6 +1427,21 @@ pub fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     })
 }
 
+/// A saved search (a .search-ms file) that finds everything in a folder, but nothing in its
+/// subfolders.
+pub fn folder_only_search(folder: &Path) -> String {
+    let folder = folder.to_string_lossy();
+    // The other characters that XML has a use for can't be in a Windows path.
+    let folder = folder.replace('&', "&amp;");
+    format!(
+        "<?xml version=\"1.0\"?><persistedQuery version=\"1.0\">\
+        <viewInfo viewMode=\"details\" iconSize=\"16\"/>\
+        <query><kindList><kind name=\"item\"/></kindList>\
+        <scope><include path=\"{folder}\" nonRecursive=\"true\"/></scope></query>\
+        </persistedQuery>"
+    )
+}
+
 /// Leaves out the paths that are inside others of them, and so go wherever those do. Search
 /// results can have both.
 pub fn without_nested(paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -1660,6 +1675,12 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
         let (found, gone) = reread(&found, &gone, &[inner]);
         assert_eq!((found.len(), gone.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_saved_search_can_hold_any_path() {
+        let search = folder_only_search(Path::new(r"C:\Q&A\Café's"));
+        assert!(search.contains(r#"<include path="C:\Q&amp;A\Café's" nonRecursive="true"/>"#));
     }
 
     #[test]

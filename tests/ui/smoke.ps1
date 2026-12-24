@@ -102,6 +102,18 @@ public static class Native {
         return null;
     }
 
+    // The middle of the button at the end of the search box, which is the last edit box across.
+    public static int[] SearchButton(IntPtr main) {
+        RECT last = new RECT();
+        IntPtr box = IntPtr.Zero;
+        while ((box = FindWindowExW(main, box, "Edit", null)) != IntPtr.Zero) {
+            RECT rect;
+            GetWindowRect(box, out rect);
+            if (rect.Right > last.Right) last = rect;
+        }
+        return new int[] { last.Right + 15, (last.Top + last.Bottom) / 2 };
+    }
+
     // The items of the menus that are open, submenus too.
     public static Part[] MenuItems() {
         List<Part> parts = new List<Part>();
@@ -202,7 +214,7 @@ function Click-Item([string] $name, [switch] $Right) {
 }
 
 # The app draws the words on these buttons itself, so they are found by their place.
-$places = @{ 'New' = 1; 'Sort' = 9; 'View' = 10; 'See more' = 12 }
+$places = @{ 'New' = 1; 'Sort' = 9; 'View' = 10; 'Search options' = 12; 'Close search' = 13; 'See more' = 15 }
 function Click-Button([string] $name) {
     $x, $y = [Native]::Button($app.MainWindowHandle, $places[$name])
     Click-At $x $y
@@ -381,6 +393,33 @@ try {
     }
     Start-Sleep 1
     Save-Screen '10-search-results'
+    Send-Keys '^f'
+    Send-Keys '{ESC}'
+    Start-Sleep 1
+    Check 'Escape in the search box keeps the results' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'report - Search Results*' -and
+            (Find-Item 'deep report.txt') -and -not (Find-Item 'one.txt')
+    }
+    Save-Screen '10-search-stopped'
+    Set-Content "$folder\top report.txt" 'top'
+    Click-Button 'Search options'
+    Save-Screen '10-search-options'
+    Click-Menu 'Current folder'
+    Check 'Current folder leaves out the subfolders' {
+        (Find-Item 'top report.txt') -and -not (Find-Item 'deep report.txt')
+    }
+    Start-Sleep 1
+    Check 'and still does when it has finished' {
+        (Find-Item 'top report.txt') -and -not (Find-Item 'deep report.txt')
+    }
+    Save-Screen '10-search-current-folder'
+    Check 'its temporary file is gone' { -not (Test-Path "$env:TEMP\rs-file-explorer-*.search-ms") }
+    Remove-Item "$folder\top report.txt"
+    Send-Keys '%{LEFT}'
+    Check 'Back searches all subfolders again' {
+        (Find-Item 'deep report.txt') -and -not (Find-Item 'top report.txt')
+    }
     Click-Item 'deep report.txt'
     Send-Keys '{F2}'
     Send-Keys '^a'
@@ -429,9 +468,12 @@ try {
     Check 'a result that another app deletes goes from the list' {
         (Find-Item 'deep report.txt') -and -not (Find-Item 'late report.txt')
     }
-    Send-Keys '^f'
-    Send-Keys '{ESC}'
-    Check 'Escape goes back to the folder' { Find-Item 'one.txt' }
+    Click-Button 'Close search'
+    Check 'Close search goes back to the folder' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'rsfe-test-*' -and (Find-Item 'one.txt')
+    }
+    Save-Screen '13-search-closed'
 
     # A long search is a process of its own, which stops when the search is left.
     $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
@@ -441,9 +483,16 @@ try {
     Send-Keys 'zzznone{ENTER}'
     Check 'a long search goes on by itself' { @(Get-Process $name).Count -eq 2 }
     Save-Screen '14-searching'
-    Send-Keys '^f'
-    Send-Keys '{ESC}'
-    Check 'and stops when it is left' { @(Get-Process $name).Count -eq 1 }
+    $x, $y = [Native]::SearchButton($app.MainWindowHandle)
+    Click-At $x $y
+    Check 'the cross stops it' { @(Get-Process $name).Count -eq 1 }
+    Check 'and stays on the search' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'zzznone - Search Results*'
+    }
+    Save-Screen '14-search-stopped'
+    Click-Button 'Close search'
+    Check 'Close search works after that' { Find-Item 'System32' }
     Send-Keys '^l'
     Send-Keys "$folder{ENTER}"
     Check 'back in the folder' { Find-Item 'one.txt' }

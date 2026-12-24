@@ -133,8 +133,11 @@ const CMD_MORE: i32 = 120;
 const CMD_NEW: i32 = 121;
 /// The gap after New.
 const CMD_NEW_SEPARATOR: i32 = 122;
-/// Goes from the results of a search back to the folder. It isn't on a toolbar.
-const CMD_LEAVE_SEARCH: i32 = 123;
+/// Goes from the results of a search back to the folder. This button and Search options, and the
+/// gap before them, are on the toolbar only while there are results.
+const CMD_CLOSE_SEARCH: i32 = 123;
+const CMD_SEARCH_OPTIONS: i32 = 124;
+const CMD_SEARCH_SEPARATOR: i32 = 125;
 /// Height of the bar holding the buttons and address box, and width of one button, at 100%.
 const BAR_HEIGHT: f32 = 30.0;
 const BUTTON_WIDTH: f32 = 34.0;
@@ -149,7 +152,7 @@ const DROP_ARROW: f32 = 8.0;
 const ADDRESS_HEIGHT: f32 = 26.0;
 /// How wide the search box is, unless that is more than a third of the window.
 const SEARCH_WIDTH: f32 = 240.0;
-/// The space at its end for the magnifying glass, or the cross that ends a search.
+/// The space at its end for the magnifying glass, or the cross that stops a search.
 const SEARCH_BUTTON: f32 = 30.0;
 /// Width and height of a new window, at 100%, if the screen has room for it.
 const OPENING_SIZE: (f32, f32) = (1100.0, 700.0);
@@ -237,15 +240,25 @@ enum Target {
 struct Place {
     path: PathBuf,
     /// What was searched for there, if it is the results that were shown.
-    search: Option<String>,
+    search: Option<Query>,
+}
+
+/// What to search for, and where.
+#[derive(Clone, PartialEq)]
+struct Query {
+    /// What was typed.
+    text: String,
+    /// Whether to look in the folder's subfolders too.
+    subfolders: bool,
 }
 
 /// The search whose results are being shown.
 struct Search {
-    /// What was typed.
-    text: String,
-    /// None once it has finished.
+    query: Query,
+    /// None once it has finished or was stopped.
     running: Option<search::Running>,
+    /// Whether it was stopped before it had finished.
+    stopped: bool,
     /// Whether there was more to find than can be shown.
     cut_short: bool,
     /// Results that have since been deleted or moved. They are shown again if they come back,
@@ -909,15 +922,7 @@ impl App {
         let split = self.split();
         unsafe {
             MoveWindow(self.toolbar, pad, pad, buttons_w, bar_h, 1);
-            MoveWindow(
-                self.command_bar,
-                pad,
-                self.address_bottom(),
-                // See more is the last button.
-                self.command_rect(CMD_MORE).right,
-                bar_h,
-                1,
-            );
+            self.fit_command_bar();
             // A single-line edit box always draws its text at the top, so the edit has no
             // border of its own and is exactly one line tall, centred in a box we draw.
             let address_box = self.address_box();
@@ -974,6 +979,21 @@ impl App {
             );
             InvalidateRect(self.main, null(), 1);
         }
+    }
+
+    /// Makes the toolbar as wide as its buttons.
+    fn fit_command_bar(&self) {
+        unsafe {
+            MoveWindow(
+                self.command_bar,
+                self.px(6.0),
+                self.address_bottom(),
+                // See more is the last button.
+                self.command_rect(CMD_MORE).right,
+                self.px(BAR_HEIGHT),
+                1,
+            )
+        };
     }
 
     /// The height of the Quick access panel: as many rows as it has links, up to half of the
@@ -1128,11 +1148,18 @@ impl App {
         self.options.get().columns.for_search(self.searching())
     }
 
-    /// Draws the magnifying glass at the end of the search box, or during a search, a cross.
+    /// Whether the search box has a cross at its end: while a search is running or there is
+    /// something in the box to clear.
+    fn can_stop_search(&self) -> bool {
+        let running = matches!(&*self.search.borrow(), Some(search) if search.running.is_some());
+        running || unsafe { GetWindowTextLengthW(self.search_box) } > 0
+    }
+
+    /// Draws the magnifying glass at the end of the search box, or a cross.
     fn paint_search_button(&self, dc: HDC) {
         let mut place = self.search_frame();
         place.left = (place.right - self.px(SEARCH_BUTTON)).max(place.left);
-        let glyph = if self.searching() {
+        let glyph = if self.can_stop_search() {
             w!("\u{E711}")
         } else {
             w!("\u{E721}")
@@ -1152,12 +1179,12 @@ impl App {
         unsafe { PtInRect(&self.search_frame(), POINT { x, y }) != 0 }
     }
 
-    /// A click beside the search box's text: the cross ends the search, and anywhere else
+    /// A click beside the search box's text: the cross stops the search, and anywhere else
     /// starts typing.
     fn search_click(&self, x: i32) {
         let on_button = x >= self.search_frame().right - self.px(SEARCH_BUTTON);
-        if on_button && self.searching() {
-            self.leave_search();
+        if on_button && self.can_stop_search() {
+            self.stop_search();
         } else {
             self.begin_search();
         }
@@ -1174,45 +1201,77 @@ impl App {
     fn search_enter(&self) {
         let typed = window_text(self.search_box);
         match typed.trim() {
-            "" => self.leave_search(),
-            text => self.start_search(text.to_owned()),
+            "" => self.close_search(),
+            text => {
+                // As the results being shown, if there are any.
+                let subfolders = self.place().search.is_none_or(|last| last.subfolders);
+                let text = text.to_owned();
+                self.start_search(Query { text, subfolders });
+            }
         }
     }
 
-    /// Escape in the search box: ends the search, or drops what was typed.
-    fn cancel_search(&self) {
+    /// The cross in the search box, or Escape there: empties the box and stops the search. As
+    /// in Explorer, what it found stays until `close_search`, or until going somewhere else.
+    fn stop_search(&self) {
         unsafe {
             SetWindowTextW(self.search_box, w!(""));
+            // Also finishes a name being typed.
             SetFocus(self.list);
         }
-        self.leave_search();
+        // Shows what it had found up to now, and may find that it has just finished.
+        self.update_search();
+        let running = match self.search.borrow_mut().as_mut() {
+            Some(search) => search.running.take(),
+            None => None,
+        };
+        if running.is_none() {
+            return;
+        }
+        drop(running);
+        unsafe { KillTimer(self.main, TIMER_SEARCH) };
+        if let Some(search) = self.search.borrow_mut().as_mut() {
+            search.stopped = true;
+        }
+        send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
+        self.invalidate_search_box();
+        self.update_status();
+    }
+
+    fn invalidate_search_box(&self) {
+        unsafe { InvalidateRect(self.main, &self.search_frame(), 0) };
     }
 
     /// From the results of a search back to the folder.
-    fn leave_search(&self) {
+    fn close_search(&self) {
         if self.searching() {
             let folder = self.current.borrow().clone();
             self.go_to(&folder);
         }
     }
 
-    /// Searches the folder being shown and everything in it, and shows what is found instead of
-    /// what the folder holds.
-    fn start_search(&self, text: String) {
+    /// Searches the folder being shown and shows what is found instead of what the folder holds.
+    fn start_search(&self, query: Query) {
         let previous = self.place();
         // Searching for the same again isn't somewhere new.
-        let is_new = previous.search.as_ref() != Some(&text);
+        let is_new = previous.search.as_ref() != Some(&query);
         if is_new && !self.moving_through_history.get() {
             self.back.borrow_mut().push(previous);
             self.forward.borrow_mut().clear();
         }
         self.clear_filters();
-        unsafe { SetWindowTextW(self.search_box, wide(&text).as_ptr()) };
+        unsafe { SetWindowTextW(self.search_box, wide(&query.text).as_ptr()) };
         let folder = self.current.borrow().clone();
-        let running = search::Running::start(&text, &folder, self.options.get().show_hidden);
+        let running = search::Running::start(
+            &query.text,
+            &folder,
+            query.subfolders,
+            self.options.get().show_hidden,
+        );
         self.set_search(Some(Search {
-            text,
+            query,
             running: Some(running),
+            stopped: false,
             cut_short: false,
             gone: Vec::new(),
         }));
@@ -1233,7 +1292,12 @@ impl App {
         if old != self.columns() && self.view.get() == View::Details {
             self.update_columns(old, self.options.get().widths);
         }
-        unsafe { InvalidateRect(self.main, &self.search_frame(), 0) };
+        for command in [CMD_SEARCH_SEPARATOR, CMD_SEARCH_OPTIONS, CMD_CLOSE_SEARCH] {
+            let hide = !self.searching() as isize;
+            send(self.command_bar, TB_HIDEBUTTON, command as usize, hide);
+        }
+        self.fit_command_bar();
+        self.invalidate_search_box();
     }
 
     /// Ends the search, if there is one, for a folder that is about to be shown.
@@ -1290,6 +1354,7 @@ impl App {
                 self.invalidate_address();
             }
             send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
+            self.invalidate_search_box();
         } else {
             // At most about a tenth of the time goes on sorting what was found.
             let delay = (started.elapsed().as_millis() as u32).saturating_mul(10);
@@ -1929,7 +1994,7 @@ impl App {
         let search = self.search.borrow();
         Place {
             path: self.current.borrow().clone(),
-            search: search.as_ref().map(|search| search.text.clone()),
+            search: search.as_ref().map(|search| search.query.clone()),
         }
     }
 
@@ -1959,8 +2024,8 @@ impl App {
         to.borrow_mut().push(self.place());
         self.moving_through_history.set(true);
         self.go_to(&place.path);
-        if let Some(text) = place.search {
-            self.start_search(text);
+        if let Some(query) = place.search {
+            self.start_search(query);
         }
         self.moving_through_history.set(false);
         self.update_buttons();
@@ -2072,10 +2137,10 @@ impl App {
         rc
     }
 
-    /// Draws what is on the New, Sort or View button, over the background the toolbar gives it:
-    /// an icon, the word and an arrow, as in Explorer. A toolbar draws all its text in one font,
-    /// and these need three.
-    fn paint_drop_button(&self, draw: &NMCUSTOMDRAW, glyph: PCWSTR, text: PCWSTR) {
+    /// Draws what is on the New, Sort, View, Search options or Close search button, over the
+    /// background the toolbar gives it: an icon, the words and, if it drops down a menu, an
+    /// arrow, as in Explorer. A toolbar draws all its text in one font, and these need three.
+    fn paint_word_button(&self, draw: &NMCUSTOMDRAW, glyph: PCWSTR, text: PCWSTR) {
         let color = if draw.uItemState & CDIS_DISABLED != 0 {
             COLOR_GRAYTEXT
         } else {
@@ -2090,11 +2155,13 @@ impl App {
             text_width(self.fonts.get().text, text),
         );
         let arrow = (self.fonts.get().arrow, w!("\u{E70D}"), self.px(DROP_ARROW));
+        let drops_down = draw.dwItemSpec as i32 != CMD_CLOSE_SEARCH;
+        let parts = [Some(icon), Some(word), drops_down.then_some(arrow)];
         unsafe {
             let saved = SaveDC(draw.hdc);
             SetBkMode(draw.hdc, TRANSPARENT as i32);
             SetTextColor(draw.hdc, GetSysColor(color));
-            for (font, text, width) in [icon, word, arrow] {
+            for (font, text, width) in parts.into_iter().flatten() {
                 SelectObject(draw.hdc, font);
                 DrawTextW(
                     draw.hdc,
@@ -2352,6 +2419,39 @@ impl App {
         }
     }
 
+    /// The Search options button's menu, with a dot by where the results are from. Picking the
+    /// other searches again.
+    fn search_options_menu(&self) {
+        const SUBFOLDERS: usize = 1;
+        const FOLDER_ONLY: usize = 2;
+        // Finishes a name being typed.
+        unsafe { SetFocus(self.list) };
+        let Some(query) = self.place().search else {
+            return;
+        };
+        let used = if query.subfolders {
+            SUBFOLDERS
+        } else {
+            FOLDER_ONLY
+        };
+        let picked = unsafe {
+            let menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, SUBFOLDERS, w!("&All subfolders"));
+            // This PC itself has only drives.
+            let grey = if self.showing_drives() { MF_GRAYED } else { 0 };
+            AppendMenuW(menu, MF_STRING | grey, FOLDER_ONLY, w!("&Current folder"));
+            let (first, last) = (SUBFOLDERS as u32, FOLDER_ONLY as u32);
+            CheckMenuRadioItem(menu, first, last, used as u32, MF_BYCOMMAND);
+            self.drop_menu(CMD_SEARCH_OPTIONS, menu)
+        };
+        if picked != 0 && picked != used {
+            self.start_search(Query {
+                subfolders: picked == SUBFOLDERS,
+                ..query
+            });
+        }
+    }
+
     /// The View button's menu: Explorer's views, with a dot by the one in use, and what parts
     /// of the window to show, with a tick by those that are.
     fn view_menu(&self) {
@@ -2593,9 +2693,9 @@ impl App {
 
     /// F5: searches again or, if there is no search, reads the folder again.
     fn reload(&self) {
-        let text = self.place().search;
-        match text {
-            Some(text) => self.start_search(text),
+        let search = self.place().search;
+        match search {
+            Some(query) => self.start_search(query),
             None => self.refresh(),
         }
     }
@@ -3634,7 +3734,7 @@ impl App {
             display_name(&current)
         };
         let title = match &*self.search.borrow() {
-            Some(Search { text, .. }) => format!("{text} - Search Results in {name}"),
+            Some(Search { query, .. }) => format!("{} - Search Results in {name}", query.text),
             None => name.clone(),
         };
         let title = format!("{title} - RS File Explorer");
@@ -6353,7 +6453,7 @@ impl App {
                     && item == self.selected_tree_item()
                     && hit.flags & TVHT_ONITEMBUTTON == 0
                 {
-                    unsafe { PostMessageW(self.main, WM_COMMAND, CMD_LEAVE_SEARCH as usize, 0) };
+                    unsafe { PostMessageW(self.main, WM_COMMAND, CMD_CLOSE_SEARCH as usize, 0) };
                 }
                 Some(0)
             }
@@ -6361,6 +6461,9 @@ impl App {
             (ID_LIST, LVN_GETEMPTYMARKUP) => {
                 let nm = unsafe { &mut *(hdr as *mut NMLVEMPTYMARKUP) };
                 let text = match &*self.search.borrow() {
+                    Some(search) if search.stopped => {
+                        "The search was stopped before it found anything."
+                    }
                     Some(search) if search.running.is_none() => "No items match your search.",
                     _ => return Some(0),
                 };
@@ -6448,6 +6551,7 @@ impl App {
                     CMD_VIEW => self.view_menu(),
                     CMD_MORE => self.more_menu(),
                     CMD_NEW => self.show_new_menu(),
+                    CMD_SEARCH_OPTIONS => self.search_options_menu(),
                     _ => self.sort_menu(),
                 }
                 Some(TBDDRET_DEFAULT as isize)
@@ -6458,13 +6562,15 @@ impl App {
                     CMD_NEW => Some((w!("\u{ECC8}"), NEW_TEXT)),
                     CMD_SORT => Some((w!("\u{E8CB}"), SORT_TEXT)),
                     CMD_VIEW => Some((w!("\u{E8FD}"), VIEW_TEXT)),
+                    CMD_SEARCH_OPTIONS => Some((w!("\u{E721}"), SEARCH_OPTIONS_TEXT)),
+                    CMD_CLOSE_SEARCH => Some((w!("\u{E711}"), CLOSE_SEARCH_TEXT)),
                     _ => None,
                 };
                 Some(match (draw.dwDrawStage, button) {
                     (CDDS_PREPAINT, _) => CDRF_NOTIFYITEMDRAW,
                     (CDDS_ITEMPREPAINT, Some(_)) => CDRF_NOTIFYPOSTPAINT,
                     (CDDS_ITEMPOSTPAINT, Some((glyph, text))) => {
-                        self.paint_drop_button(draw, glyph, text);
+                        self.paint_word_button(draw, glyph, text);
                         CDRF_DODEFAULT
                     }
                     _ => CDRF_DODEFAULT,
@@ -6635,12 +6741,21 @@ impl App {
                 }
                 return None;
             }
+            // The cross is there only when there is something to clear.
+            WM_COMMAND
+                if lparam as HWND == self.search_box && (wparam >> 16) as u32 == EN_CHANGE =>
+            {
+                self.invalidate_search_box();
+            }
             WM_COMMAND => match (wparam & 0xFFFF) as i32 {
                 CMD_BACK => self.go_back(),
                 CMD_FORWARD => self.go_forward(),
                 CMD_UP => self.go_up(),
                 CMD_REFRESH => self.reload(),
-                CMD_LEAVE_SEARCH => self.leave_search(),
+                CMD_CLOSE_SEARCH => {
+                    unsafe { SetFocus(self.list) };
+                    self.close_search();
+                }
                 command @ CMD_CUT..=CMD_DELETE => self.run_command(command),
                 _ => return None,
             },
@@ -7403,14 +7518,17 @@ fn size_buttons(toolbar: HWND, width: f32, scale: f32) {
     send(toolbar, TB_SETBUTTONSIZE, 0, (button_h << 16) | button_w);
 }
 
-/// The words on the New, Sort and View buttons.
+/// The words on the New, Sort, View, Search options and Close search buttons.
 const NEW_TEXT: PCWSTR = w!("New");
 const SORT_TEXT: PCWSTR = w!("Sort");
 const VIEW_TEXT: PCWSTR = w!("View");
+const SEARCH_OPTIONS_TEXT: PCWSTR = w!("Search options");
+const CLOSE_SEARCH_TEXT: PCWSTR = w!("Close search");
 
-/// Adds the New button at the start of the toolbar, and the Sort, View and See more buttons at
-/// its end, with separators. `paint_drop_button` draws what is on the first three, and
-/// `size_drop_buttons` has to be called after this.
+/// Adds the New button at the start of the toolbar, and the Sort, View, Search options, Close
+/// search and See more buttons at its end, with separators. The two for searches are hidden for
+/// now. `paint_word_button` draws what is on all but See more, and `size_drop_buttons` has to be
+/// called after this.
 fn add_drop_buttons(toolbar: HWND) {
     let separator = |command| {
         let mut separator: TBBUTTON = unsafe { std::mem::zeroed() };
@@ -7429,10 +7547,20 @@ fn add_drop_buttons(toolbar: HWND) {
     };
     let mut more = drop_button(CMD_MORE);
     more.iString = w!("\u{E712}") as isize;
+    let mut search_separator = separator(CMD_SEARCH_SEPARATOR);
+    search_separator.fsState = TBSTATE_HIDDEN as u8;
+    let mut search_options = drop_button(CMD_SEARCH_OPTIONS);
+    search_options.fsState = (TBSTATE_ENABLED | TBSTATE_HIDDEN) as u8;
+    let mut close = drop_button(CMD_CLOSE_SEARCH);
+    close.fsStyle = BTNS_BUTTON as u8;
+    close.fsState = (TBSTATE_ENABLED | TBSTATE_HIDDEN) as u8;
     let buttons = [
         separator(CMD_SEPARATOR),
         drop_button(CMD_SORT),
         drop_button(CMD_VIEW),
+        search_separator,
+        search_options,
+        close,
         separator(CMD_MORE_SEPARATOR),
         more,
     ];
@@ -7451,24 +7579,22 @@ fn add_drop_buttons(toolbar: HWND) {
     }
 }
 
-/// Gives the separators and the New, Sort and View buttons their widths, which differ from the
+/// Gives the separators and the buttons with words on them their widths, which differ from the
 /// other buttons'. `size_buttons` has to come before this.
 fn size_drop_buttons(toolbar: HWND, font: HFONT, scale: f32) {
     let px = |v: f32| (v * scale).round() as i32;
-    let drop_width = |text| {
-        2 * px(DROP_PAD)
-            + px(DROP_ICON)
-            + px(DROP_GAP)
-            + text_width(font, text)
-            + px(DROP_GAP)
-            + px(DROP_ARROW)
-    };
+    let word_width =
+        |text| 2 * px(DROP_PAD) + px(DROP_ICON) + px(DROP_GAP) + text_width(font, text);
+    let drop_width = |text| word_width(text) + px(DROP_GAP) + px(DROP_ARROW);
     for (command, width) in [
         (CMD_NEW, drop_width(NEW_TEXT)),
         (CMD_NEW_SEPARATOR, px(12.0)),
         (CMD_SEPARATOR, px(12.0)),
         (CMD_SORT, drop_width(SORT_TEXT)),
         (CMD_VIEW, drop_width(VIEW_TEXT)),
+        (CMD_SEARCH_SEPARATOR, px(12.0)),
+        (CMD_SEARCH_OPTIONS, drop_width(SEARCH_OPTIONS_TEXT)),
+        (CMD_CLOSE_SEARCH, word_width(CLOSE_SEARCH_TEXT)),
         (CMD_MORE_SEPARATOR, px(12.0)),
     ] {
         let mut info: TBBUTTONINFOW = unsafe { std::mem::zeroed() };
@@ -8019,7 +8145,7 @@ pub fn run() {
                         (WM_KEYDOWN, VK_RETURN) if in_address => app.address_enter(),
                         (WM_KEYDOWN, VK_ESCAPE) if in_address => app.cancel_address_edit(),
                         (WM_KEYDOWN, VK_RETURN) if in_search => app.search_enter(),
-                        (WM_KEYDOWN, VK_ESCAPE) if in_search => app.cancel_search(),
+                        (WM_KEYDOWN, VK_ESCAPE) if in_search => app.stop_search(),
                         (WM_KEYDOWN, VK_F5) if in_search => app.reload(),
                         (WM_KEYDOWN, VK_F3) => app.begin_search(),
                         // E and F
