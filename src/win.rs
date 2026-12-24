@@ -6280,6 +6280,11 @@ impl App {
                 // The rest of a new bitmap is see-through.
                 let start = bits.add(width * above);
                 std::slice::from_raw_parts_mut(start, pixels.len()).copy_from_slice(&pixels);
+                // Windows takes a picture without any alpha for a solid one, and draws a grey
+                // block beside an item that can't be picked. This can't be seen.
+                if pixels.iter().all(|&pixel| pixel == 0) {
+                    *bits = 0x0100_0000;
+                }
                 info.fMask = MIIM_BITMAP;
                 info.hbmpItem = picture;
                 SetMenuItemInfoW(menu, position, 1, &info);
