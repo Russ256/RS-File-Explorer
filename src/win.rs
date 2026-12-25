@@ -8039,7 +8039,7 @@ impl App {
         let Some(data) = dnd::data_object_for(&paths) else {
             return;
         };
-        dnd::drag(self.main, data.0);
+        dnd::drag(self.main, data.0, &paths);
         drop(data);
         // A drop on another app (Explorer, say) may move or delete the items, maybe in the
         // background: look now and again in a moment.
