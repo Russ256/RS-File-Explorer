@@ -22,7 +22,7 @@ Send-Keys '^a'
 Send-Keys 'three.txt{ENTER}'
 # The list changes when the app is done, a little after the disk. Keys are lost until then.
 Check 'rename' { (Find-Item 'three.txt') -and (Test-Path "$folder\three.txt") -and -not (Test-Path "$folder\two.txt") }
-Send-Keys '^z'
+Undo-Last
 Check 'undo a rename' { (Find-Item 'two.txt') -and (Test-Path "$folder\two.txt") }
 
 # AltGr+E, which types a letter on many keyboards, is Ctrl+Alt+E to Windows.
@@ -35,7 +35,7 @@ Send-Keys 'altgr.txt{ENTER}'
 Check 'AltGr+E while renaming is not Ctrl+E' {
     (Find-Item 'altgr.txt') -and (Test-Path "$folder\altgr.txt") -and -not (Test-Path "$folder\two.txt")
 }
-Send-Keys '^z'
+Undo-Last
 Check 'undo that rename' { (Find-Item 'two.txt') -and (Test-Path "$folder\two.txt") }
 
 Set-Content "$folder\outside.txt" 'made by another program'
@@ -48,7 +48,7 @@ if (-not (Wait-For { -not (Test-Path "$folder\two.txt") } 3)) {
     Send-Keys '{ENTER}'
 }
 Check 'delete' { -not (Find-Item 'two.txt') -and -not (Test-Path "$folder\two.txt") }
-Send-Keys '^z'
+Undo-Last
 Check 'undo a delete' { (Find-Item 'two.txt') -and (Test-Path "$folder\two.txt") }
 
 Click-Item 'Alpha'
@@ -69,9 +69,9 @@ Check 'New makes a folder' { Test-Path "$folder\New folder" }
 Wait-Naming
 Send-Keys 'Made{ENTER}'
 Check 'New lets it be named' { (Find-Item 'Made') -and (Test-Path "$folder\Made") -and -not (Test-Path "$folder\New folder") }
-Send-Keys '^z'
+Undo-Last
 Wait-For { Find-Item 'New folder' } | Out-Null
-Send-Keys '^z'
+Undo-Last
 Check 'undo New' { -not (Find-Item 'New folder') -and -not (Test-Path "$folder\Made") -and -not (Test-Path "$folder\New folder") }
 Send-Keys '^+n'
 Check 'Ctrl+Shift+N makes a folder' { Test-Path "$folder\New folder" }

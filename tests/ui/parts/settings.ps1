@@ -39,7 +39,7 @@ Send-Keys 'uno{ENTER}'
 Check 'a rename keeps the hidden extension' {
     (Test-Path "$folder\uno.txt") -and -not (Test-Path "$folder\uno") -and (Find-Item 'uno')
 }
-Send-Keys '^z'
+Undo-Last
 Check 'undo that rename too' { (Test-Path "$folder\one.txt") -and (Find-Item 'one') }
 Set-Setting 'ShowStatusBar' 0
 Check 'the status bar can be hidden' { -not [Native]::HasStatusBar($app.MainWindowHandle) }

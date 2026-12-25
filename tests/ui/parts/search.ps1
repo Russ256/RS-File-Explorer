@@ -47,7 +47,7 @@ Wait-Naming
 Send-Keys '^a'
 Send-Keys 'renamed.txt{ENTER}'
 Check 'rename a search result' { (Test-Path "$folder\Alpha\Inner\renamed.txt") -and (Find-Item 'renamed.txt') }
-Send-Keys '^z'
+Undo-Last
 Check 'undo that' { (Test-Path "$folder\Alpha\Inner\deep report.txt") -and (Find-Item 'deep report.txt') }
 Click-Item 'deep report.txt'
 Send-Keys '{DELETE}'
@@ -55,7 +55,8 @@ if (-not (Wait-For { -not (Test-Path "$folder\Alpha\Inner\deep report.txt") } 3)
 Check 'delete a search result' {
     -not (Test-Path "$folder\Alpha\Inner\deep report.txt") -and -not (Find-Item 'deep report.txt')
 }
-Send-Keys '^z'
+Undo-Last
+Check 'undo a delete there' { Test-Path "$folder\Alpha\Inner\deep report.txt" }
 Check 'undo puts it back in the results' { Find-Item 'deep report.txt' }
 Click-Item 'deep report.txt' -Right
 Save-Screen '11-search-result-menu'

@@ -101,6 +101,31 @@ public static class Native {
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr process);
     [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr window);
 
+    static string Class(IntPtr window) {
+        StringBuilder name = new StringBuilder(64);
+        GetClassNameW(window, name, name.Capacity);
+        return name.ToString();
+    }
+
+    // Which of the app's windows has the keyboard, for the log when a test fails.
+    public static string Keyboard(IntPtr main) {
+        GUITHREADINFO info = new GUITHREADINFO();
+        info.Size = Marshal.SizeOf(info);
+        GetGUIThreadInfo(GetWindowThreadProcessId(main, IntPtr.Zero), ref info);
+        return "focus: " + Class(info.Focus) + ", active: " + Class(info.Active) + ", in front: "
+            + Class(GetForegroundWindow()) + ", main window enabled: " + IsWindowEnabled(main);
+    }
+
+    // Whether the app's shortcuts work: the keyboard is in a list, the tree or the window itself,
+    // and not in a box or dialog.
+    public static bool TakesShortcuts(IntPtr main) {
+        GUITHREADINFO info = new GUITHREADINFO();
+        info.Size = Marshal.SizeOf(info);
+        return GetGUIThreadInfo(GetWindowThreadProcessId(main, IntPtr.Zero), ref info) && IsWindowEnabled(main)
+            && GetForegroundWindow() == main
+            && (info.Focus == main || (GetParent(info.Focus) == main && Class(info.Focus) != "Edit"));
+    }
+
     // Whether a name was typed in the list or the tree and the renaming hasn't finished. The
     // control forgets the box for it before then, but the box keeps the focus.
     public static bool Renaming(IntPtr main) {
@@ -573,6 +598,7 @@ function Check([string] $what, [scriptblock] $condition) {
         Add-Result ':white_check_mark: Passed' $what
     } else {
         Write-Host "FAIL  $what"
+        Write-Host "      $([Native]::Keyboard($app.MainWindowHandle))"
         $script:failed++
         Add-Result ':x: Failed' $what
         Save-Screen ('fail-' + ($what -replace '\W+', '-'))
@@ -815,6 +841,17 @@ function Send-Keys([string] $keys) {
     # The keys that come next would be lost while Windows is still renaming.
     if ($keys -like '*{ENTER}') { Wait-For { -not [Native]::Renaming($app.MainWindowHandle) } | Out-Null }
     Wait-Quiet
+}
+
+# Undoes the last file operation. Windows takes the keyboard for a moment during one, and what is
+# typed then is lost.
+function Undo-Last {
+    $time = [System.Diagnostics.Stopwatch]::StartNew()
+    if (-not (Wait-For { [Native]::TakesShortcuts($app.MainWindowHandle) })) {
+        throw "Can't type Ctrl+Z, $([Native]::Keyboard($app.MainWindowHandle))"
+    }
+    if ($time.ElapsedMilliseconds -gt 40) { Write-Host "      waited $($time.ElapsedMilliseconds) ms to undo" }
+    Send-Keys '^z'
 }
 
 # The taskbar, and the list that a right-click on it opened. That list isn't among the desktop's

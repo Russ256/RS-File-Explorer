@@ -78,7 +78,7 @@ Send-Keys '{F2}'
 Wait-Naming
 Send-Keys 'Zulu 2{ENTER}'
 Check 'pointing at an item selects it' { (Find-Item 'Zulu 2') -and (Test-Path "$folder\Zulu 2") }
-Send-Keys '^z'
+Undo-Last
 Check 'undo that rename' { (Find-Item 'Zulu') -and (Test-Path "$folder\Zulu") }
 [Native]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero)
 Click-Item 'Alpha'

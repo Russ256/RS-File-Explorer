@@ -83,14 +83,14 @@ Send-Keys 'used.txt{ENTER}'
 Check 'rename a recent file' { (Test-Path "$folder\used.txt") -and (Find-Item 'used.txt') }
 Start-Sleep 2
 Check 'it stays on the list' { (Find-Item 'used.txt') -and -not (Find-Item 'one.txt') }
-Send-Keys '^z'
+Undo-Last
 Check 'undo that rename on Home' { (Test-Path "$folder\one.txt") -and (Find-Item 'one.txt') }
 Start-Sleep 1
 Click-Item 'page.html'
 Send-Keys '{DELETE}'
 if (-not (Wait-For { -not (Test-Path "$folder\page.html") } 3)) { Send-Keys '{ENTER}' }
 Check 'delete a recent file' { -not (Test-Path "$folder\page.html") -and -not (Find-Item 'page.html') }
-Send-Keys '^z'
+Undo-Last
 # Windows itself takes a deleted file off the list, and doesn't put it back.
 Check 'and undo that' { Test-Path "$folder\page.html" }
 $listed = (New-Object -ComObject Shell.Application).NameSpace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items()
