@@ -22,9 +22,9 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, PROPERTYKEY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
-    SetFileAttributesW,
+    CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileAttributesW,
+    GetFileInformationByHandleEx, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, SetFileAttributesW,
 };
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -216,6 +216,32 @@ pub fn attributes(path: &Path) -> u32 {
     match unsafe { GetFileAttributesW(wide_path(path).as_ptr()) } {
         INVALID_FILE_ATTRIBUTES => 0,
         attributes => attributes,
+    }
+}
+
+/// When a folder last changed, which adding, deleting or renaming an item in it does. None if it
+/// is gone. The number only means something next to another one.
+pub fn last_change(folder: &Path) -> Option<i64> {
+    unsafe {
+        let handle = CreateFileW(
+            wide_path(folder).as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS, // to open folders
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut info: FILE_BASIC_INFO = std::mem::zeroed();
+        let size = size_of::<FILE_BASIC_INFO>() as u32;
+        let done =
+            GetFileInformationByHandleEx(handle, FileBasicInfo, (&raw mut info).cast(), size);
+        CloseHandle(handle);
+        // Unlike the time it was last written to, a program can't easily set this one back.
+        (done != 0).then_some(info.ChangeTime)
     }
 }
 
