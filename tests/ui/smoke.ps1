@@ -1127,9 +1127,10 @@ try {
     Save-Screen '22-cloud-kept'
     # The status in the navigation pane, of a folder that has a green one now.
     function Test-TreeStatus([string] $name) {
-        $row, $item = (Find-InTree $name), (Find-Item 'here.txt')
-        $left = $row.Left + $row.Width
-        $area = New-Object System.Drawing.Bitmap ($item.Left - 10 - $left), $row.Height
+        # The status is on the folder's icon, which is before the name.
+        $row = Find-InTree $name
+        $left = $row.Left - 28
+        $area = New-Object System.Drawing.Bitmap 28, $row.Height
         $canvas = [System.Drawing.Graphics]::FromImage($area)
         $canvas.CopyFromScreen($left, $row.Top, 0, 0, $area.Size)
         $green = 0

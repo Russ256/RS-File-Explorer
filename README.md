@@ -137,7 +137,7 @@ The nine settings are:
   blue.
 - **Show hidden files, folders, and drives**, with faded icons.
 - **Show status bar**.
-- **Always show availability status**, which has the icons of the Status column in the navigation pane too, for OneDrive and the folders in it.
+- **Always show availability status**, which puts the icons of the Status column on the icons in the navigation pane too, for OneDrive and the folders in it.
 
 The settings on the Search tab are always File Explorer's too, even while those nine are kept separate,
 as it is Windows' own search that reads them:

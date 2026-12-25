@@ -128,8 +128,8 @@ const SPLITTER_WIDTH: f32 = 7.0;
 /// kept for one, at 100% scaling.
 const PIN_SIZE: f32 = 10.0;
 const PIN_SPACE: f32 = 17.0;
-/// The same for a status there.
-const STATUS_SPACE: f32 = 22.0;
+/// The size of a status on an icon of the tree.
+const BADGE_SIZE: f32 = 13.0;
 /// The blue-grey of Explorer's pins.
 const PIN_COLOR: COLORREF = 0x00A6_A095;
 
@@ -445,6 +445,8 @@ struct Fonts {
     icon: HFONT,
     arrow: HFONT,
     pin: HFONT,
+    /// For the statuses on the tree's icons.
+    badge: HFONT,
     /// And at that of the arrows before the groups.
     group_arrow: HFONT,
 }
@@ -483,6 +485,7 @@ impl Fonts {
                 arrow: create_icon_font(DROP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
                 // Bold, or the pin's needle comes out thinner than Explorer's.
                 pin: create_icon_font(PIN_SIZE * scale, FW_BOLD, ANTIALIASED_QUALITY),
+                badge: create_icon_font(BADGE_SIZE * scale, FW_NORMAL, ANTIALIASED_QUALITY),
                 group_arrow: create_icon_font(GROUP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
             }
         }
@@ -497,6 +500,7 @@ impl Fonts {
             self.icon,
             self.arrow,
             self.pin,
+            self.badge,
             self.group_arrow,
         ] {
             unsafe { DeleteObject(font) };
@@ -3726,40 +3730,15 @@ impl App {
             let entry = entries.get(index as usize);
             entry.and_then(|entry| self.statuses.get(entry, &self.current.borrow()))
         };
-        let left = cell.left + self.px(ITEM_PAD);
-        self.draw_status(dc, status, RECT { left, ..*cell });
-    }
-
-    /// Draws a status at the left of `place`.
-    fn draw_status(&self, dc: HDC, status: Option<CloudStatus>, mut place: RECT) {
-        const BLUE: COLORREF = 0x00D4_7800;
-        const GREEN: COLORREF = 0x0010_7C10;
-        const RED: COLORREF = 0x001C_2BC4;
-        const ORANGE: COLORREF = 0x0010_5DCA;
-        const GREY: COLORREF = 0x0080_8080;
-        let (glyph, color) = match status {
-            None => return,
-            Some(CloudStatus::OnlineOnly) => (w!("\u{E753}"), BLUE),
-            Some(CloudStatus::Available) => (w!("\u{E930}"), GREEN),
-            Some(CloudStatus::AlwaysAvailable) => (w!("\u{EC61}"), GREEN),
-            Some(CloudStatus::Syncing) => (w!("\u{E895}"), BLUE),
-            Some(CloudStatus::Error) => (w!("\u{EB90}"), RED),
-            Some(CloudStatus::Warning) => (w!("\u{E7BA}"), ORANGE),
-            Some(CloudStatus::Excluded) => (w!("\u{E733}"), GREY),
-        };
-        unsafe {
-            // In a high contrast theme, the color of the text there.
-            let own_colors = GetSysColor(COLOR_WINDOW) == 0x00FF_FFFF;
-            let old_color = own_colors.then(|| SetTextColor(dc, color));
-            let old_font = SelectObject(dc, self.fonts.get().icon);
-            let old_mode = SetBkMode(dc, TRANSPARENT as i32);
-            let format = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-            DrawTextW(dc, glyph, 1, &mut place, format);
-            SetBkMode(dc, old_mode);
-            SelectObject(dc, old_font);
-            if let Some(color) = old_color {
-                SetTextColor(dc, color);
-            }
+        if let Some(status) = status {
+            let left = cell.left + self.px(ITEM_PAD);
+            draw_status(
+                dc,
+                status,
+                self.fonts.get().icon,
+                RECT { left, ..*cell },
+                false,
+            );
         }
     }
 
@@ -4295,9 +4274,38 @@ impl App {
         self.statuses.of_folder(path)
     }
 
-    /// Draws what is at the right-hand end of a row of the tree, once the tree has drawn the
-    /// rest: the pin of a pinned link, and before it the status of a folder in OneDrive.
-    fn paint_row_end(&self, draw: &NMTVCUSTOMDRAW) {
+    /// Draws the status of a folder in OneDrive over the bottom left corner of its icon, once
+    /// the tree has drawn that.
+    fn paint_badge(&self, draw: &NMTVCUSTOMDRAW) {
+        let item = draw.nmcd.dwItemSpec as HTREEITEM;
+        let Some(status) = self.tree_status(item) else {
+            return;
+        };
+        let Some(name) = tree_item_rect(self.tree, item, true) else {
+            return;
+        };
+        let icon = self.icon_size();
+        // The tree leaves 3 pixels between an icon and its name.
+        let left = name.left - 3 - icon;
+        let top = (name.top + name.bottom - icon) / 2;
+        // It sticks out from the corner as far as Explorer's does.
+        let (size, x, bottom) = (
+            self.px(BADGE_SIZE),
+            left - self.px(7.0),
+            top + self.px(19.0),
+        );
+        let place = RECT {
+            left: x,
+            top: bottom - size,
+            right: x + size,
+            bottom,
+        };
+        draw_status(draw.nmcd.hdc, status, self.fonts.get().badge, place, true);
+    }
+
+    /// Draws the pin of a pinned link at the right-hand end of its row in the tree, once the
+    /// tree has drawn the rest.
+    fn paint_pin(&self, draw: &NMTVCUSTOMDRAW) {
         let dc = draw.nmcd.hdc;
         let item = draw.nmcd.dwItemSpec as HTREEITEM;
         let pinned = match self.target_of(item) {
@@ -4306,10 +4314,7 @@ impl App {
             }
             _ => false,
         };
-        let status = self.tree_status(item);
-        let pin_space = if pinned { self.px(PIN_SPACE) } else { 0 };
-        let status_space = status.map_or(0, |_| self.px(STATUS_SPACE));
-        if pin_space + status_space == 0 {
+        if !pinned {
             return;
         }
         let mut client: RECT = unsafe { std::mem::zeroed() };
@@ -4324,13 +4329,13 @@ impl App {
             ..draw.nmcd.rc
         };
         let mut space = RECT {
-            left: row.right - pin_space - status_space,
+            left: row.right - self.px(PIN_SPACE),
             ..row
         };
         let name_end = tree_item_rect(self.tree, item, true).map_or(0, |name| name.right);
         unsafe {
             if name_end > space.left {
-                // Too long a name runs under them: draw the row's background over its end.
+                // Too long a name runs under it: draw the row's background over its end.
                 FillRect(dc, &space, GetSysColorBrush(COLOR_WINDOW));
                 let on = |state| draw.nmcd.uItemState & state != 0;
                 let state = match (on(CDIS_SELECTED), on(CDIS_HOT)) {
@@ -4347,13 +4352,6 @@ impl App {
                 if theme != 0 {
                     CloseThemeData(theme);
                 }
-            }
-            if status.is_some() {
-                self.draw_status(dc, status, space);
-                space.left += status_space;
-            }
-            if !pinned {
-                return;
             }
             let old_font = SelectObject(dc, self.fonts.get().pin);
             let old_color = SetTextColor(dc, PIN_COLOR);
@@ -8343,7 +8341,8 @@ impl App {
                     }
                     CDDS_ITEMPREPAINT => CDRF_NOTIFYPOSTPAINT as isize,
                     CDDS_ITEMPOSTPAINT => {
-                        self.paint_row_end(draw);
+                        self.paint_badge(draw);
+                        self.paint_pin(draw);
                         0
                     }
                     _ => 0,
@@ -9355,6 +9354,69 @@ fn draw_system_icon(dc: HDC, icon: i32, square: &RECT, faded: bool) {
         let (x, y) = (square.left + (size - w) / 2, square.top + (size - w) / 2);
         let none = CLR_NONE as COLORREF;
         ImageList_DrawEx(icons, icon, dc, x, y, 0, 0, none, window, style);
+    }
+}
+
+/// Draws a status at the left of `place`, in one of the sizes of the icon font. With `fill`,
+/// what is under it doesn't show through.
+fn draw_status(dc: HDC, status: CloudStatus, font: HFONT, mut place: RECT, fill: bool) {
+    const BLUE: COLORREF = 0x00D4_7800;
+    const GREEN: COLORREF = 0x0010_7C10;
+    const RED: COLORREF = 0x001C_2BC4;
+    const ORANGE: COLORREF = 0x0010_5DCA;
+    const GREY: COLORREF = 0x0080_8080;
+    let (glyph, color) = match status {
+        CloudStatus::OnlineOnly => (w!("\u{E753}"), BLUE),
+        CloudStatus::Available => (w!("\u{E930}"), GREEN),
+        CloudStatus::AlwaysAvailable => (w!("\u{EC61}"), GREEN),
+        CloudStatus::Syncing => (w!("\u{E895}"), BLUE),
+        CloudStatus::Error => (w!("\u{EB90}"), RED),
+        CloudStatus::Warning => (w!("\u{E7BA}"), ORANGE),
+        CloudStatus::Excluded => (w!("\u{E733}"), GREY),
+    };
+    unsafe {
+        let window = GetSysColor(COLOR_WINDOW);
+        let old_font = SelectObject(dc, font);
+        let old_mode = SetBkMode(dc, TRANSPARENT as i32);
+        let old_color = GetTextColor(dc);
+        if fill {
+            fill_status(dc, status, place);
+        }
+        // In a high contrast theme, the color of the text there.
+        let own_colors = window == 0x00FF_FFFF;
+        SetTextColor(dc, if own_colors { color } else { old_color });
+        let format = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP;
+        DrawTextW(dc, glyph, 1, &mut place, format);
+        SetTextColor(dc, old_color);
+        SetBkMode(dc, old_mode);
+        SelectObject(dc, old_font);
+    }
+}
+
+/// Fills the inside of a status in the background's color. The edges are under its lines.
+fn fill_status(dc: HDC, status: CloudStatus, place: RECT) {
+    let size = place.right - place.left;
+    // In hundredths of the size.
+    let at = |start: i32, part: i32| start + (size * part + 50) / 100;
+    let (x, y) = (|part| at(place.left, part), |part| at(place.top, part));
+    unsafe {
+        let old_brush = SelectObject(dc, GetSysColorBrush(COLOR_WINDOW));
+        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        match status {
+            CloudStatus::OnlineOnly => {
+                Ellipse(dc, x(28), y(18), x(74), y(64));
+                let round = at(0, 38);
+                RoundRect(dc, x(8), y(40), x(94), y(80), round, round);
+            }
+            CloudStatus::Warning => {
+                Ellipse(dc, x(28), y(34), x(74), y(84));
+            }
+            _ => {
+                Ellipse(dc, x(8), y(8), x(94), y(94));
+            }
+        }
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
     }
 }
 
