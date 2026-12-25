@@ -100,6 +100,7 @@ Shell file operations, menus, message boxes and drags run message loops of their
 - Options, which opens Folder Options, and About are on the toolbar's See more menu (`App::more_menu`).
 - With `Options::navigation_pane` off, the tree is only hidden. It keeps its items and selection, and navigating still goes through it, but don't give it the focus.
 - The rows' heights are Explorer's, measured, and depend on `ExplorerSettings::compact`. `App::size_rows` sets them. The list sizes its rows by its image list, so that makes `row_icons` again, with the icons at the same indexes.
+- Folders with an icon of their own (from their `desktop.ini`) have it in both panes (`own_folder_icon`), as do files such as programs in the list (`App::own_icon`). OneDrive marks all its folders read-only, which is what Windows goes by, so that alone doesn't mean there is one.
 - The list and the tree share an image list of the app's own (`row_icons`), so system icon indexes must go through `row_icon` before they use them. Windows makes its own lists for the main monitor's scaling only; `add_system_icon` copies from them, shrinking a larger icon for other scalings.
 - The window is DPI aware for each monitor. `App::scale` changes when `WM_DPICHANGED` calls `App::rescale`, so size things with `px` when they are used, and make `rescale` redo anything kept in pixels (fonts are in `App::fonts`). Use `GetSystemMetricsForDpi`, not `GetSystemMetrics`, for sizes within the window.
 

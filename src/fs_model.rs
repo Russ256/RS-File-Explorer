@@ -566,6 +566,14 @@ pub fn is_online_only(attributes: u32) -> bool {
     attributes & RECALL_ON_DATA_ACCESS != 0
 }
 
+/// Whether a folder may have an icon of its own. Windows only looks for one in folders that are
+/// read-only or system, which otherwise means nothing for a folder.
+pub fn may_have_own_icon(folder: u32) -> bool {
+    const READ_ONLY: u32 = 0x1;
+    const SYSTEM: u32 = 0x4;
+    folder & (READ_ONLY | SYSTEM) != 0
+}
+
 impl CloudStatus {
     /// From Windows' own System.StorageProviderState property.
     pub fn from_state(state: u32) -> Option<CloudStatus> {
@@ -2393,6 +2401,15 @@ mod tests {
             without_nested(paths(&["/a/b/c.txt", "/a/b", "/a/bb", "/d"])),
             paths(&["/a/b", "/a/bb", "/d"])
         );
+    }
+
+    #[test]
+    fn only_read_only_and_system_folders_have_own_icons() {
+        const FOLDER: u32 = 0x10;
+        assert!(may_have_own_icon(FOLDER | 0x1));
+        assert!(may_have_own_icon(FOLDER | 0x4 | 0x2));
+        assert!(!may_have_own_icon(FOLDER));
+        assert!(!may_have_own_icon(FOLDER | 0x2 | 0x20));
     }
 
     #[test]

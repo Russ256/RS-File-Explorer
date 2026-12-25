@@ -612,7 +612,7 @@ struct App {
     filter_closed: Cell<Option<Instant>>,
     kinds: RefCell<Vec<Kind>>,
     kind_by_ext: RefCell<HashMap<String, u32>>,
-    /// Icons of files that have their own (see `Kind::own_icons`) in the folder being
+    /// Icons of items that have their own (see `App::own_icon`) in the folder being
     /// shown, by name, looked up as their rows are first drawn.
     file_icons: RefCell<HashMap<String, i32>>,
     /// The column the contents pane is sorted by, and whether it is ascending.
@@ -2201,15 +2201,18 @@ impl App {
         }
         send(self.tree, WM_SETREDRAW, 0, 0);
         for folder in &folders {
-            self.insert_folder(item, &path, &folder.name, folder.hidden);
+            self.insert_folder(item, &path, folder);
         }
         send(self.tree, WM_SETREDRAW, 1, 0);
     }
 
     /// Adds a subfolder of `parent` (whose path is `path`) to the tree.
-    fn insert_folder(&self, parent: HTREEITEM, path: &Path, name: &str, hidden: bool) {
+    fn insert_folder(&self, parent: HTREEITEM, path: &Path, folder: &Entry) {
+        let (name, hidden) = (folder.name.as_str(), folder.hidden);
         let icons = if parent == self.linux() {
             (self.distribution_icon(), self.distribution_icon())
+        } else if let Some(own) = own_folder_icon(&path.join(name), folder.attributes) {
+            (own, own)
         } else {
             (self.folder_icon, self.folder_open_icon)
         };
@@ -3913,11 +3916,11 @@ impl App {
 
     /// `sync_branch` for a folder whose tree item is known.
     fn sync_item(&self, item: HTREEITEM, folder: &Path, entries: &[Entry]) {
-        // Subfolders the branch doesn't have yet, and whether each is hidden.
-        let mut missing: HashMap<&str, bool> = entries
+        // Subfolders the branch doesn't have yet.
+        let mut missing: HashMap<&str, &Entry> = entries
             .iter()
             .filter(|e| e.is_dir)
-            .map(|e| (e.name.as_str(), e.hidden))
+            .map(|e| (e.name.as_str(), e))
             .collect();
         tree_set_has_children(self.tree, item, !missing.is_empty());
         let mut child = tree_next(self.tree, TVGN_CHILD, item);
@@ -3932,7 +3935,8 @@ impl App {
                 None => {
                     send(self.tree, TVM_DELETEITEM, 0, child);
                 }
-                Some(hidden) if hidden as isize != was_hidden => {
+                Some(entry) if entry.hidden as isize != was_hidden => {
+                    let hidden = entry.hidden;
                     let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
                     tv.mask = TVIF_PARAM;
                     tv.hItem = child;
@@ -3948,8 +3952,8 @@ impl App {
         if missing.is_empty() {
             return;
         }
-        for (name, hidden) in missing {
-            self.insert_folder(item, folder, name, hidden);
+        for entry in missing.into_values() {
+            self.insert_folder(item, folder, entry);
         }
         send(self.tree, TVM_SORTCHILDREN, 0, item);
     }
@@ -5655,21 +5659,31 @@ impl App {
         }
     }
 
-    /// The icon of a file in the folder being shown that has its own (a program's icon,
-    /// say), read from the file the first time its row is drawn.
-    fn file_icon(&self, name: &str) -> Option<i32> {
-        // -1 remembers a file whose icon couldn't be read, so it isn't tried on every draw.
+    /// The icon of an item in the folder being shown that has its own (a program's icon, or one
+    /// picked for a folder), read from the disk the first time its row is drawn.
+    fn own_icon(&self, entry: &Entry, kind: &Kind) -> Option<i32> {
+        let name = &entry.name;
+        // Reading the icon of a file that is online only would download the file.
+        let may_have = if entry.is_real_folder() {
+            fs_model::may_have_own_icon(entry.attributes)
+        } else {
+            kind.own_icons && !fs_model::is_online_only(entry.attributes)
+        };
+        if !may_have {
+            return None;
+        }
+        // -1 remembers an item whose icon couldn't be read, so it isn't tried on every draw.
         if let Some(&icon) = self.file_icons.borrow().get(name) {
             return (icon >= 0).then_some(icon);
         }
-        let path = wide_path(&self.current.borrow().join(name));
-        let info = shell_info(&path, 0, 0);
-        let icon = if info.iIcon > 0 {
-            self.row_icon(info.iIcon)
+        let path = self.current.borrow().join(name);
+        let found = if entry.is_dir {
+            own_folder_icon(&path, entry.attributes)
         } else {
-            -1
+            Some(shell_info(&wide_path(&path), 0, 0).iIcon).filter(|&icon| icon > 0)
         };
-        self.file_icons.borrow_mut().insert(name.to_owned(), icon);
+        let icon = found.map_or(-1, |icon| self.row_icon(icon));
+        self.file_icons.borrow_mut().insert(name.clone(), icon);
         (icon >= 0).then_some(icon)
     }
 
@@ -6423,11 +6437,8 @@ impl App {
             item.iImage = if self.view.get().picture_size().is_some() {
                 // Drawn by `paint_picture`.
                 0
-            // Reading the icon of a file that is online only would download the file.
-            } else if kind.own_icons && !fs_model::is_online_only(entry.attributes) {
-                self.file_icon(&entry.name).unwrap_or(kind.icon)
             } else {
-                kind.icon
+                self.own_icon(entry, kind).unwrap_or(kind.icon)
             };
         }
         // In the details view this sets items in under their group's heading, by the width of
@@ -7938,17 +7949,10 @@ impl App {
         }
         let icon = match target {
             Target::Item(index) => {
-                let (name, kind) = {
-                    let entries = self.entries.borrow();
-                    let entry = entries.get(index as usize)?;
-                    (entry.name.clone(), entry.kind as usize)
-                };
-                let (icon, own_icons) = {
-                    let kinds = self.kinds.borrow();
-                    (kinds[kind].icon, kinds[kind].own_icons)
-                };
-                let own = own_icons.then(|| self.file_icon(&name)).flatten();
-                own.unwrap_or(icon)
+                let entry = self.entries.borrow().get(index as usize)?.clone();
+                let kinds = self.kinds.borrow();
+                let kind = &kinds[entry.kind as usize];
+                self.own_icon(&entry, kind).unwrap_or(kind.icon)
             }
             Target::Tree(item) => tree_icon(self.tree, item),
             Target::Quick(index) => {
@@ -9422,6 +9426,20 @@ fn fill_status(dc: HDC, status: CloudStatus, place: RECT) {
         SelectObject(dc, old_pen);
         SelectObject(dc, old_brush);
     }
+}
+
+/// The icon that a folder's desktop.ini gives it, in the system image list. None if it has none,
+/// or if reading that would download it.
+fn own_folder_icon(path: &Path, attributes: u32) -> Option<i32> {
+    if !fs_model::may_have_own_icon(attributes) {
+        return None;
+    }
+    // OneDrive makes all its folders read-only, so this is quicker than asking about each.
+    let settings = cloud::attributes(&path.join("desktop.ini"));
+    if settings == 0 || fs_model::is_online_only(settings) {
+        return None;
+    }
+    Some(shell_info(&wide_path(path), 0, 0).iIcon).filter(|&icon| icon > 0)
 }
 
 /// The icon of Explorer's Home page, in the system image list.

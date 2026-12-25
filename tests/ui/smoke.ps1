@@ -776,7 +776,12 @@ function Add-Cloud {
     [PretendCloud]::Register($cloud)
     Set-Content "$cloud\here.txt" 'here'
     Set-Content "$cloud\Papers\paper.txt" 'paper'
-    foreach ($item in 'here.txt', 'Papers\paper.txt', 'Papers\Old', 'Papers') { [PretendCloud]::TakeIn("$cloud\$item") }
+    # A folder with an icon of its own: a red cross.
+    New-Item -ItemType Directory "$cloud\Shapes" -Force | Out-Null
+    Set-Content "$cloud\Shapes\desktop.ini" "[.ShellClassInfo]`r`nIconResource=%SystemRoot%\system32\shell32.dll,131"
+    foreach ($item in 'here.txt', 'Papers\paper.txt', 'Papers\Old', 'Papers', 'Shapes\desktop.ini', 'Shapes') { [PretendCloud]::TakeIn("$cloud\$item") }
+    attrib +s +h "$cloud\Shapes\desktop.ini"
+    attrib +r "$cloud\Shapes"
     [PretendCloud]::AddOnline($cloud, 'online.txt')
     [PretendCloud]::AddOnline($cloud, 'program.exe')
 
@@ -1126,25 +1131,30 @@ try {
     Start-Sleep 1
     Save-Screen '22-cloud-kept'
     # The status in the navigation pane, of a folder that has a green one now.
-    function Test-TreeStatus([string] $name) {
-        # The status is on the folder's icon, which is before the name.
-        $row = Find-InTree $name
-        $left = $row.Left - 28
+    function Test-TreeStatus([string] $name) { Test-IconColor (Find-InTree $name) 'G' 28 }
+    # Whether a row's icon, or the status on it, has much red (R) or green (G). In the tree the
+    # icon is before where the row starts.
+    function Test-IconColor($row, [string] $color, [int] $before = 0) {
+        $left = $row.Left - $before
         $area = New-Object System.Drawing.Bitmap 28, $row.Height
         $canvas = [System.Drawing.Graphics]::FromImage($area)
         $canvas.CopyFromScreen($left, $row.Top, 0, 0, $area.Size)
-        $green = 0
+        $other = if ($color -eq 'G') { 'R' } else { 'G' }
+        $found = 0
         foreach ($x in 0..($area.Width - 1)) {
             foreach ($y in 0..($area.Height - 1)) {
                 $dot = $area.GetPixel($x, $y)
-                if ($dot.G -gt $dot.R + 60 -and $dot.G -gt $dot.B + 60) { $green++ }
+                if ($dot.$color -gt $dot.$other + 90 -and $dot.$color -gt $dot.B + 60) { $found++ }
             }
         }
         $canvas.Dispose()
         $area.Dispose()
-        return $green -gt 20
+        return $found -gt 20
     }
     [Native]::ShowRow($app.MainWindowHandle, 'Papers')
+    Check 'a folder with an icon of its own has it in the list' { Test-IconColor (Find-Item 'Shapes') 'R' }
+    Check 'and in the tree' { Test-IconColor (Find-InTree 'Shapes') 'R' 28 }
+    Check 'other folders have the usual one' { -not (Test-IconColor (Find-InTree 'Papers') 'R' 28) }
     Check 'the navigation pane has no statuses at first' { -not (Test-TreeStatus 'Papers') }
     Pick-Options @('Always show availability status') '22-availability-option'
     Check 'the option is the one Explorer has' { (Get-Setting 'NavPaneShowAllCloudStates') -eq 1 }
