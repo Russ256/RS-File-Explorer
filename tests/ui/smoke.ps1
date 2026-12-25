@@ -287,6 +287,13 @@ public static class Native {
         return IsWindowVisible(FindWindowExW(main, IntPtr.Zero, "msctls_statusbar32", null));
     }
 
+    // The first text on the status bar, which says so while a search is going on.
+    public static string Status(IntPtr main) {
+        List<Part> parts = new List<Part>();
+        AddParts(FindWindowExW(main, IntPtr.Zero, "msctls_statusbar32", null), parts);
+        return parts.Count > 0 ? parts[0].Name : "";
+    }
+
     // The middle of a button of the lower toolbar, counted from 1 with the separators, or null.
     public static int[] Button(IntPtr main, int place) {
         IntPtr bar = IntPtr.Zero;
@@ -692,8 +699,12 @@ function Wait-Naming {
     if (-not (Wait-For { [Native]::Naming($app.MainWindowHandle) })) { throw 'No name can be typed' }
 }
 
-# Waits until the app's searches have finished, which run in processes of their own.
-function Wait-Search { Wait-For { @(Get-Process $appName).Count -eq 1 } | Out-Null }
+# Waits until the search has finished and all that it found is listed.
+function Wait-Search {
+    if (-not (Wait-For { "$([Native]::Status($app.MainWindowHandle))" -match '^\s*\d+ item' })) {
+        throw "The search doesn't end: $([Native]::Status($app.MainWindowHandle))"
+    }
+}
 
 # Drags one item in the list onto another, with the rest of what is selected.
 function Drag-Item([string] $name, [string] $onto) {
