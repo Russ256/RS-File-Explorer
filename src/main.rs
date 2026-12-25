@@ -9,6 +9,8 @@
 #[cfg(windows)]
 mod archive;
 #[cfg(windows)]
+mod cloud;
+#[cfg(windows)]
 mod com;
 #[cfg(windows)]
 mod dnd;
@@ -33,6 +35,8 @@ mod pictures;
 #[cfg(windows)]
 mod quick;
 mod recycle;
+#[cfg(windows)]
+mod registry;
 #[cfg(windows)]
 mod search;
 #[cfg(windows)]

@@ -4,7 +4,7 @@ A small, fast file explorer for Windows, written in Rust.
 
 The window is split in two:
 
-- **Left:** Home and your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. If you have the Windows Subsystem for Linux (WSL), Linux is under that, as in Explorer, with your distributions inside it. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
+- **Left:** Home, OneDrive if you use it, and your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. If you have the Windows Subsystem for Linux (WSL), Linux is under that, as in Explorer, with your distributions inside it. All of it scrolls as one, as in Explorer. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
 - **Right:** the contents of the selected folder, with name, date modified, type and size,
   or whichever columns you pick.
 
@@ -22,6 +22,8 @@ view, which fits more items in both panes. After another separator, See more (th
 drops down the rest: Undo, Redo, Pin to Quick access, Copy path, Select all, Select none, Invert
 selection, Properties, Options and About, and for a drive Cleanup and Optimize. As in Explorer, what is on it depends on what is selected on
 the right; with nothing selected, it is for the folder being shown.
+
+Folders that have been given an icon of their own show it, on both sides, as in Explorer.
 
 The items of the right-click menus have icons and, on their right, the keys that do the same.
 The icon of Open is that of the app that will open the file. Every menu has the same spacing.
@@ -47,6 +49,8 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | See the drives | Click This PC at the top of the tree, or go up from a drive. The ⟳ button or F5 looks for drives that were plugged in or removed |
 | See the computer's properties | Right-click This PC and pick Properties (or press Alt+Enter): opens the About page in Windows' Settings, as Explorer does |
 | See your Linux files | Click Linux at the bottom of the tree and pick a distribution, or type its path (`\\wsl.localhost\Ubuntu`). In a Linux folder, a typed path such as `/etc` works too. Windows starts the distribution if it isn't running, which can take a few seconds, during which the window waits. Linux is only there if a distribution is installed, and not if you have taken it out of Explorer's navigation pane; F5 on This PC or Linux looks again. Windows doesn't report every change made inside Linux, so press F5 if something is missing. There is no Recycle Bin for Linux files: deleting them is for good, and Windows asks first |
+| See your OneDrive files | Click OneDrive, under Home at the top on the left, or expand it to see its folders. Work accounts and other clouds that add themselves to Explorer's navigation pane are there too, under the names they have in Explorer, but a phone that Windows adds there isn't. It isn't there if you aren't signed in to it, or have taken it out of Explorer's navigation pane; F5 looks again. Its folders have a Status column in the details view, with icons like Explorer's: a cloud for what is online only, a tick in a green ring for what is on this device, a solid green one for what is always kept on it, and arrows for what is waiting to be uploaded or downloaded. Opening an online file downloads it; listing it doesn't |
+| Choose what OneDrive keeps on this device | Right-click files or folders in OneDrive and pick Always keep on this device, or Free up space to have them online only. A tick shows that they are always kept; pick it again to turn that off. For a folder it applies to everything in it. OneDrive does the downloading and freeing up, so it has to be running |
 | Go into a folder | Double-click it (or select it and press Enter) on the right |
 | Use Quick access | The links above the tree are the ones pinned in Windows' own Explorer, in the same order and with its pin icon at the end, and then the folders you use often, without a pin. Click one to go there. To add to them, right-click a folder or drive (in the tree or the list; several selected folders work too) and pick Pin to Quick access; to take one away, right-click it and pick Unpin from Quick access. Both are also under ⋯ on the toolbar, for what is selected on the right or, with nothing selected, the folder being shown. The list is shared with Explorer, so a change made in either shows in both. As in Explorer, files can't be pinned here |
 | Open a folder from the taskbar | Right-click the app's button on the taskbar, whether it is pinned there or just open, and pick one of your Quick access links. It opens in a new window. Windows keeps this list, so it works while the app is closed. The app has to have been started once, and picks up links pinned or unpinned while it was closed when it is next started |
@@ -60,7 +64,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Open with a single click | Click ⋯ on the toolbar, pick Options and then, under Click items as follows on the General tab, Single-click to open an item. A click on the right then opens a file, folder or drive, and pointing at one for a moment selects it. Hold Ctrl or Shift while clicking to select several, and press F2 to rename. Items are underlined only when pointed at or, with the other choice under it, always, as the browser underlines links (Underline links in Windows' Internet Options). As with Browse folders, File Explorer has the same options, but they are separate |
 | Open a file with another app | Right-click it and point at Open with: the submenu has the same apps as in Explorer, Search the Microsoft Store and Choose another app. A type that Windows knows no app for has only Open with..., which goes straight to the choice. As in Explorer, programs don't have it, a shortcut's is for the file it leads to, and it is for one file at a time |
 | Run a program as administrator | Right-click it on the right and pick Run as administrator; Windows asks for permission first. As in Explorer, scripts such as `.bat` files and shortcuts to programs have it too. It is for one item at a time |
-| Jump along the path | The address bar shows the path as parts, as in Explorer: click a drive or folder to go there, or the › after one to pick from its subfolders. A long path is shortened behind «, which lists the folders left out |
+| Jump along the path | The address bar shows the path as parts, as in Explorer: click a drive or folder to go there. Click the › after one to pick from its subfolders. In OneDrive it starts with its icon, OneDrive and the name of the account, not the drive. A long path is shortened behind «, which lists the folders left out |
 | Type or paste a path | Click empty space in the address bar (or press Ctrl+L, Alt+D or F4), type or paste a path and press Enter; Esc cancels. Quotes, / and %VARIABLES% work, and a path without a drive is taken from the folder being shown. A file's path opens the file with its usual app (or runs a program), and the window stays on the folder it was showing |
 | Search | Click the search box at the top right (or press Ctrl+F, Ctrl+E or F3), type and press Enter. It is Windows' own search, as in Explorer: a word finds names with a word that starts with it, `*.jpg` or `*part*` match a whole name or any part of it, and filters such as `kind:picture`, `size:>10MB` or `date:last week` work too. It searches the folder being shown and, unless Search options says otherwise, all its subfolders or, from This PC, every drive. In folders that Windows indexes (Settings, Privacy & security, Searching Windows) it takes a moment and also looks inside files. Others it goes through file by file, which can take minutes for a whole drive; what is found shows as it goes. The results can be sorted, filtered, opened, renamed, copied, dragged and deleted like any other items, and have a Folder path column. F5 searches again. The first 50,000 results are shown |
 | Search without the subfolders | Click Search options, which is on the toolbar while there are results, and pick Current folder. It searches again. All subfolders goes back to searching them too |
@@ -80,7 +84,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
 | Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut |
 | Copy as path | Right-click and pick Copy as path, click ⋯ on the toolbar and pick Copy path, or press Ctrl+Shift+C: puts the full path in quotes on the clipboard, one line per item, as Explorer does |
-| Drag and drop | Drag files and folders onto a folder in the tree or list, into the folder being shown, or to and from Explorer and other apps. As in Explorer, it moves within a drive and copies between drives; hold Ctrl to copy or Shift to move. The drag shows large icons with "Move to" or "Copy to" and the folder name under them. Hovering on a closed tree folder opens it, and dragging near the top or bottom edge scrolls. Undo reverses a drop made here |
+| Drag and drop | Drag files and folders onto a folder in the tree or list, onto OneDrive or a Quick access link, into the folder being shown, or to and from Explorer and other apps. As in Explorer, it moves within a drive and copies between drives; hold Ctrl to copy or Shift to move. The drag shows large icons with "Move to" or "Copy to" and the folder name under them. Hovering on a closed tree folder opens it, and dragging near the top or bottom edge scrolls. Undo reverses a drop made here |
 | Rename | F2, Rename in the right-click menu, or click the name of a selected item; type the new name and press Enter (Esc cancels) |
 | Undo | Ctrl+Z, or Undo in the right-click menu or under ⋯ on the toolbar: reverses the last delete, copy, move, rename or new item, one at a time |
 | Redo | Ctrl+Y, or Redo under ⋯ on the toolbar: does again what was last undone, one at a time, until something new is done |
@@ -103,7 +107,9 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 The folder being shown updates by itself when something outside the app changes it: files and
 folders that are added, deleted, renamed or saved show up within about a second, keeping
 the selection and scroll position. If the folder itself is deleted or renamed, the
-folder above it is shown. Some network drives don't report changes; use Refresh there.
+folder above it is shown. Some network drives don't report changes; use Refresh there. In
+OneDrive and other cloud folders, Windows can miss changes, deletions above all, so the app
+also checks once a second, and when you switch back to it from another app.
 
 ## Settings shared with File Explorer
 
@@ -133,6 +139,7 @@ The nine settings are:
   blue.
 - **Show hidden files, folders, and drives**, with faded icons.
 - **Show status bar**.
+- **Always show availability status**, which puts the icons of the Status column on the icons in the navigation pane too, for OneDrive and the folders in it.
 
 The settings on the Search tab are always File Explorer's too, even while those nine are kept separate,
 as it is Windows' own search that reads them:

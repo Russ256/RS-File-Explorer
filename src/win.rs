@@ -49,12 +49,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, PCWSTR, w};
 
 use crate::archive;
+use crate::cloud::{self, Cloud, Keep, Statuses, WM_CLOUD_STATUS};
 use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
 use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
-    self, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group, GroupColumns, GroupRun,
-    Grouping, History, PinChoice, SEARCH_FILTERS, View, Widths,
+    self, CloudStatus, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group,
+    GroupColumns, GroupRun, Grouping, History, PinChoice, SEARCH_FILTERS, View, Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -81,7 +82,6 @@ use windows_sys::Win32::System::Ole::{
 
 const ID_TREE: usize = 1;
 const ID_LIST: usize = 2;
-const ID_QUICK: usize = 3;
 const ID_TILES: usize = 4;
 /// Checks the folder again after a drag out of the window (see `dragged_out`).
 const TIMER_AFTER_DRAG: usize = 1;
@@ -99,6 +99,17 @@ const TIMER_QUICK_LINKS: usize = 5;
 const TIMER_QUICK_CHANGED: usize = 6;
 /// Runs during a search, to show what it has found.
 const TIMER_SEARCH: usize = 7;
+/// Looks again at the status of items that are being uploaded or downloaded.
+const TIMER_SYNCING: usize = 8;
+/// Looks whether the folder being shown has changed, while it is in a cloud.
+const TIMER_CLOUD_CHANGED: usize = 9;
+/// How often that is done, in ms.
+const CLOUD_CHANGED_EVERY: u32 = 1000;
+/// Looks again at the statuses in the navigation pane.
+const TIMER_TREE_STATES: usize = 10;
+/// Runs until there is a good moment to say that `App::keep_on_device` failed.
+const TIMER_KEEP_FAILED: usize = 11;
+const TREE_STATES_EVERY: u32 = 10_000;
 /// How long to wait after a change before updating, in ms, so a burst (many files being
 /// copied in, say) is one update. Folders that are slow to read are left longer.
 const FOLDER_CHANGED_DELAY: u32 = 250;
@@ -115,10 +126,12 @@ const LIST_ROW: f32 = 28.0;
 const LIST_ROW_COMPACT: f32 = 21.0;
 /// Width of the draggable gap between the two panes, at 100% scaling.
 const SPLITTER_WIDTH: f32 = 7.0;
-/// Size of the pins in the Quick access panel, and of the space at the end of a row that is
+/// Size of the pins of Quick access links, and of the space at the end of a row that is
 /// kept for one, at 100% scaling.
 const PIN_SIZE: f32 = 10.0;
 const PIN_SPACE: f32 = 17.0;
+/// The size of a status on an icon of the tree.
+const BADGE_SIZE: f32 = 13.0;
 /// The blue-grey of Explorer's pins.
 const PIN_COLOR: COLORREF = 0x00A6_A095;
 
@@ -176,10 +189,19 @@ const HOME_TILE: (f32, f32) = (284.0, 60.0);
 const HOME_TILE_ICON: f32 = 48.0;
 const HOME_HEADING: f32 = 44.0;
 const HOME_INDENT: f32 = 28.0;
-/// The lParam of Home in the Quick access panel, and what `WM_QUICK_OPEN` has for it.
+/// The lParam of Home in the tree, and what `WM_QUICK_OPEN` has for it.
 const HOME_LINK: isize = -1;
+/// What `WM_QUICK_OPEN` has for a folder in a cloud's branch, which is the selected one. The
+/// lParams of the folders themselves are as in the tree.
+const BRANCH_LINK: isize = isize::MIN;
 /// And that of the row under Home, which only has a line across it, as in Explorer.
 const LINE_LINK: isize = -2;
+/// The lParams of the rest of the outermost items: This PC, the line above it, and Linux.
+const THIS_PC_ROOT: isize = isize::MIN + 1;
+const TREE_LINE: isize = isize::MIN + 2;
+const LINUX_ROOT: isize = isize::MIN + 3;
+/// The same for the first of `App::clouds`, which are between those two. The next is one less.
+const CLOUD_LINK: isize = -3;
 /// The drawing of one column of an item.
 const CDDS_SUBITEMPREPAINT: NMCUSTOMDRAW_DRAW_STAGE = CDDS_ITEMPREPAINT | CDDS_SUBITEM;
 /// Space for the arrow before a group's label.
@@ -227,6 +249,9 @@ const WM_QUICK_READ: u32 = WM_APP + 11;
 const WM_FIT_CONTENT: u32 = WM_APP + 13;
 /// Posted to ourselves when something was made from the New menu (see `App::new_item`).
 const WM_NEW_ITEM: u32 = WM_APP + 14;
+/// Posted by the thread of `App::keep_on_device` if it failed. (The numbers up to it are in
+/// options.rs and cloud.rs.)
+const WM_KEEP_FAILED: u32 = WM_APP + 18;
 
 // The right-click menu's commands. "Open with" has its own, from 1000 up, and New from 2000.
 const MENU_OPEN: i32 = 1;
@@ -243,20 +268,24 @@ const MENU_PIN: i32 = 11;
 const MENU_TERMINAL: i32 = 12;
 const MENU_LOCATION: i32 = 13;
 const MENU_RUN_AS_ADMIN: i32 = 14;
+const MENU_ALWAYS_KEEP: i32 = 15;
+const MENU_FREE_UP: i32 = 16;
 /// The space above and below the icons of menus, which sets their items apart.
 const MENU_ICON_MARGIN: f32 = 3.0;
 
 /// What a right-click menu or Alt+Enter applies to.
 #[derive(Clone, Copy)]
 enum Target {
-    /// "This PC", or a drive or folder, in the tree.
+    /// "This PC", or a drive or folder, in the tree, or a folder in a cloud's branch.
     Tree(HTREEITEM),
     /// An item in the contents pane, by index.
     Item(i32),
-    /// A link in the Quick access panel or on the Home page, by index.
+    /// A link in the tree or on the Home page, by index.
     Quick(usize),
-    /// The Home page, from the Quick access panel.
+    /// The Home page, from the tree.
     Home,
+    /// OneDrive or the like itself, from the tree, by its place in `App::clouds`.
+    Cloud(usize),
     /// The empty space in the contents pane: the folder (or "This PC") being shown.
     CurrentFolder,
 }
@@ -421,6 +450,8 @@ struct Fonts {
     icon: HFONT,
     arrow: HFONT,
     pin: HFONT,
+    /// For the statuses on the tree's icons.
+    badge: HFONT,
     /// And at that of the arrows before the groups.
     group_arrow: HFONT,
 }
@@ -459,6 +490,7 @@ impl Fonts {
                 arrow: create_icon_font(DROP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
                 // Bold, or the pin's needle comes out thinner than Explorer's.
                 pin: create_icon_font(PIN_SIZE * scale, FW_BOLD, ANTIALIASED_QUALITY),
+                badge: create_icon_font(BADGE_SIZE * scale, FW_NORMAL, ANTIALIASED_QUALITY),
                 group_arrow: create_icon_font(GROUP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
             }
         }
@@ -473,6 +505,7 @@ impl Fonts {
             self.icon,
             self.arrow,
             self.pin,
+            self.badge,
             self.group_arrow,
         ] {
             unsafe { DeleteObject(font) };
@@ -493,6 +526,8 @@ struct App {
     /// Which items in the list are underlined (see `set_clicks`).
     underline: Cell<Underline>,
     crumbs: RefCell<Vec<Crumb>>,
+    /// The icon before them, in the system image list: that of the cloud they start at.
+    crumbs_icon: Cell<Option<i32>>,
     crumb_boxes: RefCell<Vec<CrumbBox>>,
     /// How many of the first crumbs didn't fit and are behind "«".
     crumbs_hidden: Cell<usize>,
@@ -503,15 +538,14 @@ struct App {
     address_error: RefCell<String>,
     /// Set while the tree's selection is moved without showing that folder (see `go_to`).
     quiet_select: Cell<bool>,
-    /// Set while the app itself is moving the selection in the tree or the Quick access panel.
+    /// The item that `mark_item` highlights, or 0.
+    marked_item: Cell<HTREEITEM>,
+    /// Set while the app itself is moving the selection in the tree.
     selecting: Cell<bool>,
     tree: HWND,
     list: HWND,
-    /// The panel of Quick access links above the tree: a tree of its own, one level deep,
-    /// whose items' lParams are indexes into `quick_links`. Home is always its first item.
-    quick: HWND,
-    /// The folders in Quick access: the pinned ones, which the panel has, and then those used
-    /// often, which only the Home page has.
+    /// The folders in Quick access: the pinned ones, and then those used
+    /// often. They are in the tree, above This PC, and on the Home page.
     quick_links: RefCell<Vec<QuickLink>>,
     /// The Quick access folders on the Home page, as tiles: a virtual list with `quick_links`.
     /// Hidden elsewhere. The recent files under it are in `list`.
@@ -533,7 +567,7 @@ struct App {
     options_open: Cell<bool>,
     /// The view to go back to from the Home page, which always has the details view.
     folder_view: Cell<View>,
-    /// The shell's change notifications for Quick access, 0 while the panel is off.
+    /// The shell's change notifications for Quick access, 0 while they aren't shown.
     quick_watch: Cell<u32>,
     /// Pixels per 96 DPI unit, for sizing. It is that of the monitor the window is on, and
     /// changes with it (see `rescale`).
@@ -543,7 +577,7 @@ struct App {
     dragging: Cell<bool>,
     folder_icon: i32,
     folder_open_icon: i32,
-    /// The image list of the list, the tree and the Quick access panel: system icons at the
+    /// The image list of the list and the tree: system icons at the
     /// size for `scale`, centred in images as tall as a row of the list, so that its rows come
     /// out taller and the icons line up with the text.
     row_icons: Cell<HIMAGELIST>,
@@ -555,6 +589,12 @@ struct App {
     /// room for its icons by this, and we draw the pictures there. Null in the other views.
     blank_icons: Cell<HIMAGELIST>,
     pictures: Pictures,
+    /// OneDrive and the like. Those that Explorer has in its navigation pane are under Home in the
+    /// tree.
+    clouds: RefCell<Vec<Cloud>>,
+    /// Whether the folder being shown is in one, and so has the Status column.
+    in_cloud: Cell<bool>,
+    statuses: Statuses,
     /// How wide the columns of the list and small icons views were last made.
     name_width: Cell<i32>,
     /// Where the box for typing a new name goes, in the tiles and content views.
@@ -577,7 +617,7 @@ struct App {
     filter_closed: Cell<Option<Instant>>,
     kinds: RefCell<Vec<Kind>>,
     kind_by_ext: RefCell<HashMap<String, u32>>,
-    /// Icons of files that have their own (see `Kind::own_icons`) in the folder being
+    /// Icons of items that have their own (see `App::own_icon`) in the folder being
     /// shown, by name, looked up as their rows are first drawn.
     file_icons: RefCell<HashMap<String, i32>>,
     /// The column the contents pane is sorted by, and whether it is ascending.
@@ -634,6 +674,8 @@ struct App {
     /// The shell's change notifications for the folder being shown and the one holding it
     /// (0 if there are none).
     watches: Cell<[u32; 2]>,
+    /// What `cloud::last_change` had for the folder being shown, if it is in a cloud.
+    cloud_change: Cell<Option<i64>>,
     /// Set while `TIMER_FOLDER_CHANGED` is running.
     update_waiting: Cell<bool>,
     /// Set when the folder being shown must be re-read, not just checked to still exist.
@@ -794,32 +836,6 @@ fn tree_next(tree: HWND, flag: u32, item: HTREEITEM) -> HTREEITEM {
     send(tree, TVM_GETNEXTITEM, flag as usize, item)
 }
 
-/// Rebuilds the folder path of a tree item from the item and its parents. "This PC", the
-/// first root, has an empty path. The other root is Linux.
-fn tree_item_path(tree: HWND, mut item: HTREEITEM) -> PathBuf {
-    let mut names = Vec::new();
-    loop {
-        let parent = tree_next(tree, TVGN_PARENT, item);
-        let this_pc = tree_next(tree, TVGN_ROOT, 0);
-        if item == 0 || item == this_pc {
-            return PathBuf::new();
-        }
-        if parent == 0 {
-            let mut path = PathBuf::from(linux::root());
-            path.extend(names.iter().rev());
-            return path;
-        }
-        let (text, param) = tree_item(tree, item);
-        if parent == this_pc {
-            let mut path = PathBuf::from(format!("{}:\\", param as u8 as char));
-            path.extend(names.iter().rev());
-            return path;
-        }
-        names.push(text);
-        item = parent;
-    }
-}
-
 /// Where a tree item is, or only its text. None if the branch it is in is closed.
 fn tree_item_rect(tree: HWND, item: HTREEITEM, text_only: bool) -> Option<RECT> {
     let mut rect: RECT = unsafe { std::mem::zeroed() };
@@ -858,6 +874,18 @@ fn tree_insert(
     send(tree, TVM_INSERTITEMW, 0, &ins as *const _ as isize)
 }
 
+/// Whether a tree item's branch is open.
+fn tree_is_open(tree: HWND, item: HTREEITEM) -> bool {
+    let mask = TVIS_EXPANDED;
+    let state = send(tree, TVM_GETITEMSTATE, item as usize, mask as isize);
+    state as u32 & mask != 0
+}
+
+/// Whether the lParam of an outermost tree item is that of a cloud.
+fn is_cloud(param: isize) -> bool {
+    LINUX_ROOT < param && param <= CLOUD_LINK
+}
+
 /// Draws a tree item faded (cut or hidden) or normally.
 fn tree_set_faded(tree: HWND, item: HTREEITEM, faded: bool) {
     let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
@@ -881,7 +909,7 @@ impl App {
         (v * self.scale.get()).round() as i32
     }
 
-    /// The height of a row in the tree and the Quick access panel, in pixels.
+    /// The height of a row in the tree, in pixels.
     fn tree_row(&self) -> i32 {
         self.px(if self.options.get().explorer.compact {
             TREE_ROW_COMPACT
@@ -924,13 +952,11 @@ impl App {
         for system in used.into_iter().flatten() {
             unsafe { add_system_icon(system, size, icons) };
         }
-        for tree in [self.tree, self.quick] {
-            send(tree, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, icons);
-            send(tree, TVM_SETITEMHEIGHT, self.tree_row() as usize, 0);
-            // What the tree works out for itself at first, but doesn't always when the icons
-            // get smaller.
-            send(tree, TVM_SETINDENT, size as usize + 3, 0);
-        }
+        send(self.tree, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, icons);
+        send(self.tree, TVM_SETITEMHEIGHT, self.tree_row() as usize, 0);
+        // What the tree works out for itself at first, but doesn't always when the icons
+        // get smaller.
+        send(self.tree, TVM_SETINDENT, size as usize + 3, 0);
         send(self.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, icons);
         self.size_tiles();
         let old = self.row_icons.replace(icons);
@@ -993,7 +1019,6 @@ impl App {
             self.search_box,
             self.status,
             self.tree,
-            self.quick,
             self.list,
             self.tiles,
         ] {
@@ -1087,16 +1112,12 @@ impl App {
             );
             // While the navigation pane is hidden it keeps its size, and so its scroll position.
             let navigation = self.options.get().navigation_pane;
-            for pane in [self.quick, self.tree] {
-                ShowWindow(pane, if navigation { SW_SHOWNA } else { SW_HIDE });
-            }
-            let quick_h = self.quick_height();
-            let quick_top = self.quick_top();
-            MoveWindow(self.quick, 0, quick_top, split, quick_h, 1);
-            // The pins move with the right-hand edge.
-            InvalidateRect(self.quick, null(), 0);
-            let tree_top = quick_top + quick_h + if quick_h > 0 { gap } else { 0 };
+            ShowWindow(self.tree, if navigation { SW_SHOWNA } else { SW_HIDE });
+            // With some space above Home.
+            let tree_top = top + gap;
             MoveWindow(self.tree, 0, tree_top, split, (bottom - tree_top).max(0), 1);
+            // The pins move with the right-hand edge.
+            self.rows_changed();
             let list_x = if navigation { split + gap } else { 0 };
             let list_w = (w - list_x).max(0);
             if self.view.get() == View::Content {
@@ -1125,11 +1146,7 @@ impl App {
                 let shown = place.bottom > place.top || home.is_none() && pane == self.list;
                 if !shown && GetFocus() == pane {
                     // Don't leave the keyboard in something that is about to be hidden.
-                    SetFocus(if home.is_some() {
-                        self.quick
-                    } else {
-                        self.list
-                    });
+                    SetFocus(if home.is_some() { self.tree } else { self.list });
                 }
                 let (w, h) = (place.right - place.left, place.bottom - place.top);
                 if shown {
@@ -1162,28 +1179,6 @@ impl App {
                 1,
             )
         };
-    }
-
-    /// The height of the Quick access panel: as many rows as it has, up to two thirds of the
-    /// space. It scrolls if there are more.
-    fn quick_height(&self) -> i32 {
-        let rows = send(self.quick, TVM_GETCOUNT, 0, 0) as i32;
-        let row = send(self.quick, TVM_GETITEMHEIGHT, 0, 0) as i32;
-        let space = (self.panes_bottom() - self.panes_top()).max(0);
-        // Whole rows only, or the last one would be cut off.
-        rows.min(space * 2 / 3 / row.max(1)) * row
-    }
-
-    /// Where the Quick access panel starts: with as much space above Home as there is between it
-    /// and the line under it, which is halfway down the next row, or else under the panel.
-    fn quick_top(&self) -> i32 {
-        let has_line = send(self.quick, TVM_GETCOUNT, 0, 0) > 1;
-        let space = if has_line {
-            send(self.quick, TVM_GETITEMHEIGHT, 0, 0) as i32
-        } else {
-            self.px(SPLITTER_WIDTH)
-        };
-        self.panes_top() + space / 2
     }
 
     /// Where the two panes end, above the status bar.
@@ -1278,19 +1273,6 @@ impl App {
                 bottom: self.panes_bottom(),
             };
             FillRect(dc, &line, GetSysColorBrush(COLOR_3DSHADOW));
-            // A line between the Quick access panel and the tree.
-            let quick_h = self.quick_height();
-            if quick_h > 0 {
-                let quick_top = self.quick_top();
-                let y = quick_top + quick_h + self.px(SPLITTER_WIDTH) / 2;
-                let line = RECT {
-                    left: self.px(8.0),
-                    top: y,
-                    right: split - self.px(8.0),
-                    bottom: y + line_w,
-                };
-                FillRect(dc, &line, GetSysColorBrush(COLOR_3DLIGHT));
-            }
             // A thin line between the toolbar and the panes, as in Explorer.
             let edge = RECT {
                 left: 0,
@@ -1341,7 +1323,9 @@ impl App {
         if self.at_home() {
             Columns::for_home()
         } else {
-            options.columns.for_search(self.searching())
+            options
+                .columns
+                .for_page(self.searching(), self.in_cloud.get())
         }
     }
 
@@ -1543,6 +1527,21 @@ impl App {
         unsafe { SetWindowTextW(self.search_box, w!("")) };
     }
 
+    /// Notes whether the folder about to be shown is in OneDrive or the like, and gives the list
+    /// the Status column if so.
+    fn set_in_cloud(&self, folder: &Path) {
+        let in_cloud = cloud::holding(&self.clouds.borrow(), folder).is_some();
+        if in_cloud == self.in_cloud.get() {
+            return;
+        }
+        self.save_column_widths();
+        let old = self.columns();
+        self.in_cloud.set(in_cloud);
+        if old != self.columns() && self.view.get() == View::Details {
+            self.update_columns(old, self.options.get().widths);
+        }
+    }
+
     /// Adds what the search has found since the last time, keeping the selection and scroll
     /// position. Called when `TIMER_SEARCH` goes off.
     fn update_search(&self) {
@@ -1653,13 +1652,37 @@ impl App {
         unsafe { InvalidateRect(self.main, &rect, 1) };
     }
 
+    /// Gives the address bar its parts for the folder being shown. In OneDrive or the like they
+    /// start there, with its icon, as in Explorer, and not at the drive.
+    fn set_crumbs(&self) {
+        let current = self.current.borrow();
+        let clouds = self.clouds.borrow();
+        let holding = clouds
+            .iter()
+            .filter_map(|cloud| Some((cloud, fs_model::names_under(&current, &cloud.path)?)))
+            // In case one is in another.
+            .min_by_key(|(_, names)| names.len());
+        self.crumbs_icon
+            .set(holding.as_ref().map(|(cloud, _)| cloud.icon));
+        *self.crumbs.borrow_mut() = match holding {
+            Some((cloud, names)) => fs_model::cloud_crumbs(&cloud.name, &cloud.path, names)
+                .into_iter()
+                .map(|(label, path)| Crumb { label, path })
+                .collect(),
+            None => build_crumbs(&current),
+        };
+        self.crumb_hover.set(None);
+        self.invalidate_address();
+    }
+
     /// Lays out the path's parts left to right, each followed by its arrow. If they don't
     /// fit, the first ones are left out behind "«", as in Explorer.
     fn layout_crumbs(&self, dc: HDC) -> Vec<CrumbBox> {
         let bar = self.address_box();
         let (top, bottom) = (bar.top + 2, bar.bottom - 2);
-        let (left, right) = (bar.left + self.px(4.0), bar.right - self.px(4.0));
         let pad = self.px(6.0);
+        let icon_w = self.crumbs_icon.get().map_or(0, |_| self.icon_size() + pad);
+        let (left, right) = (bar.left + self.px(4.0) + icon_w, bar.right - self.px(4.0));
         let arrow_w = self.px(18.0);
         let crumbs = self.crumbs.borrow();
         let widths: Vec<i32> = crumbs
@@ -1713,6 +1736,15 @@ impl App {
             let old_font = SelectObject(dc, self.fonts.get().text);
             SetBkMode(dc, TRANSPARENT as i32);
             let boxes = self.layout_crumbs(dc);
+            if let Some(icon) = self.crumbs_icon.get() {
+                let icons = self.row_icons.get();
+                let (mut w, mut h) = (0, 0);
+                ImageList_GetIconSize(icons, &mut w, &mut h);
+                let bar = self.address_box();
+                let x = bar.left + self.px(4.0) + self.px(6.0);
+                let y = (bar.top + bar.bottom - h) / 2;
+                ImageList_Draw(icons, self.row_icon(icon), dc, x, y, ILD_TRANSPARENT);
+            }
             let hover_brush = CreateSolidBrush(0x00FF_F3E5); // light blue, as in Explorer
             let pressed_brush = CreateSolidBrush(0x00FF_E8CC);
             let crumbs = self.crumbs.borrow();
@@ -1820,12 +1852,18 @@ impl App {
                     let next = crumbs.get(i + 1).map(|c| c.path.clone());
                     (crumbs[i].path.clone(), next)
                 };
-                let choices: Vec<(String, PathBuf)> = self
-                    .read_folder(&folder, true)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|e| (e.name.clone(), folder.join(&e.name)))
-                    .collect();
+                let choices: Vec<(String, PathBuf)> = if next.as_ref() == Some(&folder) {
+                    // "OneDrive", which has the folders of its accounts under it.
+                    let clouds = self.clouds.borrow();
+                    let accounts = clouds.iter().filter(|c| fs_model::is_onedrive(&c.path));
+                    accounts.map(|c| (c.name.clone(), c.path.clone())).collect()
+                } else {
+                    self.read_folder(&folder, true)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|e| (e.name.clone(), folder.join(&e.name)))
+                        .collect()
+                };
                 self.crumb_menu(part, choices, next);
             }
             Some(part @ CrumbPart::Overflow) => {
@@ -1987,9 +2025,9 @@ impl App {
 
     // ---- Tree ----
 
-    /// The top of the tree, which holds the drives.
+    /// The item that holds the drives.
     fn this_pc(&self) -> HTREEITEM {
-        tree_next(self.tree, TVGN_ROOT, 0)
+        self.root(THIS_PC_ROOT)
     }
 
     /// Whether the contents pane is showing "This PC", or the results of a search of it.
@@ -1999,7 +2037,7 @@ impl App {
 
     /// The root of the tree that holds the Linux distributions, or 0 if there are none.
     fn linux(&self) -> HTREEITEM {
-        tree_next(self.tree, TVGN_NEXT, self.this_pc())
+        self.root(LINUX_ROOT)
     }
 
     /// Whether the contents pane lists the Linux distributions.
@@ -2013,10 +2051,12 @@ impl App {
         self.showing_this_pc() && !self.searching() || self.showing_linux()
     }
 
-    /// Starts the tree: "This PC", open, with the drives in it.
+    /// Puts "This PC", open, with the drives in it, and a line above it, under what else is there.
     fn add_this_pc(&self) {
+        self.insert_line(TVI_LAST, TREE_LINE);
         let icon = self.row_icon(stock_icon(SIID_DESKTOPPC).unwrap_or(self.folder_icon));
-        let item = tree_insert(self.tree, TVI_ROOT, TVI_LAST, "This PC", icon, icon, 0);
+        let root = THIS_PC_ROOT;
+        let item = tree_insert(self.tree, TVI_ROOT, TVI_LAST, "This PC", icon, icon, root);
         self.sync_drives();
         send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
         self.sync_linux();
@@ -2037,7 +2077,9 @@ impl App {
         if item == 0 {
             let icon = linux::icon().unwrap_or_else(|| self.distribution_icon());
             let icon = self.row_icon(icon);
-            item = tree_insert(self.tree, TVI_ROOT, TVI_LAST, "Linux", icon, icon, 0);
+            item = tree_insert(
+                self.tree, TVI_ROOT, TVI_LAST, "Linux", icon, icon, LINUX_ROOT,
+            );
         }
         self.sync_item(item, Path::new(linux::root()), &distributions);
     }
@@ -2155,7 +2197,7 @@ impl App {
         if tree_next(self.tree, TVGN_CHILD, item) != 0 {
             return;
         }
-        let path = tree_item_path(self.tree, item);
+        let path = self.item_path(item);
         let _busy = BusyCursor::for_folder(&path);
         let folders = self.read_folder(&path, true).unwrap_or_default();
         if folders.is_empty() {
@@ -2164,15 +2206,18 @@ impl App {
         }
         send(self.tree, WM_SETREDRAW, 0, 0);
         for folder in &folders {
-            self.insert_folder(item, &path, &folder.name, folder.hidden);
+            self.insert_folder(item, &path, folder);
         }
         send(self.tree, WM_SETREDRAW, 1, 0);
     }
 
     /// Adds a subfolder of `parent` (whose path is `path`) to the tree.
-    fn insert_folder(&self, parent: HTREEITEM, path: &Path, name: &str, hidden: bool) {
+    fn insert_folder(&self, parent: HTREEITEM, path: &Path, folder: &Entry) {
+        let (name, hidden) = (folder.name.as_str(), folder.hidden);
         let icons = if parent == self.linux() {
             (self.distribution_icon(), self.distribution_icon())
+        } else if let Some(own) = own_folder_icon(&path.join(name), folder.attributes) {
+            (own, own)
         } else {
             (self.folder_icon, self.folder_open_icon)
         };
@@ -2192,19 +2237,76 @@ impl App {
         }
     }
 
-    fn selected_tree_item(&self) -> HTREEITEM {
+    /// Rebuilds the folder path of a tree item from the item and its parents. "This PC" has an
+    /// empty path, as have Home and the links, which aren't folders in the tree.
+    fn item_path(&self, mut item: HTREEITEM) -> PathBuf {
+        let mut names = Vec::new();
+        let mut drive = 0;
+        while item != 0 {
+            let (text, param) = tree_item(self.tree, item);
+            let parent = tree_next(self.tree, TVGN_PARENT, item);
+            if parent == 0 {
+                let mut path = match param {
+                    THIS_PC_ROOT if drive == 0 => return PathBuf::new(),
+                    THIS_PC_ROOT => {
+                        // The last name is the drive's label.
+                        names.pop();
+                        PathBuf::from(format!("{}:\\", drive as u8 as char))
+                    }
+                    LINUX_ROOT => PathBuf::from(linux::root()),
+                    _ => {
+                        let clouds = self.clouds.borrow();
+                        let index = usize::try_from(CLOUD_LINK.wrapping_sub(param)).ok();
+                        let cloud = index.and_then(|index| clouds.get(index));
+                        cloud.map_or(PathBuf::new(), |cloud| cloud.path.clone())
+                    }
+                };
+                path.extend(names.iter().rev());
+                return path;
+            }
+            names.push(text);
+            // Only used if it turns out to be one.
+            drive = param;
+            item = parent;
+        }
+        PathBuf::new()
+    }
+
+    /// The outermost item that an item is in, by its lParam. 0 is a link, or no item.
+    fn root_of(&self, mut item: HTREEITEM) -> isize {
+        loop {
+            match tree_next(self.tree, TVGN_PARENT, item) {
+                0 if item == 0 => return 0,
+                0 => return tree_item(self.tree, item).1,
+                parent => item = parent,
+            }
+        }
+    }
+
+    /// Whether an item is This PC, Linux or something in them, and not in the part above them.
+    fn is_under_line(&self, item: HTREEITEM) -> bool {
+        matches!(self.root_of(item), THIS_PC_ROOT | LINUX_ROOT)
+    }
+
+    fn caret(&self) -> HTREEITEM {
         tree_next(self.tree, TVGN_CARET, 0)
     }
 
-    /// Selects an item of the tree or of the Quick access panel, or none if it is 0.
-    fn select_item(&self, tree: HWND, item: HTREEITEM) {
+    /// The selected item if it is This PC, Linux or something in them, or 0.
+    fn selected_tree_item(&self) -> HTREEITEM {
+        let item = self.caret();
+        if self.is_under_line(item) { item } else { 0 }
+    }
+
+    /// Selects an item of the tree, or none if it is 0.
+    fn select_item(&self, item: HTREEITEM) {
         let nested = self.selecting.replace(true);
-        send(tree, TVM_SELECTITEM, TVGN_CARET as usize, item);
+        send(self.tree, TVM_SELECTITEM, TVGN_CARET as usize, item);
         self.selecting.set(nested);
     }
 
     fn select_tree_item(&self, item: HTREEITEM) {
-        self.select_item(self.tree, item);
+        self.select_item(item);
         if item != 0 {
             send(self.tree, TVM_ENSUREVISIBLE, 0, item);
         }
@@ -2251,7 +2353,11 @@ impl App {
     /// whether it is the folder itself; if the tree doesn't have the folder (a hidden one,
     /// say, or one that no longer exists), the deepest folder on its path that it does have.
     fn open_tree_to(&self, path: &Path) -> (HTREEITEM, bool) {
-        let (mut item, names) = self.tree_start(path);
+        self.open_branches(self.tree_start(path))
+    }
+
+    /// `open_tree_to`, from an item, which can be a cloud's, and the names under it.
+    fn open_branches(&self, (mut item, names): (HTREEITEM, Vec<String>)) -> (HTREEITEM, bool) {
         if item == 0 {
             return (0, false);
         }
@@ -2266,6 +2372,61 @@ impl App {
         (item, true)
     }
 
+    /// The cloud above This PC that a path is in: its place in `App::clouds`, its
+    /// item, and the names under it that lead to the folder.
+    fn panel_start(&self, path: &Path) -> Option<(usize, HTREEITEM, Vec<String>)> {
+        let clouds = self.clouds.borrow();
+        let pinned = clouds.iter().enumerate().filter(|(_, cloud)| cloud.pinned);
+        let (index, names) = pinned
+            .filter_map(|(index, cloud)| Some((index, fs_model::names_under(path, &cloud.path)?)))
+            // In case one is in another.
+            .min_by_key(|(_, names)| names.len())?;
+        drop(clouds);
+        let item = self.root(CLOUD_LINK - index as isize);
+        (item != 0).then_some((index, item, names))
+    }
+
+    /// The outermost item with an lParam, or 0.
+    fn root(&self, param: isize) -> HTREEITEM {
+        let mut item = tree_next(self.tree, TVGN_ROOT, 0);
+        while item != 0 && tree_item(self.tree, item).1 != param {
+            item = tree_next(self.tree, TVGN_NEXT, item);
+        }
+        item
+    }
+
+    /// Whether the way to a folder is through its cloud's branch, under Home, as in
+    /// Explorer, and not through This PC. That has it too, under its drive, and someone who
+    /// is in the cloud's folder there stays there.
+    fn goes_in_panel(&self, path: &Path) -> bool {
+        let Some((cloud, ..)) = self.panel_start(path) else {
+            return false;
+        };
+        let in_tree = self.selected_tree_item() != 0
+            && (self.panel_start(&self.current.borrow())).is_some_and(|(now, ..)| now == cloud);
+        !in_tree
+    }
+
+    /// Goes to a folder in a cloud's branch, under Home, opening it as far as
+    /// needed.
+    fn go_in_panel(&self, path: &Path) {
+        self.record_history(path);
+        self.select_in_panel(path);
+        if !recycle::same_path(&self.current.borrow(), path) || self.searching() {
+            self.show_folder(path.to_path_buf());
+        }
+        self.update_buttons();
+    }
+
+    /// Selects a folder in its cloud's branch, or the nearest one above
+    /// it that is there.
+    fn select_in_panel(&self, path: &Path) {
+        if let Some((_, item, names)) = self.panel_start(path) {
+            let (item, _) = self.open_branches((item, names));
+            self.select_tree_item(item);
+        }
+    }
+
     /// Goes to a folder, or "This PC" for an empty path (from the address bar, Back, Forward or
     /// Up): selects it in the tree, which shows it and records it for Back. A folder the tree
     /// doesn't have, such as a hidden one or a network share, is shown directly, with its
@@ -2273,8 +2434,15 @@ impl App {
     fn go_to(&self, path: &Path) {
         if fs_model::is_home(path) {
             self.go_home();
-            return;
+        } else if self.goes_in_panel(path) {
+            self.go_in_panel(path);
+        } else {
+            self.go_to_in_tree(path);
         }
+    }
+
+    /// `go_to` for a folder that the tree is to show.
+    fn go_to_in_tree(&self, path: &Path) {
         let (item, exact) = self.open_tree_to(path);
         let selected = self.selected_tree_item();
         if exact && item != selected {
@@ -3119,6 +3287,7 @@ impl App {
 
     /// F5: searches again or, if there is no search, reads the folder again.
     fn reload(&self) {
+        self.update_clouds();
         let search = self.place().search;
         match search {
             Some(query) => self.start_search(query),
@@ -3135,13 +3304,16 @@ impl App {
             return;
         }
         let path = self.current.borrow().clone();
-        let mut item = self.selected_tree_item();
-        if item == 0 {
-            // Opened from its link only (see `open_quick_link`), but the tree may have it.
-            item = self.find_tree_item(&path);
+        let selected = self.selected_tree_item();
+        if selected != 0 {
+            self.reload_branch(selected);
         }
-        if item != 0 {
-            self.reload_branch(item);
+        // It can be in a cloud's branch too or, if it was opened there or from its link only (see
+        // `open_quick_link`), not be selected in the tree, which may have it.
+        for item in self.find_items(&path) {
+            if item != selected {
+                self.reload_branch(item);
+            }
         }
         if !self.searching() {
             // The tree has gone elsewhere if this was Linux and its last distribution is gone.
@@ -3158,12 +3330,7 @@ impl App {
             self.sync_linux();
             return;
         }
-        let state = send(
-            self.tree,
-            TVM_GETITEMSTATE,
-            item as usize,
-            TVIS_EXPANDED as isize,
-        ) as u32;
+        let was_open = tree_is_open(self.tree, item);
         send(
             self.tree,
             TVM_EXPAND,
@@ -3171,12 +3338,13 @@ impl App {
             item,
         );
         tree_set_has_children(self.tree, item, true);
-        if state & TVIS_EXPANDED != 0 {
+        if was_open {
             // An open branch that had lost all its subfolders isn't closed above, and so
             // doesn't ask to be filled when it is opened.
             self.fill_branch(item);
             send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
         }
+        self.rows_changed();
     }
 
     /// After files changed in `folder`, updates whatever shows it: the contents pane if it
@@ -3192,8 +3360,7 @@ impl App {
         if current.starts_with(folder) {
             return false;
         }
-        let item = self.find_tree_item(folder);
-        if item != 0 {
+        for item in self.find_items(folder) {
             self.reload_branch(item);
         }
         true
@@ -3319,15 +3486,14 @@ impl App {
             // While they are still the folder's.
             self.save_column_widths();
         }
+        self.set_in_cloud(&path);
         *self.current.borrow_mut() = path;
         if turned {
             self.set_up_page(home);
         }
         self.show_entries(entries, same_folder);
-        *self.crumbs.borrow_mut() = build_crumbs(&self.current.borrow());
         *self.address_error.borrow_mut() = error;
-        self.crumb_hover.set(None);
-        self.invalidate_address();
+        self.set_crumbs();
         self.update_title();
         self.select_quick_link();
         if home {
@@ -3345,6 +3511,8 @@ impl App {
         *self.entries.borrow_mut() = entries;
         self.file_icons.borrow_mut().clear();
         self.pictures.clear();
+        self.statuses.leave();
+        self.redraw_statuses();
 
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
@@ -3404,6 +3572,23 @@ impl App {
                 .parent()
                 .map_or(0, |parent| watch(parent, WM_PARENT_CHANGED)),
         ]);
+        // The notices aren't enough in OneDrive's folders: a file deleted in Explorer stayed.
+        if cloud::holding(&self.clouds.borrow(), folder).is_some() {
+            self.cloud_change.set(cloud::last_change(folder));
+            unsafe { SetTimer(self.main, TIMER_CLOUD_CHANGED, CLOUD_CHANGED_EVERY, None) };
+        }
+    }
+
+    /// Notices a change in a cloud's folder that Windows didn't tell of. Called when
+    /// `TIMER_CLOUD_CHANGED` goes off.
+    fn check_cloud_folder(&self) {
+        if unsafe { IsIconic(self.main) } != 0 {
+            return;
+        }
+        let change = cloud::last_change(&self.current.borrow());
+        if self.cloud_change.replace(change) != change {
+            self.folder_event(true);
+        }
     }
 
     fn stop_watching(&self) {
@@ -3412,7 +3597,10 @@ impl App {
                 unsafe { SHChangeNotifyDeregister(id) };
             }
         }
-        unsafe { KillTimer(self.main, TIMER_FOLDER_CHANGED) };
+        unsafe {
+            KillTimer(self.main, TIMER_FOLDER_CHANGED);
+            KillTimer(self.main, TIMER_CLOUD_CHANGED);
+        }
         self.update_waiting.set(false);
         self.contents_changed.set(false);
     }
@@ -3436,8 +3624,13 @@ impl App {
     /// which list positions must not move.
     fn items_in_use(&self) -> bool {
         send(self.list, LVM_GETEDITCONTROL, 0, 0) != 0
-            || send(self.tree, TVM_GETEDITCONTROL, 0, 0) != 0
+            || self.naming_in_tree()
             || !self.drop_files.borrow().is_empty()
+    }
+
+    /// Whether the name of a folder in the tree is being edited.
+    fn naming_in_tree(&self) -> bool {
+        send(self.tree, TVM_GETEDITCONTROL, 0, 0) != 0
     }
 
     /// Brings the panes up to date after a change made outside this window, keeping the
@@ -3482,6 +3675,141 @@ impl App {
         self.read_time.set(started.elapsed());
         self.sync_branch(&folder, &entries);
         self.replace_entries(self.prepare_entries(entries));
+        self.refresh_statuses();
+    }
+
+    // ---- OneDrive ----
+
+    /// Has the statuses in the Status column looked up again. The cloud's program tells the shell
+    /// of changes to them, as it does Explorer.
+    fn refresh_statuses(&self) {
+        if self.in_cloud.get() || self.shows_tree_states() {
+            self.statuses.expire();
+            self.redraw_statuses();
+        }
+    }
+
+    fn redraw_statuses(&self) {
+        unsafe {
+            if self.in_cloud.get() {
+                InvalidateRect(self.list, null(), 0);
+            }
+            if self.shows_tree_states() {
+                InvalidateRect(self.tree, null(), 0);
+            }
+        }
+    }
+
+    /// Whether the navigation pane has the statuses of OneDrive's folders too.
+    fn shows_tree_states(&self) -> bool {
+        let options = self.options.get();
+        options.explorer.cloud_states
+            && options.navigation_pane
+            && self.clouds.borrow().iter().any(|cloud| cloud.on_demand)
+    }
+
+    /// Looks at them again now and then while they are shown, as nothing tells when OneDrive
+    /// starts to upload or download something.
+    fn watch_tree_states(&self) {
+        unsafe {
+            if self.shows_tree_states() {
+                SetTimer(self.main, TIMER_TREE_STATES, TREE_STATES_EVERY, None);
+            } else {
+                KillTimer(self.main, TIMER_TREE_STATES);
+            }
+        }
+    }
+
+    /// Shows the statuses that were looked up.
+    fn show_statuses(&self) {
+        let (changed, syncing) = self.statuses.collect();
+        if changed {
+            self.redraw_statuses();
+        }
+        if syncing {
+            unsafe { SetTimer(self.main, TIMER_SYNCING, 3000, None) };
+        }
+    }
+
+    /// Draws an item's status in the Status column, as the icons Explorer has for it.
+    fn paint_status(&self, dc: HDC, index: i32, cell: &RECT) {
+        let status = {
+            let entries = self.entries.borrow();
+            let entry = entries.get(index as usize);
+            entry.and_then(|entry| self.statuses.get(entry, &self.current.borrow()))
+        };
+        if let Some(status) = status {
+            let left = cell.left + self.px(ITEM_PAD);
+            draw_status(
+                dc,
+                status,
+                self.fonts.get().icon,
+                RECT { left, ..*cell },
+                false,
+            );
+        }
+    }
+
+    /// The items a menu for `target` is about, with their file attributes, if all are in OneDrive
+    /// or the like. Empty otherwise.
+    fn cloud_items(&self, target: Target) -> Vec<(PathBuf, u32)> {
+        let clouds = self.clouds.borrow();
+        if clouds.is_empty() {
+            return Vec::new();
+        }
+        let paths = match target {
+            Target::Item(_) if self.archived_selected() => return Vec::new(),
+            Target::Item(_) => self.selected_list_paths(),
+            _ => self.target_path(target).into_iter().collect(),
+        };
+        if !(paths.iter()).all(|path| cloud::holding(&clouds, path).is_some()) {
+            return Vec::new();
+        }
+        paths
+            .into_iter()
+            .map(|path| {
+                let attributes = cloud::attributes(&path);
+                (path, attributes)
+            })
+            .collect()
+    }
+
+    /// Changes whether items in OneDrive are kept on this device. That can take a while for a big
+    /// folder, so a thread does it.
+    fn keep_on_device(&self, items: Vec<(PathBuf, u32)>, how: Keep) {
+        let window = self.main as usize;
+        std::thread::spawn(move || {
+            let mut all_done = true;
+            let mut folders: Vec<PathBuf> = Vec::new();
+            for (path, _) in &items {
+                all_done &= cloud::keep(path, how);
+                if let Some(folder) = path.parent()
+                    && !folders.iter().any(|other| other == folder)
+                {
+                    folders.push(folder.to_path_buf());
+                }
+            }
+            for folder in &folders {
+                notify_changed(folder);
+            }
+            if !all_done {
+                unsafe { PostMessageW(window as HWND, WM_KEEP_FAILED, 0, 0) };
+            }
+        });
+    }
+
+    /// Says that `keep_on_device` failed. Called when `TIMER_KEEP_FAILED` goes off, which it does
+    /// again if this returns early.
+    fn say_keep_failed(&self) {
+        if self.items_in_use() || self.options_open.get() {
+            return;
+        }
+        unsafe {
+            KillTimer(self.main, TIMER_KEEP_FAILED);
+            let text = w!("Windows couldn't change this for every item.");
+            let title = w!("RS File Explorer");
+            MessageBoxW(self.main, text, title, MB_OK | MB_ICONERROR);
+        }
     }
 
     /// The folder being shown was deleted or renamed: goes to the nearest folder above it
@@ -3598,19 +3926,18 @@ impl App {
     /// Adds and removes subfolders in `folder`'s branch of the tree, if it has been opened,
     /// to match `entries`. Unlike `reload_branch`, leaves the branches under it open.
     fn sync_branch(&self, folder: &Path, entries: &[Entry]) {
-        let item = self.find_tree_item(folder);
-        if item != 0 {
+        for item in self.find_items(folder) {
             self.sync_item(item, folder, entries);
         }
     }
 
     /// `sync_branch` for a folder whose tree item is known.
     fn sync_item(&self, item: HTREEITEM, folder: &Path, entries: &[Entry]) {
-        // Subfolders the branch doesn't have yet, and whether each is hidden.
-        let mut missing: HashMap<&str, bool> = entries
+        // Subfolders the branch doesn't have yet.
+        let mut missing: HashMap<&str, &Entry> = entries
             .iter()
             .filter(|e| e.is_dir)
-            .map(|e| (e.name.as_str(), e.hidden))
+            .map(|e| (e.name.as_str(), e))
             .collect();
         tree_set_has_children(self.tree, item, !missing.is_empty());
         let mut child = tree_next(self.tree, TVGN_CHILD, item);
@@ -3625,7 +3952,8 @@ impl App {
                 None => {
                     send(self.tree, TVM_DELETEITEM, 0, child);
                 }
-                Some(hidden) if hidden as isize != was_hidden => {
+                Some(entry) if entry.hidden as isize != was_hidden => {
+                    let hidden = entry.hidden;
                     let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
                     tv.mask = TVIF_PARAM;
                     tv.hItem = child;
@@ -3637,18 +3965,19 @@ impl App {
             }
             child = next;
         }
+        self.rows_changed();
         if missing.is_empty() {
             return;
         }
-        for (name, hidden) in missing {
-            self.insert_folder(item, folder, name, hidden);
+        for entry in missing.into_values() {
+            self.insert_folder(item, folder, entry);
         }
         send(self.tree, TVM_SORTCHILDREN, 0, item);
     }
 
     // ---- Quick access ----
 
-    /// Starts or stops showing the Quick access panel, as the options say. The links are read
+    /// Starts or stops showing the Quick access links, as the options say. The links are read
     /// and watched while it is off too, for the taskbar's list (`jump_list`).
     fn update_quick_access(&self) {
         if self.quick_watch.get() == 0 {
@@ -3657,6 +3986,20 @@ impl App {
         }
         self.fill_quick_panel();
         self.read_quick_links();
+    }
+
+    /// Looks again at which clouds are set up, and brings the tree up to date with them.
+    fn update_clouds(&self) {
+        let clouds = cloud::clouds();
+        if *self.clouds.borrow() != clouds {
+            *self.clouds.borrow_mut() = clouds;
+            // Has them put in anew, and not only the links.
+            self.remove_roots(|param| matches!(param, HOME_LINK) || is_cloud(param));
+            self.fill_quick_panel();
+            self.watch_tree_states();
+            // The folder being shown may be in one.
+            self.set_crumbs();
+        }
     }
 
     /// Starts reading the links again. `show_quick_links` follows.
@@ -3695,91 +4038,241 @@ impl App {
         }
     }
 
-    /// Puts Home and, unless the options say not to, the links in the Quick access panel: the
-    /// pinned ones and then those to folders used often.
+    /// Takes away outermost items, by their lParams. If the selected one is among them or in one,
+    /// nothing is selected then.
+    fn remove_roots(&self, which: fn(isize) -> bool) {
+        self.mark_item(0);
+        let caret = self.caret();
+        if caret != 0 && which(self.root_of(caret)) {
+            // Or the control would select another.
+            self.select_item(0);
+        }
+        let mut item = tree_next(self.tree, TVGN_ROOT, 0);
+        while item != 0 {
+            let next = tree_next(self.tree, TVGN_NEXT, item);
+            if which(tree_item(self.tree, item).1) {
+                send(self.tree, TVM_DELETEITEM, 0, item);
+            }
+            item = next;
+        }
+    }
+
+    /// Adds a row that only has a line across it. Returns its item.
+    fn insert_line(&self, after: HTREEITEM, param: isize) -> HTREEITEM {
+        let item = tree_insert(self.tree, TVI_ROOT, after, "", 0, 0, param);
+        tree_set_has_children(self.tree, item, false);
+        item
+    }
+
+    /// Puts Home, OneDrive and, unless the options say not to, the Quick access links at the top
+    /// of the pane: the pinned ones and then those to folders used often. If they were there
+    /// before, only the links are done again, so the branches under OneDrive stay open.
     fn fill_quick_panel(&self) {
         let links = if self.options.get().quick_access {
             self.quick_links.borrow().clone()
         } else {
             Vec::new()
         };
-        send(self.quick, WM_SETREDRAW, 0, 0);
-        send(self.quick, TVM_DELETEITEM, 0, TVI_ROOT);
-        let home = self.row_icon(home_icon().unwrap_or(self.folder_icon));
-        let item = tree_insert(
-            self.quick, TVI_ROOT, TVI_LAST, "Home", home, home, HOME_LINK,
-        );
-        tree_set_has_children(self.quick, item, false);
+        // What is under them moves: keep the selected folder in sight, unless it had been
+        // scrolled out of it. And don't leave Home just out of sight.
+        let selected = self.selected_tree_item();
+        let in_sight = selected != 0 && self.tree_item_in_sight(selected);
+        let first = tree_next(self.tree, TVGN_FIRSTVISIBLE, 0);
+        let first_root = (first != 0 && tree_next(self.tree, TVGN_PARENT, first) == 0)
+            .then(|| tree_item(self.tree, first).1);
+        let at_top = first == tree_next(self.tree, TVGN_ROOT, 0);
+        send(self.tree, WM_SETREDRAW, 0, 0);
+        self.remove_roots(|param| param == LINE_LINK || param >= 0);
+        let mut after = self.root(HOME_LINK);
+        if after == 0 {
+            let home = self.row_icon(home_icon().unwrap_or(self.folder_icon));
+            after = tree_insert(
+                self.tree, TVI_ROOT, TVI_FIRST, "Home", home, home, HOME_LINK,
+            );
+            tree_set_has_children(self.tree, after, false);
+            let clouds = self.clouds.borrow().clone();
+            for (index, cloud) in clouds.iter().enumerate().filter(|(_, cloud)| cloud.pinned) {
+                let icon = self.row_icon(cloud.icon);
+                let param = CLOUD_LINK - index as isize;
+                after = tree_insert(self.tree, TVI_ROOT, after, &cloud.name, icon, icon, param);
+            }
+        } else {
+            // The last of the clouds, if there are any.
+            loop {
+                let next = tree_next(self.tree, TVGN_NEXT, after);
+                if next == 0 || !is_cloud(tree_item(self.tree, next).1) {
+                    break;
+                }
+                after = next;
+            }
+        }
         if !links.is_empty() {
-            let item = tree_insert(self.quick, TVI_ROOT, TVI_LAST, "", home, home, LINE_LINK);
-            tree_set_has_children(self.quick, item, false);
+            after = self.insert_line(after, LINE_LINK);
         }
         for (index, link) in links.iter().enumerate() {
             let icon = self.row_icon(link.icon);
-            let item = tree_insert(
-                self.quick,
-                TVI_ROOT,
-                TVI_LAST,
-                &link.name,
-                icon,
-                icon,
-                index as isize,
-            );
-            tree_set_has_children(self.quick, item, false);
+            let param = index as isize;
+            after = tree_insert(self.tree, TVI_ROOT, after, &link.name, icon, icon, param);
+            tree_set_has_children(self.tree, after, false);
         }
-        send(self.quick, WM_SETREDRAW, 1, 0);
         self.select_quick_link();
-        if tree_next(self.quick, TVGN_CARET, 0) == 0 {
+        if self.caret() == 0 {
             // The link that showed where we are may have been unpinned.
             self.select_shown_folder();
         }
-        // The tree gets shorter as the panel grows: keep the selected folder in sight, unless
-        // it had been scrolled out of it.
-        let selected = self.selected_tree_item();
-        let in_sight = selected != 0 && self.tree_item_in_sight(selected);
-        self.layout();
+        send(self.tree, WM_SETREDRAW, 1, 0);
+        // Selecting a link scrolled to it.
+        let first = match first_root {
+            _ if at_top => tree_next(self.tree, TVGN_ROOT, 0),
+            Some(param) => self.root(param),
+            None => first,
+        };
+        if first != 0 {
+            send(self.tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as usize, first);
+        }
         if in_sight {
             send(self.tree, TVM_ENSUREVISIBLE, 0, selected);
         }
-        unsafe { InvalidateRect(self.quick, null(), 1) };
+        self.rows_changed();
     }
 
-    /// Whether a tree item is within the visible part of the tree.
+    /// Has the tree drawn anew when it may have got a scroll bar or lost it, which moves the pins.
+    fn rows_changed(&self) {
+        unsafe { InvalidateRect(self.tree, null(), 1) };
+    }
+
+    /// Highlights an item besides the selected one, or none if it is 0: for a folder that has a
+    /// link, the other of the two.
+    fn mark_item(&self, item: HTREEITEM) {
+        let caret = self.caret();
+        let set = |item: HTREEITEM, state: u32| {
+            let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+            tv.mask = TVIF_STATE;
+            tv.hItem = item;
+            tv.stateMask = TVIS_SELECTED;
+            tv.state = state;
+            send(self.tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
+        };
+        let old = self.marked_item.replace(item);
+        if old != 0 && old != item && old != caret {
+            set(old, 0);
+        }
+        if item != 0 && item != caret {
+            set(item, TVIS_SELECTED);
+        }
+    }
+
+    /// Whether all of a tree item is within the visible part of the tree.
     fn tree_item_in_sight(&self, item: HTREEITEM) -> bool {
         let mut pane: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(self.tree, &mut pane) };
         tree_item_rect(self.tree, item, false)
-            .is_some_and(|row| row.top < pane.bottom && row.bottom > 0)
+            .is_some_and(|row| row.top >= 0 && row.bottom <= pane.bottom)
     }
 
-    /// Highlights the link to the folder being shown, or none. If links aren't to be shown in
-    /// the tree, only one of the two is highlighted: the tree's folder, if it has one.
+    /// Selects the link to the folder being shown, or else its item in the tree, unless that is
+    /// where the user is already. If links are to be shown in the tree, the other of the two is
+    /// highlighted as well.
     fn select_quick_link(&self) {
-        let place = if self.options.get().link_in_tree || self.selected_tree_item() == 0 {
-            let current = self.current.borrow();
+        let current = self.current.borrow().clone();
+        let place = {
             let links = self.quick_links.borrow();
-            let link = links
-                .iter()
-                .position(|link| recycle::same_path(&link.path, &current));
+            let same = |path: &Path| recycle::same_path(path, &current);
+            let link = links.iter().position(|link| same(&link.path));
             let home = fs_model::is_home(&current).then_some(HOME_LINK);
-            home.or(link.map(|index| index as isize))
-        } else {
-            None
+            let clouds = self.clouds.borrow();
+            let cloud = clouds
+                .iter()
+                .position(|cloud| cloud.pinned && same(&cloud.path));
+            home.or(cloud.map(|index| CLOUD_LINK - index as isize))
+                .or(link.map(|index| index as isize))
         };
-        let mut item = tree_next(self.quick, TVGN_ROOT, 0);
-        while item != 0 && Some(tree_item(self.quick, item).1) != place {
-            item = tree_next(self.quick, TVGN_NEXT, item);
+        let link = place.map_or(0, |place| self.root(place));
+        let caret = self.caret();
+        let in_branch = tree_next(self.tree, TVGN_PARENT, caret) != 0
+            && recycle::same_path(&self.item_path(caret), &current);
+        let stays = self.selected_tree_item() != 0 || caret != 0 && in_branch;
+        if !stays {
+            let item = match (link, self.nearest_in_panel()) {
+                (0, 0) => self.find_tree_item(&current),
+                (0, item) => item,
+                (link, _) => link,
+            };
+            let quiet = self.quiet_select.replace(true);
+            self.select_item(item);
+            self.quiet_select.set(quiet);
         }
-        self.select_item(self.quick, item);
+        let caret = self.caret();
+        let is_quick = link != 0 && tree_item(self.tree, link).1 >= 0;
+        let other = if !self.options.get().link_in_tree || link == 0 || caret == link && !is_quick {
+            0
+        } else if caret == link {
+            let items = self.find_items(&current);
+            // In its cloud, if it has two.
+            items.into_iter().rfind(|&item| item != link).unwrap_or(0)
+        } else {
+            link
+        };
+        self.mark_item(other);
     }
 
-    /// Selects the folder being shown in the tree, if it was only opened from its link.
+    /// Opens the tree, or the branch of OneDrive, to the folder that the selected link leads to.
+    /// The pane isn't scrolled so far that the link itself goes out of sight.
+    fn show_beside_link(&self, path: &Path) {
+        let link = self.caret();
+        let first = tree_next(self.tree, TVGN_FIRSTVISIBLE, 0);
+        send(self.tree, WM_SETREDRAW, 0, 0);
+        let (item, _) = match self.panel_start(path) {
+            Some((_, item, names)) => self.open_branches((item, names)),
+            None => self.open_tree_to(path),
+        };
+        send(self.tree, WM_SETREDRAW, 1, 0);
+        // Opening a branch can scroll to what is in it.
+        send(self.tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as usize, first);
+        let mut pane: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.tree, &mut pane) };
+        let row = |item| tree_item_rect(self.tree, item, false);
+        if let (Some(link), Some(folder)) = (row(link), row(item)) {
+            let up = (folder.bottom - pane.bottom).max(0);
+            let down = (-folder.top).max(0);
+            if link.top >= up && link.bottom + down <= pane.bottom {
+                send(self.tree, TVM_ENSUREVISIBLE, 0, item);
+            }
+        }
+        self.rows_changed();
+    }
+
+    /// The folder being shown in its cloud's branch, or the nearest one above it that
+    /// can be seen there without opening anything. 0 if it isn't in a cloud.
+    fn nearest_in_panel(&self) -> HTREEITEM {
+        let Some((_, mut item, names)) = self.panel_start(&self.current.borrow()) else {
+            return 0;
+        };
+        for name in names {
+            let child = match tree_is_open(self.tree, item) {
+                true => self.find_child(item, &name),
+                false => 0,
+            };
+            if child == 0 {
+                break;
+            }
+            item = child;
+        }
+        item
+    }
+
+    /// Selects the folder being shown in the tree, if it was only opened from its link, or in its
+    /// cloud's branch.
     fn select_shown_folder(&self) {
         let current = self.current.borrow().clone();
         if current.as_os_str().is_empty()
             || fs_model::is_home(&current)
             || self.selected_tree_item() != 0
         {
+            return;
+        }
+        if self.goes_in_panel(&current) {
+            self.select_in_panel(&current);
             return;
         }
         self.quiet_select.set(true);
@@ -3791,36 +4284,89 @@ impl App {
         self.select_quick_link();
     }
 
-    /// Draws the pin at the right-hand end of a link, as Explorer does, once the panel has
-    /// drawn the rest of the row.
+    /// The status to show for an item of the tree. None if it isn't in OneDrive or the like, or
+    /// the options say not to.
+    fn tree_status(&self, item: HTREEITEM) -> Option<CloudStatus> {
+        if !self.shows_tree_states() {
+            return None;
+        }
+        let path = self.target_path(self.target_of(item)?)?;
+        cloud::holding(&self.clouds.borrow(), &path)?;
+        self.statuses.of_folder(path)
+    }
+
+    /// Draws the status of a folder in OneDrive over the bottom left corner of its icon, once
+    /// the tree has drawn that.
+    fn paint_badge(&self, draw: &NMTVCUSTOMDRAW) {
+        let item = draw.nmcd.dwItemSpec as HTREEITEM;
+        let Some(status) = self.tree_status(item) else {
+            return;
+        };
+        let Some(name) = tree_item_rect(self.tree, item, true) else {
+            return;
+        };
+        let icon = self.icon_size();
+        // The tree leaves 3 pixels between an icon and its name.
+        let left = name.left - 3 - icon;
+        let top = (name.top + name.bottom - icon) / 2;
+        // It sticks out from the corner as far as Explorer's does.
+        let (size, x, bottom) = (
+            self.px(BADGE_SIZE),
+            left - self.px(7.0),
+            top + self.px(19.0),
+        );
+        let place = RECT {
+            left: x,
+            top: bottom - size,
+            right: x + size,
+            bottom,
+        };
+        draw_status(draw.nmcd.hdc, status, self.fonts.get().badge, place, true);
+    }
+
+    /// Draws the pin of a pinned link at the right-hand end of its row in the tree, once the
+    /// tree has drawn the rest.
     fn paint_pin(&self, draw: &NMTVCUSTOMDRAW) {
         let dc = draw.nmcd.hdc;
         let item = draw.nmcd.dwItemSpec as HTREEITEM;
+        let pinned = match self.target_of(item) {
+            Some(Target::Quick(index)) => {
+                (self.quick_links.borrow().get(index)).is_some_and(|link| link.pinned)
+            }
+            _ => false,
+        };
+        if !pinned {
+            return;
+        }
         let mut client: RECT = unsafe { std::mem::zeroed() };
-        unsafe { GetClientRect(self.quick, &mut client) };
+        // Where the row ends when not scrolled sideways, as that moves what is drawn.
+        let scrolled = unsafe {
+            GetClientRect(self.tree, &mut client);
+            GetScrollPos(self.tree, SB_HORZ)
+        };
         let row = RECT {
-            left: 0,
-            right: client.right,
+            left: -scrolled,
+            right: client.right - scrolled,
             ..draw.nmcd.rc
         };
         let mut space = RECT {
             left: row.right - self.px(PIN_SPACE),
             ..row
         };
-        let name_end = tree_item_rect(self.quick, item, true).map_or(0, |name| name.right);
+        let name_end = tree_item_rect(self.tree, item, true).map_or(0, |name| name.right);
         unsafe {
             if name_end > space.left {
-                // Too long a name runs under the pin: draw the row's background over its end.
+                // Too long a name runs under it: draw the row's background over its end.
                 FillRect(dc, &space, GetSysColorBrush(COLOR_WINDOW));
                 let on = |state| draw.nmcd.uItemState & state != 0;
                 let state = match (on(CDIS_SELECTED), on(CDIS_HOT)) {
                     (true, true) => TREIS_HOTSELECTED,
-                    (true, false) if GetFocus() == self.quick => TREIS_SELECTED,
+                    (true, false) if GetFocus() == self.tree => TREIS_SELECTED,
                     (true, false) => TREIS_SELECTEDNOTFOCUS,
                     (false, true) => TREIS_HOT,
                     (false, false) => TREIS_NORMAL,
                 };
-                let theme = OpenThemeData(self.quick, w!("TreeView"));
+                let theme = OpenThemeData(self.tree, w!("TreeView"));
                 if state != TREIS_NORMAL && theme != 0 {
                     DrawThemeBackground(theme, dc, TVP_TREEITEM, state, &row, &space);
                 }
@@ -3842,26 +4388,32 @@ impl App {
         }
     }
 
-    /// Which link an item in the panel is. None for the line under Home.
-    fn quick_target(&self, item: HTREEITEM) -> Option<Target> {
+    /// What an item of the tree is. None for the lines.
+    fn target_of(&self, item: HTREEITEM) -> Option<Target> {
         if item == 0 {
             return None;
         }
-        match tree_item(self.quick, item).1 {
+        if tree_next(self.tree, TVGN_PARENT, item) != 0 {
+            return Some(Target::Tree(item));
+        }
+        match tree_item(self.tree, item).1 {
             HOME_LINK => Some(Target::Home),
-            LINE_LINK => None,
+            LINE_LINK | TREE_LINE => None,
+            THIS_PC_ROOT | LINUX_ROOT => Some(Target::Tree(item)),
+            param if param <= CLOUD_LINK => Some(Target::Cloud((CLOUD_LINK - param) as usize)),
             index => Some(Target::Quick(index as usize)),
         }
     }
 
-    /// Draws the line under Home, like the one between the panel and the tree.
+    /// Draws one of the lines between the parts of the tree.
     fn paint_line(&self, draw: &NMTVCUSTOMDRAW) {
         let row = draw.nmcd.rc;
         let y = (row.top + row.bottom) / 2;
+        let left = -unsafe { GetScrollPos(self.tree, SB_HORZ) };
         let line = RECT {
-            left: self.px(8.0),
+            left: left + self.px(8.0),
             top: y,
-            right: self.split() - self.px(8.0),
+            right: left + self.split() - self.px(8.0),
             bottom: y + self.px(1.0).max(1),
         };
         unsafe {
@@ -3870,22 +4422,28 @@ impl App {
         }
     }
 
-    /// Whether the panel shouldn't select an item because it is the line under Home. The arrow
+    /// Whether an item shouldn't be selected because it is one of the lines. The arrow
     /// keys go over it to the item on its other side.
     fn passes_line(&self, change: &NMTREEVIEWW) -> bool {
-        if change.itemNew.lParam != LINE_LINK {
+        let line = change.itemNew;
+        if !matches!(line.lParam, LINE_LINK | TREE_LINE) {
             return false;
         }
         if change.action == TVC_BYKEYBOARD {
-            let up = change.itemOld.lParam != HOME_LINK;
-            let way = if up { TVGN_PREVIOUS } else { TVGN_NEXT };
-            let item = tree_next(self.quick, way, change.itemNew.hItem);
-            self.select_item(self.quick, item);
+            let top = |item| tree_item_rect(self.tree, item, false).map_or(0, |row| row.top);
+            let up = top(change.itemOld.hItem) > top(line.hItem);
+            let way = if up {
+                TVGN_PREVIOUSVISIBLE
+            } else {
+                TVGN_NEXTVISIBLE
+            };
+            let item = tree_next(self.tree, way, line.hItem);
+            self.select_item(item);
         }
         true
     }
 
-    /// The item of the tree, or of the Quick access panel, under a point on the screen, or 0.
+    /// The item of the tree under a point on the screen, or 0.
     fn tree_item_at(&self, tree: HWND, point: POINT) -> HTREEITEM {
         let mut hit = TVHITTESTINFO {
             pt: point,
@@ -3898,26 +4456,45 @@ impl App {
 
     /// Goes to a link's folder.
     fn open_quick_link(&self, index: usize) {
-        let Some(link) = self.quick_links.borrow().get(index).cloned() else {
-            return;
-        };
-        if self.options.get().link_in_tree {
-            self.go_to(&link.path);
-        } else {
-            // Leaves the tree as it is, with nothing selected.
-            self.record_history(&link.path);
-            self.quiet_select.set(true);
-            self.select_tree_item(0);
-            self.quiet_select.set(false);
-            if !recycle::same_path(&self.current.borrow(), &link.path) || self.searching() {
-                self.show_folder(link.path);
-            }
-            self.update_buttons();
+        let link = self.quick_links.borrow().get(index).cloned();
+        if let Some(link) = link {
+            self.open_from_panel(link.path);
         }
-        self.select_quick_link();
     }
 
-    /// What the menu for a target can do with Quick access. Nothing while the panel is off,
+    /// Goes to the folder of OneDrive or the like.
+    fn open_cloud(&self, index: usize) {
+        let path = self.clouds.borrow().get(index).map(|c| c.path.clone());
+        if let Some(path) = path {
+            self.go_in_panel(&path);
+        }
+    }
+
+    /// Goes to a folder that has a link in the tree or on the Home page.
+    fn open_from_panel(&self, path: PathBuf) {
+        if !self.options.get().quick_access {
+            // It has no link to select.
+            self.go_to(&path);
+            return;
+        }
+        // Leaves the tree as it is, with nothing selected in it but the link.
+        self.record_history(&path);
+        if self.selected_tree_item() != 0 {
+            self.select_item(0);
+        }
+        if !recycle::same_path(&self.current.borrow(), &path) || self.searching() {
+            self.show_folder(path.clone());
+        }
+        self.update_buttons();
+        self.select_quick_link();
+        if self.options.get().link_in_tree {
+            self.show_beside_link(&path);
+            // It may not have been in the tree yet.
+            self.select_quick_link();
+        }
+    }
+
+    /// What the menu for a target can do with Quick access. Nothing while the links aren't shown,
     /// except on the Home page, as what it did couldn't be seen.
     fn pin_choice(&self, target: Target) -> Option<PinChoice> {
         if !self.options.get().quick_access && !self.at_home() {
@@ -3925,6 +4502,7 @@ impl App {
         }
         let items = match target {
             Target::Home => return None,
+            Target::Cloud(_) => vec![(self.target_path(target)?, true)],
             // Nor can "This PC" and Linux be pinned.
             Target::Tree(_) => vec![(self.target_path(target)?, true)],
             Target::Item(_) if self.archived_selected() => return None,
@@ -4413,10 +4991,16 @@ impl App {
             self.read_quick_links();
         }
         // Without its link to show where we are, the tree has to.
-        if options.link_in_tree || !options.quick_access {
+        if !options.quick_access {
             self.select_shown_folder();
         }
         self.select_quick_link();
+        let on_link = matches!(self.target_of(self.caret()), Some(Target::Quick(_)));
+        if options.link_in_tree && !old.link_in_tree && on_link {
+            let current = self.current.borrow().clone();
+            self.show_beside_link(&current);
+            self.select_quick_link();
+        }
         self.set_clicks();
         let (was, now) = (old.explorer, options.explorer);
         self.pictures.set_icons_only(now.icons_only, options.share);
@@ -4426,7 +5010,6 @@ impl App {
                 self.size_rows();
                 self.show_view();
             });
-            // The Quick access panel is as tall as its rows.
             self.layout();
             let selected = self.selected_tree_item();
             if selected != 0 {
@@ -4435,7 +5018,7 @@ impl App {
         }
         if old.navigation_pane != options.navigation_pane {
             let focus = unsafe { GetFocus() };
-            if !options.navigation_pane && [self.tree, self.quick].contains(&focus) {
+            if !options.navigation_pane && focus == self.tree {
                 // Don't leave the keyboard in a pane that is about to be hidden.
                 unsafe { SetFocus(self.list) };
             }
@@ -4448,6 +5031,10 @@ impl App {
         // Days picked in a calendar that is gone couldn't be seen or changed.
         if !options.calendar && self.filters.borrow_mut().clear_days() {
             self.apply_filters();
+        }
+        self.watch_tree_states();
+        if was.cloud_states != now.cloud_states {
+            self.rows_changed();
         }
         if was.status_bar != now.status_bar {
             self.layout();
@@ -4490,6 +5077,14 @@ impl App {
                 item = tree_next(self.tree, TVGN_NEXT, item);
             }
         }
+        let mut item = tree_next(self.tree, TVGN_ROOT, 0);
+        while item != 0 {
+            if let Some(Target::Cloud(_)) = self.target_of(item) {
+                self.reread_branches(item);
+            }
+            item = tree_next(self.tree, TVGN_NEXT, item);
+        }
+        self.select_quick_link();
         let current = self.current.borrow().clone();
         // Home shows all of Windows' recent files, as Explorer's does.
         let shown = !current.as_os_str().is_empty() && !self.at_home();
@@ -4648,7 +5243,7 @@ impl App {
             self.reload_branch(item);
             return;
         }
-        let path = tree_item_path(self.tree, item);
+        let path = self.item_path(item);
         if let Ok(folders) = self.read_folder(&path, true) {
             self.sync_item(item, &path, &folders);
             child = tree_next(self.tree, TVGN_CHILD, item);
@@ -4803,7 +5398,7 @@ impl App {
         if self.at_home() {
             return;
         }
-        let Some(by) = self.columns().at(index) else {
+        let Some(by) = self.columns().at(index).filter(|by| by.can_sort()) else {
             return;
         };
         let (current, ascending) = self.sort.get();
@@ -4872,7 +5467,7 @@ impl App {
             send(header, HDM_GETITEMW, index, &mut item as *mut _ as isize);
             item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN | HDF_SPLITBUTTON);
             // The recent files can't be sorted or filtered.
-            if !home {
+            if !home && column.can_sort() {
                 item.fmt |= HDF_SPLITBUTTON;
             }
             if column == by && !home {
@@ -5081,21 +5676,31 @@ impl App {
         }
     }
 
-    /// The icon of a file in the folder being shown that has its own (a program's icon,
-    /// say), read from the file the first time its row is drawn.
-    fn file_icon(&self, name: &str) -> Option<i32> {
-        // -1 remembers a file whose icon couldn't be read, so it isn't tried on every draw.
+    /// The icon of an item in the folder being shown that has its own (a program's icon, or one
+    /// picked for a folder), read from the disk the first time its row is drawn.
+    fn own_icon(&self, entry: &Entry, kind: &Kind) -> Option<i32> {
+        let name = &entry.name;
+        // Reading the icon of a file that is online only would download the file.
+        let may_have = if entry.is_real_folder() {
+            fs_model::may_have_own_icon(entry.attributes)
+        } else {
+            kind.own_icons && !fs_model::is_online_only(entry.attributes)
+        };
+        if !may_have {
+            return None;
+        }
+        // -1 remembers an item whose icon couldn't be read, so it isn't tried on every draw.
         if let Some(&icon) = self.file_icons.borrow().get(name) {
             return (icon >= 0).then_some(icon);
         }
-        let path = wide_path(&self.current.borrow().join(name));
-        let info = shell_info(&path, 0, 0);
-        let icon = if info.iIcon > 0 {
-            self.row_icon(info.iIcon)
+        let path = self.current.borrow().join(name);
+        let found = if entry.is_dir {
+            own_folder_icon(&path, entry.attributes)
         } else {
-            -1
+            Some(shell_info(&wide_path(&path), 0, 0).iIcon).filter(|&icon| icon > 0)
         };
-        self.file_icons.borrow_mut().insert(name.to_owned(), icon);
+        let icon = found.map_or(-1, |icon| self.row_icon(icon));
+        self.file_icons.borrow_mut().insert(name.clone(), icon);
         (icon >= 0).then_some(icon)
     }
 
@@ -5849,10 +6454,8 @@ impl App {
             item.iImage = if self.view.get().picture_size().is_some() {
                 // Drawn by `paint_picture`.
                 0
-            } else if kind.own_icons {
-                self.file_icon(&entry.name).unwrap_or(kind.icon)
             } else {
-                kind.icon
+                self.own_icon(entry, kind).unwrap_or(kind.icon)
             };
         }
         // In the details view this sets items in under their group's heading, by the width of
@@ -5891,6 +6494,11 @@ impl App {
                         write_text(dst, cap, &fs_model::attribute_letters(entry.attributes))
                     }
                     Some(Column::Folder) => write_text(dst, cap, entry.folder()),
+                    // For screen readers. What is seen is drawn by `paint_status`.
+                    Some(Column::Status) => {
+                        let status = self.statuses.get(entry, &self.current.borrow());
+                        write_text(dst, cap, status.map_or("", CloudStatus::text))
+                    }
                     Some(Column::Size) | None => write_text(dst, cap, ""),
                 }
             }
@@ -6025,12 +6633,13 @@ impl App {
     /// The path of a target. "This PC" has none, and Linux none that files can be in.
     fn target_path(&self, target: Target) -> Option<PathBuf> {
         let path = match target {
-            Target::Tree(item) => tree_item_path(self.tree, item),
+            Target::Tree(item) => self.item_path(item),
             Target::Item(index) => {
                 let name = self.entries.borrow().get(index as usize)?.name.clone();
                 self.current.borrow().join(name)
             }
             Target::Quick(index) => self.quick_links.borrow().get(index)?.path.clone(),
+            Target::Cloud(index) => self.clouds.borrow().get(index)?.path.clone(),
             Target::CurrentFolder => self.current.borrow().clone(),
             Target::Home => return None,
         };
@@ -6045,12 +6654,9 @@ impl App {
     fn focused_target(&self) -> Option<Target> {
         let focus = unsafe { GetFocus() };
         if focus == self.tree {
-            let item = self.selected_tree_item();
-            (item != 0).then_some(Target::Tree(item))
+            self.target_of(self.caret())
         } else if focus == self.list {
             Some(self.list_target())
-        } else if focus == self.quick {
-            self.quick_target(tree_next(self.quick, TVGN_CARET, 0))
         } else if focus == self.tiles {
             self.selected_tile()
         } else {
@@ -6172,9 +6778,10 @@ impl App {
     fn can_delete(&self, target: Target) -> bool {
         match target {
             Target::Tree(item) => {
-                // Neither a root nor right under one.
+                // Neither a root nor right under one, except under a cloud.
                 let parent = tree_next(self.tree, TVGN_PARENT, item);
-                parent != 0 && tree_next(self.tree, TVGN_PARENT, parent) != 0
+                parent != 0
+                    && (!self.is_under_line(item) || tree_next(self.tree, TVGN_PARENT, parent) != 0)
             }
             // Not while the recent files are closed, and can't be seen.
             Target::Item(index) => {
@@ -6183,7 +6790,7 @@ impl App {
                     && !self.is_in_archive(index)
                     && !self.archived_selected()
             }
-            Target::Quick(_) | Target::CurrentFolder | Target::Home => false,
+            Target::Quick(_) | Target::Cloud(_) | Target::CurrentFolder | Target::Home => false,
         }
     }
 
@@ -6221,10 +6828,10 @@ impl App {
     /// If something is too big for the Recycle Bin, Windows warns before deleting it for good.
     fn delete(&self, target: Target) {
         let paths = match target {
-            Target::Tree(item) => vec![tree_item_path(self.tree, item)],
+            Target::Tree(item) => vec![self.item_path(item)],
             // A right-click selects the clicked item, so act on the whole selection.
             Target::Item(_) => fs_model::without_nested(self.selected_list_paths()),
-            Target::Quick(_) | Target::CurrentFolder | Target::Home => return,
+            Target::Quick(_) | Target::Cloud(_) | Target::CurrentFolder | Target::Home => return,
         };
         if paths.is_empty() {
             return;
@@ -6242,9 +6849,14 @@ impl App {
             // The folder went from the tree: move up to its parent and re-read that.
             let parent = tree_next(self.tree, TVGN_PARENT, item);
             let shown_is_gone = self.current.borrow().starts_with(&paths[0]);
-            if self.selected_tree_item() == item || shown_is_gone {
+            if !self.is_under_line(item) {
+                if shown_is_gone {
+                    self.go_in_panel(&self.item_path(parent));
+                }
+            } else if self.selected_tree_item() == item || shown_is_gone {
                 self.select_tree_item(parent);
-            } else {
+            }
+            for item in self.find_items(&paths[0]) {
                 send(self.tree, TVM_DELETEITEM, 0, item);
             }
             self.refresh();
@@ -6429,7 +7041,7 @@ impl App {
                 SetFocus(self.list);
                 SendMessageW(self.list, LVM_EDITLABELW, index as usize, 0);
             },
-            Target::Quick(_) | Target::CurrentFolder | Target::Home => {}
+            Target::Quick(_) | Target::Cloud(_) | Target::CurrentFolder | Target::Home => {}
         }
     }
 
@@ -6487,21 +7099,32 @@ impl App {
 
     /// Finds a folder's item in the tree, without opening any branches.
     fn find_tree_item(&self, path: &Path) -> HTREEITEM {
-        let (mut item, names) = self.tree_start(path);
-        for name in names {
-            if item == 0 {
-                return 0;
-            }
-            item = self.find_child(item, &name);
+        self.find_under(self.tree_start(path))
+    }
+
+    /// Finds the item that names lead to from another, without opening any branches, or 0.
+    fn find_under(&self, (item, names): (HTREEITEM, Vec<String>)) -> HTREEITEM {
+        names.iter().fold(item, |item, name| match item {
+            0 => 0,
+            _ => self.find_child(item, name),
+        })
+    }
+
+    /// Every item a folder has, without opening any branches. One in a cloud can have two: in the
+    /// tree, under its drive, and in the cloud's branch, under Home.
+    fn find_items(&self, path: &Path) -> Vec<HTREEITEM> {
+        let mut items = vec![self.find_tree_item(path)];
+        if let Some((_, item, names)) = self.panel_start(path) {
+            items.push(self.find_under((item, names)));
         }
-        item
+        items.retain(|&item| item != 0);
+        items
     }
 
     /// Brings both panes up to date after `from` was renamed to `to`.
     fn after_rename(&self, from: &Path, to: &Path) {
         // Rename the folder in the tree, if it's there, and keep its siblings in order.
-        let item = self.find_tree_item(from);
-        if item != 0 {
+        for item in self.find_items(from) {
             let mut text = wide(
                 &to.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -6512,12 +7135,11 @@ impl App {
             tv.hItem = item;
             tv.pszText = text.as_mut_ptr();
             send(self.tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
-            send(
-                self.tree,
-                TVM_SORTCHILDREN,
-                0,
-                tree_next(self.tree, TVGN_PARENT, item),
-            );
+            // Not the clouds, or what else is beside them.
+            let parent = tree_next(self.tree, TVGN_PARENT, item);
+            if parent != 0 {
+                send(self.tree, TVM_SORTCHILDREN, 0, parent);
+            }
         }
         // Paths that ran through the renamed folder now run through its new name.
         for list in [&self.back, &self.forward] {
@@ -6580,7 +7202,7 @@ impl App {
     /// Paths to copy or cut: the selected list items, or a folder in the tree.
     fn paths_for_clipboard(&self, target: Target) -> Vec<PathBuf> {
         match target {
-            Target::Tree(item) if self.can_delete(target) => vec![tree_item_path(self.tree, item)],
+            Target::Tree(item) if self.can_delete(target) => vec![self.item_path(item)],
             Target::Item(_) if self.can_delete(target) => self.selected_list_paths(),
             _ => Vec::new(),
         }
@@ -6618,16 +7240,15 @@ impl App {
     fn set_cut(&self, paths: Vec<PathBuf>) {
         let old = std::mem::replace(&mut *self.cut.borrow_mut(), paths);
         for path in &old {
-            let item = self.find_tree_item(path);
-            if item != 0 {
-                let hidden = tree_item(self.tree, item).1 != 0;
+            for item in self.find_items(path) {
+                // A cloud's own lParam says something else.
+                let hidden = tree_item(self.tree, item).1 > 0;
                 tree_set_faded(self.tree, item, hidden);
             }
         }
         let new = self.cut.borrow().clone();
         for path in &new {
-            let item = self.find_tree_item(path);
-            if item != 0 {
+            for item in self.find_items(path) {
                 tree_set_faded(self.tree, item, true);
             }
         }
@@ -6780,14 +7401,13 @@ impl App {
     /// text instead.
     fn select_all(&self) {
         let focus = unsafe { GetFocus() };
-        if [self.tree, self.list, self.quick, self.tiles, self.main].contains(&focus) {
+        if [self.tree, self.list, self.tiles, self.main].contains(&focus) {
             self.mark_selected(usize::MAX, true);
             unsafe { SetFocus(self.list) };
         } else if !focus.is_null() {
             let parent = unsafe { GetParent(focus) };
             if [self.address, self.search_box].contains(&focus)
-                || parent == self.tree
-                || parent == self.list
+                || [self.tree, self.list].contains(&parent)
             {
                 send(focus, EM_SETSEL, 0, -1);
             }
@@ -6850,7 +7470,7 @@ impl App {
     /// Ctrl+C, Ctrl+X and Ctrl+V while the tree or the list has the keyboard.
     fn clipboard_key(&self, key: u8) -> bool {
         let focus = unsafe { GetFocus() };
-        if ![self.tree, self.list, self.quick, self.tiles].contains(&focus) {
+        if ![self.tree, self.list, self.tiles].contains(&focus) {
             return false;
         }
         match key {
@@ -6965,24 +7585,14 @@ impl App {
             self.columns_menu(x, y);
             return;
         }
-        let mut quick_item: HTREEITEM = 0;
+        let mut tree_row: HTREEITEM = 0;
         let target = if control == self.tree {
-            let item = if from_keyboard {
-                self.selected_tree_item()
+            tree_row = if from_keyboard {
+                self.caret()
             } else {
                 self.tree_item_at(self.tree, POINT { x, y })
             };
-            if item == 0 {
-                return;
-            }
-            Target::Tree(item)
-        } else if control == self.quick {
-            quick_item = if from_keyboard {
-                tree_next(self.quick, TVGN_CARET, 0)
-            } else {
-                self.tree_item_at(self.quick, POINT { x, y })
-            };
-            let Some(target) = self.quick_target(quick_item) else {
+            let Some(target) = self.target_of(tree_row) else {
                 return;
             };
             target
@@ -7007,10 +7617,11 @@ impl App {
         if from_keyboard {
             // Put the menu at the item the keyboard is on.
             let rc = match target {
-                Target::Tree(item) => tree_item_rect(self.tree, item, true),
                 Target::Item(index) => Some(self.item_rect(index, LVIR_BOUNDS)),
                 Target::Quick(index) if control == self.tiles => Some(self.tile_rect(index)),
-                Target::Quick(_) | Target::Home => tree_item_rect(self.quick, quick_item, true),
+                Target::Tree(_) | Target::Quick(_) | Target::Cloud(_) | Target::Home => {
+                    tree_item_rect(self.tree, tree_row, true)
+                }
                 Target::CurrentFolder => None,
             };
             let rc = rc.unwrap_or_default();
@@ -7022,14 +7633,14 @@ impl App {
         }
 
         // In the tree, show which item the menu is for without moving the selection.
-        if let Target::Tree(item) = target {
-            send(self.tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, item);
-        }
-        if quick_item != 0 {
+        if tree_row != 0 {
             let highlight = TVGN_DROPHILITE as usize;
-            send(self.quick, TVM_SELECTITEM, highlight, quick_item);
+            send(self.tree, TVM_SELECTITEM, highlight, tree_row);
         }
         let pin_choice = self.pin_choice(target);
+        let cloud_items = self.cloud_items(target);
+        let attributes: Vec<u32> = cloud_items.iter().map(|&(_, a)| a).collect();
+        let (always_kept, can_free_up) = fs_model::cloud_choices(&attributes);
         let is_folder = self.folder_of(target).is_some();
         let in_results = self.gathered()
             && matches!(target, Target::Item(_))
@@ -7046,8 +7657,8 @@ impl App {
             let menu = CreatePopupMenu();
             let terminal = (w!("Open in T&erminal"), glyph(w!("\u{E756}")));
             if !matches!(target, Target::CurrentFolder) {
-                // Enter does nothing in the tree, where the selected folder is already open.
-                let text = if matches!(target, Target::Tree(_)) {
+                // Enter does nothing in This PC, where the selected folder is already open.
+                let text = if control == self.tree && self.is_under_line(tree_row) {
                     w!("&Open")
                 } else {
                     w!("&Open\tEnter")
@@ -7093,6 +7704,21 @@ impl App {
                 }
             } else if is_folder {
                 menu_icons.append(menu, MENU_TERMINAL, terminal.0, terminal.1, true);
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            if !cloud_items.is_empty() {
+                let tick = if always_kept { "\u{E73E}" } else { "\u{E930}" };
+                let tick = wide(tick);
+                let text = w!("Always &keep on this device");
+                menu_icons.append(menu, MENU_ALWAYS_KEEP, text, glyph(tick.as_ptr()), true);
+                if always_kept {
+                    // Its icon is the tick, but screen readers are told by this.
+                    CheckMenuItem(menu, MENU_ALWAYS_KEEP as u32, MF_CHECKED);
+                }
+                if can_free_up {
+                    let text = w!("&Free up space");
+                    menu_icons.append(menu, MENU_FREE_UP, text, glyph(w!("\u{E753}")), true);
+                }
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
             if self.can_delete(target) {
@@ -7160,25 +7786,31 @@ impl App {
             DestroyMenu(menu);
             command
         };
-        if let Target::Tree(_) = target {
+        if control == self.tree {
             send(self.tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
-        }
-        if quick_item != 0 {
-            send(self.quick, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
         }
 
         match (command, target) {
+            (MENU_OPEN, Target::Tree(item)) if !self.is_under_line(item) => {
+                self.go_in_panel(&self.item_path(item))
+            }
             (MENU_OPEN, Target::Tree(item)) => self.select_tree_item(item),
             (MENU_OPEN, Target::Item(index)) => self.activate(index),
             (MENU_RUN_AS_ADMIN, _) => self.run_as_admin(target),
             (MENU_LOCATION, Target::Item(index)) => self.open_location(index),
             (MENU_OPEN, Target::Quick(index)) => self.open_quick_link(index),
+            (MENU_OPEN, Target::Cloud(index)) => self.open_cloud(index),
             (MENU_OPEN, Target::Home) => self.go_home(),
             (MENU_PIN, _) => {
                 if let Some(choice) = pin_choice {
                     self.change_pins(choice);
                 }
             }
+            (MENU_ALWAYS_KEEP, _) if always_kept => {
+                self.keep_on_device(cloud_items, Keep::AsNeeded)
+            }
+            (MENU_ALWAYS_KEEP, _) => self.keep_on_device(cloud_items, Keep::Always),
+            (MENU_FREE_UP, _) => self.keep_on_device(cloud_items, Keep::Online),
             (MENU_NEW_WINDOW, _) => self.open_in_new_window(target),
             (MENU_TERMINAL, _) => self.open_in_terminal(target),
             (MENU_PROPERTIES, _) => self.show_properties(target),
@@ -7334,21 +7966,18 @@ impl App {
         }
         let icon = match target {
             Target::Item(index) => {
-                let (name, kind) = {
-                    let entries = self.entries.borrow();
-                    let entry = entries.get(index as usize)?;
-                    (entry.name.clone(), entry.kind as usize)
-                };
-                let (icon, own_icons) = {
-                    let kinds = self.kinds.borrow();
-                    (kinds[kind].icon, kinds[kind].own_icons)
-                };
-                let own = own_icons.then(|| self.file_icon(&name)).flatten();
-                own.unwrap_or(icon)
+                let entry = self.entries.borrow().get(index as usize)?.clone();
+                let kinds = self.kinds.borrow();
+                let kind = &kinds[entry.kind as usize];
+                self.own_icon(&entry, kind).unwrap_or(kind.icon)
             }
             Target::Tree(item) => tree_icon(self.tree, item),
             Target::Quick(index) => {
                 let icon = self.quick_links.borrow().get(index)?.icon;
+                self.row_icon(icon)
+            }
+            Target::Cloud(index) => {
+                let icon = self.clouds.borrow().get(index)?.icon;
                 self.row_icon(icon)
             }
             Target::Home => self.row_icon(home_icon()?),
@@ -7454,7 +8083,10 @@ impl App {
             };
             let item = send(self.tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize);
             if item != 0 && hit.flags & TVHT_ONITEM != 0 {
-                return (Some(tree_item_path(self.tree, item)), (self.tree, item));
+                let folder = self.target_of(item).and_then(|t| self.target_path(t));
+                if folder.is_some() {
+                    return (folder, (self.tree, item));
+                }
             }
             return (None, none);
         }
@@ -7554,13 +8186,7 @@ impl App {
             self.drop_hover.set((item, Some(now)));
         } else if item != 0 && since.is_some() && due(since, 1000) {
             self.drop_hover.set((item, None));
-            let state = send(
-                self.tree,
-                TVM_GETITEMSTATE,
-                item as usize,
-                TVIS_EXPANDED as isize,
-            );
-            if state as u32 & TVIS_EXPANDED == 0 {
+            if !tree_is_open(self.tree, item) {
                 self.drop_image.show(false);
                 send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
                 unsafe { UpdateWindow(self.tree) };
@@ -7715,39 +8341,65 @@ impl App {
                 }
                 Some(0)
             }
-            (ID_QUICK, NM_CUSTOMDRAW) => {
+            (ID_TREE, TVN_ITEMEXPANDEDW) => {
+                self.rows_changed();
+                Some(0)
+            }
+            (ID_TREE, TVN_DELETEITEMW) => {
+                let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
+                if nm.itemOld.hItem == self.marked_item.get() {
+                    self.marked_item.set(0);
+                }
+                Some(0)
+            }
+            (ID_TREE, NM_CUSTOMDRAW) => {
                 let draw = unsafe { &*(hdr as *const NMTVCUSTOMDRAW) };
                 Some(match draw.nmcd.dwDrawStage {
                     CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as isize,
-                    CDDS_ITEMPREPAINT if draw.nmcd.lItemlParam == LINE_LINK => {
+                    CDDS_ITEMPREPAINT if matches!(draw.nmcd.lItemlParam, LINE_LINK | TREE_LINE) => {
                         self.paint_line(draw);
                         CDRF_SKIPDEFAULT as isize
                     }
-                    // Home has no pin.
-                    CDDS_ITEMPREPAINT if draw.nmcd.lItemlParam == HOME_LINK => 0,
                     CDDS_ITEMPREPAINT => CDRF_NOTIFYPOSTPAINT as isize,
                     CDDS_ITEMPOSTPAINT => {
-                        let index = draw.nmcd.lItemlParam as usize;
-                        let links = self.quick_links.borrow();
-                        if links.get(index).is_some_and(|link| link.pinned) {
-                            self.paint_pin(draw);
-                        }
+                        self.paint_badge(draw);
+                        self.paint_pin(draw);
                         0
                     }
                     _ => 0,
                 })
             }
-            // One click opens a link. It is posted, for when the panel is done with the click.
-            (ID_QUICK, NM_CLICK | NM_RETURN) => {
+            // One click opens a link. It is posted, for when the tree is done with the click. What
+            // is in This PC opens as it is selected.
+            (ID_TREE, NM_CLICK | NM_RETURN) => {
                 let item = if code == NM_RETURN {
-                    tree_next(self.quick, TVGN_CARET, 0)
+                    self.caret()
                 } else {
-                    let mut point = POINT { x: 0, y: 0 };
-                    unsafe { GetCursorPos(&mut point) };
-                    self.tree_item_at(self.quick, point)
+                    let mut hit: TVHITTESTINFO = unsafe { std::mem::zeroed() };
+                    unsafe {
+                        GetCursorPos(&mut hit.pt);
+                        ScreenToClient(self.tree, &mut hit.pt);
+                    }
+                    let item = send(self.tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize);
+                    if hit.flags & TVHT_ONITEMBUTTON != 0 {
+                        // It only opens or closes the branch.
+                        return Some(0);
+                    }
+                    item
                 };
-                let link = match self.quick_target(item) {
+                let link = match self.target_of(item) {
                     Some(Target::Quick(index)) => Some(index),
+                    Some(Target::Cloud(index)) => Some((CLOUD_LINK - index as isize) as usize),
+                    Some(Target::Tree(item)) if self.is_under_line(item) => {
+                        // Being selected already, the folder being searched has to be gone back
+                        // to here.
+                        if code == NM_CLICK && self.searching() && item == self.caret() {
+                            let close = CMD_CLOSE_SEARCH as usize;
+                            unsafe { PostMessageW(self.main, WM_COMMAND, close, 0) };
+                        }
+                        return (code == NM_CLICK).then_some(0);
+                    }
+                    Some(Target::Tree(_)) => Some(BRANCH_LINK as usize),
                     Some(_) => Some(HOME_LINK as usize),
                     None => None,
                 };
@@ -7757,21 +8409,10 @@ impl App {
                 // For Enter, 1 stops the beep.
                 Some((code == NM_RETURN) as isize)
             }
-            (ID_QUICK, TVN_KEYDOWN) => {
-                match unsafe { (*(hdr as *const NMLVKEYDOWN)).wVKey } {
-                    VK_BACK => self.go_up(),
-                    VK_F5 => {
-                        self.read_quick_links();
-                        self.reload();
-                    }
-                    _ => {}
-                }
-                Some(0)
-            }
             // Highlighting the row under the mouse also gives it a hand cursor, as if it were
             // a link. Explorer keeps the arrow. (A name being edited has its own cursor.)
-            (ID_TREE | ID_QUICK, NM_SETCURSOR) => {
-                if send(self.tree, TVM_GETEDITCONTROL, 0, 0) != 0 {
+            (ID_TREE, NM_SETCURSOR) => {
+                if self.naming_in_tree() {
                     return Some(0);
                 }
                 unsafe { SetCursor(LoadCursorW(null_mut(), IDC_ARROW)) };
@@ -7779,44 +8420,24 @@ impl App {
             }
             // A tree with nothing selected selects its first visible item when it gets the
             // keyboard, which would show that folder. Refuse it: only clicks, keys and the
-            // app itself select. (At the start nothing is shown yet, and it may.)
-            (ID_TREE | ID_QUICK, TVN_SELCHANGINGW) => {
+            // app itself select.
+            (ID_TREE, TVN_SELCHANGINGW) => {
                 let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
-                if from == ID_QUICK && self.passes_line(nm) {
-                    return Some(1);
-                }
                 let unasked = nm.itemOld.hItem == 0
                     && !matches!(nm.action, TVC_BYMOUSE | TVC_BYKEYBOARD)
-                    && !self.selecting.get()
-                    && (from == ID_QUICK || !self.current.borrow().as_os_str().is_empty());
-                Some(unasked as isize)
+                    && !self.selecting.get();
+                Some((unasked || self.passes_line(nm)) as isize)
             }
             (ID_TREE, TVN_SELCHANGEDW) => {
-                if self.quiet_select.get() {
+                let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
+                // What is above This PC only opens with a click or Enter.
+                if self.quiet_select.get() || !self.is_under_line(nm.itemNew.hItem) {
                     return Some(0);
                 }
-                let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
-                let path = tree_item_path(self.tree, nm.itemNew.hItem);
+                let path = self.item_path(nm.itemNew.hItem);
                 self.record_history(&path);
                 self.show_folder(path);
                 self.update_buttons();
-                Some(0)
-            }
-            // A click on the folder being searched, which is already selected, goes back to it.
-            // It is posted, for when the tree is done with the click.
-            (ID_TREE, NM_CLICK) if self.searching() => {
-                let mut hit: TVHITTESTINFO = unsafe { std::mem::zeroed() };
-                unsafe {
-                    GetCursorPos(&mut hit.pt);
-                    ScreenToClient(self.tree, &mut hit.pt);
-                }
-                let item = send(self.tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize);
-                if item != 0
-                    && item == self.selected_tree_item()
-                    && hit.flags & TVHT_ONITEMBUTTON == 0
-                {
-                    unsafe { PostMessageW(self.main, WM_COMMAND, CMD_CLOSE_SEARCH as usize, 0) };
-                }
                 Some(0)
             }
             // What the list says when it has no items.
@@ -7842,23 +8463,23 @@ impl App {
                 let key = unsafe { (*(hdr as *const NMLVKEYDOWN)).wVKey };
                 match key {
                     VK_BACK => self.go_up(),
-                    VK_F5 => self.reload(),
-                    VK_F2 => {
-                        let target = if from == ID_TREE {
-                            Target::Tree(self.selected_tree_item())
-                        } else {
-                            self.list_target()
-                        };
-                        self.start_rename(target);
+                    VK_F5 => {
+                        if from == ID_TREE {
+                            self.read_quick_links();
+                        }
+                        self.reload();
                     }
-                    VK_DELETE => {
-                        let target = if from == ID_TREE {
-                            Target::Tree(self.selected_tree_item())
-                        } else {
-                            self.list_target()
+                    VK_F2 | VK_DELETE => {
+                        let target = match from {
+                            ID_TREE => self.target_of(self.caret()),
+                            _ => Some(self.list_target()),
                         };
-                        if self.can_delete(target) {
-                            self.delete(target);
+                        if let Some(target) = target {
+                            if key == VK_F2 {
+                                self.start_rename(target);
+                            } else if self.can_delete(target) {
+                                self.delete(target);
+                            }
                         }
                     }
                     _ => {}
@@ -7894,6 +8515,7 @@ impl App {
                 }
                 let pictures = view.picture_size().is_some();
                 let colors = self.options.get().explorer.color;
+                let statuses = view == View::Details && self.columns().contains(Column::Status);
                 Some(match draw.dwDrawStage {
                     CDDS_PREPAINT if self.groups.in_columns() => {
                         CDRF_NOTIFYPOSTPAINT | if colors { CDRF_NOTIFYITEMDRAW } else { 0 }
@@ -7902,7 +8524,7 @@ impl App {
                         self.paint_column_headings(draw.hdc);
                         CDRF_DODEFAULT
                     }
-                    CDDS_PREPAINT if pictures || colors => CDRF_NOTIFYITEMDRAW,
+                    CDDS_PREPAINT if pictures || colors || statuses => CDRF_NOTIFYITEMDRAW,
                     CDDS_ITEMPREPAINT if matches!(view, View::Tiles | View::Content) => {
                         self.paint_item(draw);
                         CDRF_SKIPDEFAULT
@@ -7914,7 +8536,7 @@ impl App {
                         if let Some(color) = color {
                             list_draw.clrText = color;
                         }
-                        if color.is_some() && view == View::Details {
+                        if statuses || color.is_some() && view == View::Details {
                             CDRF_NOTIFYSUBITEMDRAW
                         } else if pictures {
                             CDRF_NOTIFYPOSTPAINT
@@ -7922,9 +8544,18 @@ impl App {
                             CDRF_DODEFAULT
                         }
                     }
+                    CDDS_SUBITEMPREPAINT
+                        if self.columns().at(list_draw.iSubItem) == Some(Column::Status) =>
+                    {
+                        self.paint_status(draw.hdc, index, &draw.rc);
+                        CDRF_SKIPDEFAULT
+                    }
                     // Only the name has the color, which would go on to the other columns.
                     CDDS_SUBITEMPREPAINT => {
-                        if list_draw.iSubItem != 0 {
+                        let entries = self.entries.borrow();
+                        let entry = entries.get(index as usize);
+                        let colored = entry.is_some_and(|entry| self.name_color(entry).is_some());
+                        if colored && list_draw.iSubItem != 0 {
                             list_draw.clrText = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
                         }
                         CDRF_DODEFAULT
@@ -7988,14 +8619,15 @@ impl App {
             // Renaming in place: Windows shows an edit box over the name.
             (ID_TREE, TVN_BEGINLABELEDITW) => {
                 let nm = unsafe { &*(hdr as *const NMTVDISPINFOW) };
-                // Drives can't be renamed here; returning 1 cancels the edit.
-                Some(!self.can_delete(Target::Tree(nm.item.hItem)) as isize)
+                let target = self.target_of(nm.item.hItem);
+                // Drives and links can't be renamed here; returning 1 cancels the edit.
+                Some(!target.is_some_and(|target| self.can_delete(target)) as isize)
             }
             (ID_TREE, TVN_ENDLABELEDITW) => {
                 let nm = unsafe { &*(hdr as *const NMTVDISPINFOW) };
                 if !nm.item.pszText.is_null() {
                     let typed = unsafe { from_wide_ptr(nm.item.pszText) };
-                    let path = tree_item_path(self.tree, nm.item.hItem);
+                    let path = self.item_path(nm.item.hItem);
                     self.rename(&path, &typed, true);
                 }
                 // The tree's text is updated by `after_rename` if the rename happened.
@@ -8113,7 +8745,9 @@ impl App {
             }
             (ID_TREE, TVN_BEGINDRAGW) => {
                 let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
-                self.begin_drag(Target::Tree(nm.itemNew.hItem));
+                if let Some(target @ Target::Tree(_)) = self.target_of(nm.itemNew.hItem) {
+                    self.begin_drag(target);
+                }
                 Some(0)
             }
             (ID_LIST, LVN_COLUMNCLICK) => {
@@ -8172,7 +8806,33 @@ impl App {
             WM_COLUMNS_DRAGGED => self.columns_dragged(),
             WM_FIT_CONTENT => self.fit_content(),
             WM_PICTURES_READY => self.show_pictures(),
+            WM_CLOUD_STATUS => self.show_statuses(),
+            WM_KEEP_FAILED => unsafe {
+                SetTimer(hwnd, TIMER_KEEP_FAILED, 50, None);
+            },
+            WM_TIMER if wparam == TIMER_CLOUD_CHANGED => self.check_cloud_folder(),
+            // Back from another app, which may have saved a file. That doesn't change its folder,
+            // so `check_cloud_folder` can't tell.
+            WM_ACTIVATEAPP if wparam != 0 && self.in_cloud.get() => self.folder_event(true),
+            WM_TIMER if wparam == TIMER_TREE_STATES => {
+                if unsafe { IsIconic(hwnd) } == 0 {
+                    self.refresh_statuses();
+                }
+            }
+            WM_TIMER if wparam == TIMER_SYNCING => {
+                unsafe { KillTimer(hwnd, TIMER_SYNCING) };
+                self.refresh_statuses();
+            }
             WM_QUICK_OPEN if wparam as isize == HOME_LINK => self.go_home(),
+            WM_QUICK_OPEN if wparam as isize == BRANCH_LINK => {
+                let item = self.caret();
+                if let Some(Target::Tree(item)) = self.target_of(item) {
+                    self.go_in_panel(&self.item_path(item));
+                }
+            }
+            WM_QUICK_OPEN if wparam as isize <= CLOUD_LINK => {
+                self.open_cloud((CLOUD_LINK - wparam as isize) as usize)
+            }
             WM_QUICK_OPEN => self.open_quick_link(wparam),
             WM_QUICK_READ => unsafe {
                 SetTimer(hwnd, TIMER_QUICK_LINKS, 1, None);
@@ -8203,13 +8863,9 @@ impl App {
             }
             WM_PAINT => self.paint(hwnd),
             WM_SETFOCUS => {
-                // To where the folder being shown is highlighted, if that can be seen.
-                let from_link =
-                    self.selected_tree_item() == 0 && tree_next(self.quick, TVGN_CARET, 0) != 0;
-                let pane = match (self.options.get().navigation_pane, from_link) {
-                    (false, _) => self.list,
-                    (true, true) => self.quick,
-                    (true, false) => self.tree,
+                let pane = match self.options.get().navigation_pane {
+                    true => self.tree,
+                    false => self.list,
                 };
                 unsafe { SetFocus(pane) };
             }
@@ -8723,6 +9379,87 @@ fn draw_system_icon(dc: HDC, icon: i32, square: &RECT, faded: bool) {
         let none = CLR_NONE as COLORREF;
         ImageList_DrawEx(icons, icon, dc, x, y, 0, 0, none, window, style);
     }
+}
+
+/// Draws a status at the left of `place`, in one of the sizes of the icon font. With `fill`,
+/// what is under it doesn't show through.
+fn draw_status(dc: HDC, status: CloudStatus, font: HFONT, mut place: RECT, fill: bool) {
+    const BLUE: COLORREF = 0x00D4_7800;
+    const GREEN: COLORREF = 0x0010_7C10;
+    const RED: COLORREF = 0x001C_2BC4;
+    const ORANGE: COLORREF = 0x0010_5DCA;
+    const GREY: COLORREF = 0x0080_8080;
+    let (glyph, color) = match status {
+        CloudStatus::OnlineOnly => (w!("\u{E753}"), BLUE),
+        CloudStatus::Available => (w!("\u{E930}"), GREEN),
+        CloudStatus::AlwaysAvailable => (w!("\u{EC61}"), GREEN),
+        CloudStatus::Syncing => (w!("\u{E895}"), BLUE),
+        CloudStatus::Error => (w!("\u{EB90}"), RED),
+        CloudStatus::Warning => (w!("\u{E7BA}"), ORANGE),
+        CloudStatus::Excluded => (w!("\u{E733}"), GREY),
+    };
+    unsafe {
+        let window = GetSysColor(COLOR_WINDOW);
+        let old_font = SelectObject(dc, font);
+        let old_mode = SetBkMode(dc, TRANSPARENT as i32);
+        let old_color = GetTextColor(dc);
+        if fill {
+            fill_status(dc, status, place);
+        }
+        // In a high contrast theme, the color of the text there.
+        let own_colors = window == 0x00FF_FFFF;
+        SetTextColor(dc, if own_colors { color } else { old_color });
+        let format = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP;
+        // The font's lines are so thin that they come out faint when small. Drawn again, it is as strong as Explorer's. The solid ones needn't be.
+        let solid = matches!(status, CloudStatus::AlwaysAvailable | CloudStatus::Error);
+        for _ in 0..if fill && !solid { 3 } else { 1 } {
+            DrawTextW(dc, glyph, 1, &mut place, format);
+        }
+        SetTextColor(dc, old_color);
+        SetBkMode(dc, old_mode);
+        SelectObject(dc, old_font);
+    }
+}
+
+/// Fills the inside of a status in the background's color. The edges are under its lines.
+fn fill_status(dc: HDC, status: CloudStatus, place: RECT) {
+    let size = place.right - place.left;
+    // In hundredths of the size.
+    let at = |start: i32, part: i32| start + (size * part + 50) / 100;
+    let (x, y) = (|part| at(place.left, part), |part| at(place.top, part));
+    unsafe {
+        let old_brush = SelectObject(dc, GetSysColorBrush(COLOR_WINDOW));
+        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        match status {
+            CloudStatus::OnlineOnly => {
+                Ellipse(dc, x(28), y(18), x(74), y(64));
+                let round = at(0, 38);
+                RoundRect(dc, x(8), y(40), x(94), y(80), round, round);
+            }
+            CloudStatus::Warning => {
+                Ellipse(dc, x(28), y(34), x(74), y(84));
+            }
+            _ => {
+                Ellipse(dc, x(8), y(8), x(94), y(94));
+            }
+        }
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+    }
+}
+
+/// The icon that a folder's desktop.ini gives it, in the system image list. None if it has none,
+/// or if reading that would download it.
+fn own_folder_icon(path: &Path, attributes: u32) -> Option<i32> {
+    if !fs_model::may_have_own_icon(attributes) {
+        return None;
+    }
+    // OneDrive makes all its folders read-only, so this is quicker than asking about each.
+    let settings = cloud::attributes(&path.join("desktop.ini"));
+    if settings == 0 || fs_model::is_online_only(settings) {
+        return None;
+    }
+    Some(shell_info(&wide_path(path), 0, 0).iIcon).filter(|&icon| icon > 0)
 }
 
 /// The icon of Explorer's Home page, in the system image list.
@@ -9636,22 +10373,6 @@ pub fn run() {
             ID_TREE,
             font,
         );
-        let quick = create_child(
-            main,
-            WC_TREEVIEWW,
-            // The links have no buttons, but leaving room for them lines the icons up with
-            // the tree's.
-            TVS_HASBUTTONS
-                | TVS_LINESATROOT
-                | TVS_SHOWSELALWAYS
-                | TVS_FULLROWSELECT
-                | TVS_TRACKSELECT
-                | TVS_DISABLEDRAGDROP
-                | TVS_NOHSCROLL,
-            0,
-            ID_QUICK,
-            font,
-        );
         let list = create_child(
             main,
             WC_LISTVIEWW,
@@ -9682,15 +10403,13 @@ pub fn run() {
         let tiles_ex = (LVS_EX_DOUBLEBUFFER | LVS_EX_HIDELABELS | LVS_EX_INFOTIP) as usize;
         let set_ex = LVM_SETEXTENDEDLISTVIEWSTYLE;
         SendMessageW(tiles, set_ex, tiles_ex, tiles_ex as isize);
-        for tree in [tree, quick] {
-            SetWindowTheme(tree, w!("Explorer"), null());
-            SendMessageW(
-                tree,
-                TVM_SETEXTENDEDSTYLE,
-                TVS_EX_DOUBLEBUFFER as usize,
-                TVS_EX_DOUBLEBUFFER as isize,
-            );
-        }
+        SetWindowTheme(tree, w!("Explorer"), null());
+        SendMessageW(
+            tree,
+            TVM_SETEXTENDEDSTYLE,
+            TVS_EX_DOUBLEBUFFER as usize,
+            TVS_EX_DOUBLEBUFFER as isize,
+        );
         let list_ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP;
         SendMessageW(
             list,
@@ -9711,7 +10430,7 @@ pub fn run() {
             SHGFI_USEFILEATTRIBUTES | SHGFI_OPENICON,
         );
         let options = Options::load();
-        let columns = options.columns.for_search(false);
+        let columns = options.columns.for_page(false, false);
         for (index, column) in columns.by_index().enumerate() {
             let width = options.widths.pixels(column, scale);
             insert_column(list, index, column, width);
@@ -9727,6 +10446,7 @@ pub fn run() {
             fonts: Cell::new(fonts),
             underline: Cell::new(Underline::No),
             crumbs: RefCell::new(Vec::new()),
+            crumbs_icon: Cell::new(None),
             crumb_boxes: RefCell::new(Vec::new()),
             crumbs_hidden: Cell::new(0),
             crumb_hover: Cell::new(None),
@@ -9734,10 +10454,10 @@ pub fn run() {
             editing_address: Cell::new(false),
             address_error: RefCell::new(String::new()),
             quiet_select: Cell::new(false),
+            marked_item: Cell::new(0),
             selecting: Cell::new(false),
             tree,
             list,
-            quick,
             quick_links: RefCell::new(Vec::new()),
             tiles,
             tile_size: Cell::new(0),
@@ -9759,6 +10479,9 @@ pub fn run() {
             view: Cell::new(options::load_view()),
             blank_icons: Cell::new(0),
             pictures: Pictures::new(main),
+            clouds: RefCell::new(Vec::new()),
+            in_cloud: Cell::new(false),
+            statuses: Statuses::new(main),
             name_width: Cell::new(0),
             rename_box: Cell::new(std::mem::zeroed()),
             wheel: Cell::new(0),
@@ -9803,6 +10526,7 @@ pub fn run() {
             menu_pictures: RefCell::new(Vec::new()),
             new_item: RefCell::new(None),
             watches: Cell::new([0; 2]),
+            cloud_change: Cell::new(None),
             update_waiting: Cell::new(false),
             contents_changed: Cell::new(false),
             read_time: Cell::new(Duration::ZERO),
@@ -9814,8 +10538,10 @@ pub fn run() {
                 .set_icons_only(options.explorer.icons_only, options.share);
             app.set_clicks();
             app.size_rows();
-            app.add_this_pc();
+            *app.clouds.borrow_mut() = cloud::clouds();
             app.fill_quick_panel();
+            app.add_this_pc();
+            app.watch_tree_states();
             app.update_buttons();
             app.update_status();
             // The list asks us, item by item, whether to draw it as cut or as a drop target.
@@ -9874,13 +10600,18 @@ pub fn run() {
                 && msg.hwnd == main
                 && matches!(
                     msg.wParam,
-                    TIMER_FOLDER_CHANGED | TIMER_OPTIONS_CHANGED | TIMER_QUICK_LINKS | TIMER_SEARCH
+                    TIMER_FOLDER_CHANGED
+                        | TIMER_OPTIONS_CHANGED
+                        | TIMER_QUICK_LINKS
+                        | TIMER_SEARCH
+                        | TIMER_KEEP_FAILED
                 )
             {
                 APP.with(|cell| match cell.get() {
                     Some(app) if msg.wParam == TIMER_FOLDER_CHANGED => app.update_changed_folder(),
                     Some(app) if msg.wParam == TIMER_SEARCH => app.update_search(),
                     Some(app) if msg.wParam == TIMER_QUICK_LINKS => app.show_quick_links(),
+                    Some(app) if msg.wParam == TIMER_KEEP_FAILED => app.say_keep_failed(),
                     Some(app) => app.load_options(),
                     None => {}
                 });
@@ -9923,7 +10654,7 @@ pub fn run() {
                 let cancelled = APP.with(|cell| {
                     let app = cell.get()?;
                     let focus = GetFocus();
-                    let in_panes = [app.tree, app.list, app.quick, app.tiles].contains(&focus);
+                    let in_panes = [app.tree, app.list, app.tiles].contains(&focus);
                     (in_panes && !app.cut.borrow().is_empty()).then(|| app.cancel_cut())
                 });
                 if cancelled.is_some() {
@@ -9939,7 +10670,7 @@ pub fn run() {
                         key @ (b'Z' | b'Y') if msg.wParam < 0x100 => {
                             // While a name is being edited, they belong to the edit box.
                             let focus = GetFocus();
-                            if ![app.tree, app.list, app.quick, app.tiles, main].contains(&focus) {
+                            if ![app.tree, app.list, app.tiles, main].contains(&focus) {
                                 return None;
                             }
                             if key == b'Z' {

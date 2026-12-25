@@ -10,7 +10,11 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::E_FAIL;
 use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-use windows_sys::core::{GUID, HRESULT, PWSTR};
+use windows_sys::Win32::UI::Shell::{
+    ILFree, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
+    SHGetFileInfoW, SHParseDisplayName,
+};
+use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
 
 pub const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
 
@@ -75,6 +79,29 @@ pub fn check(result: HRESULT) -> Result<(), HRESULT> {
 
 pub fn create(class: &GUID, kind: &GUID) -> Result<Com, HRESULT> {
     get(|out| unsafe { CoCreateInstance(class, null_mut(), CLSCTX_INPROC_SERVER, kind, out) })
+}
+
+/// The name that Windows shows for one of its folders that aren't on the disk, given as
+/// "::{class}", and its icon in the system image list. None if Windows doesn't have it.
+pub fn shell_folder(class: &str) -> Option<(String, i32)> {
+    let mut id_list = null_mut();
+    let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    unsafe {
+        let name = wide(class);
+        SHParseDisplayName(name.as_ptr(), null_mut(), &mut id_list, 0, null_mut());
+        if id_list.is_null() {
+            return None;
+        }
+        let found = SHGetFileInfoW(
+            id_list as PCWSTR,
+            0,
+            &mut info,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_DISPLAYNAME,
+        );
+        ILFree(id_list);
+        (found != 0).then(|| (from_wide(&info.szDisplayName), info.iIcon))
+    }
 }
 
 // ---- Text ----

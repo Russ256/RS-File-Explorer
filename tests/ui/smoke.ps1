@@ -61,23 +61,30 @@ public static class Native {
         return all.ToString();
     }
 
-    static void AddParts(IntPtr window, List<Part> parts) {
+    static IAccessible Accessible(IntPtr window) {
         Guid kind = typeof(IAccessible).GUID;
         IAccessible all;
-        if (AccessibleObjectFromWindow(window, 0xFFFFFFFC, ref kind, out all) != 0) return;
-        for (int child = 1; child <= all.accChildCount; child++) {
-            try {
-                Part part = new Part();
-                part.Name = all.get_accName(child);
-                if (String.IsNullOrEmpty(part.Name)) continue;
-                // The shortcut comes after a tab.
-                string[] texts = part.Name.Split('\t');
-                part.Name = texts[0];
-                part.Shortcut = texts.Length > 1 ? texts[1] : "";
-                all.accLocation(out part.Left, out part.Top, out part.Width, out part.Height, child);
-                parts.Add(part);
-            } catch (Exception) { }
-        }
+        return AccessibleObjectFromWindow(window, 0xFFFFFFFC, ref kind, out all) == 0 ? all : null;
+    }
+
+    static void AddParts(IntPtr window, List<Part> parts) {
+        IAccessible all = Accessible(window);
+        if (all == null) return;
+        for (int child = 1; child <= all.accChildCount; child++) AddPart(all, child, parts);
+    }
+
+    static void AddPart(IAccessible all, int child, List<Part> parts) {
+        try {
+            Part part = new Part();
+            part.Name = all.get_accName(child);
+            if (String.IsNullOrEmpty(part.Name)) return;
+            // The shortcut comes after a tab.
+            string[] texts = part.Name.Split('\t');
+            part.Name = texts[0];
+            part.Shortcut = texts.Length > 1 ? texts[1] : "";
+            all.accLocation(out part.Left, out part.Top, out part.Width, out part.Height, child);
+            parts.Add(part);
+        } catch (Exception) { }
     }
 
     static IntPtr List(IntPtr main) {
@@ -116,12 +123,22 @@ public static class Native {
     static extern void SHAddToRecentDocs(uint kind, string path);
     public static void AddRecent(string path) { SHAddToRecentDocs(3, path); }
 
-    // The rows of the tree and of Quick access.
+    // The rows of the navigation pane: Home, the clouds, Quick access, This PC and Linux.
     public static Part[] TreeRows(IntPtr main) {
         List<Part> parts = new List<Part>();
         IntPtr tree = IntPtr.Zero;
-        while ((tree = FindWindowExW(main, tree, "SysTreeView32", null)) != IntPtr.Zero) AddParts(tree, parts);
+        while ((tree = FindWindowExW(main, tree, "SysTreeView32", null)) != IntPtr.Zero)
+            AddTreeParts(tree, Accessible(tree), SendMessageW(tree, 0x110A /* TVM_GETNEXTITEM */, IntPtr.Zero, IntPtr.Zero), parts);
         return parts.ToArray();
+    }
+
+    // An item, those after it and what is in them. The numbers that accessibility has for a
+    // tree's items aren't used again after items are removed, so they can't just be counted.
+    static void AddTreeParts(IntPtr tree, IAccessible all, IntPtr item, List<Part> parts) {
+        for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1 /* TVGN_NEXT */, item)) {
+            AddPart(all, (int)SendMessageW(tree, 0x112B /* TVM_MAPHTREEITEMTOACCID */, item, IntPtr.Zero), parts);
+            AddTreeParts(tree, all, SendMessageW(tree, 0x110A, (IntPtr)4 /* TVGN_CHILD */, item), parts);
+        }
     }
 
     // The rows of the list in the Options dialog.
@@ -245,16 +262,74 @@ public static class Native {
         return new int[] { rect.Left + 246, rect.Top + 51 };
     }
 
-    // The first row of the tree (the lower one) or of Quick access.
-    public static int[] FirstRow(IntPtr main, bool lower) {
-        RECT found = new RECT();
+    // How many trees the window has: the navigation pane is one, so that it scrolls as one.
+    public static int Trees(IntPtr main) {
+        int count = 0;
         IntPtr tree = IntPtr.Zero;
-        while ((tree = FindWindowExW(main, tree, "SysTreeView32", null)) != IntPtr.Zero) {
+        while ((tree = FindWindowExW(main, tree, "SysTreeView32", null)) != IntPtr.Zero) count++;
+        return count;
+    }
+
+    // Scrolls the navigation pane all the way up or down.
+    public static void ScrollTree(IntPtr main, bool down) {
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        SendMessageW(tree, 0x0115 /* WM_VSCROLL */, (IntPtr)(down ? 7 : 6), IntPtr.Zero);
+    }
+
+    // The outermost row of the navigation pane with this name, scrolled into sight.
+    public static int[] RootRow(IntPtr main, string name) {
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        IntPtr item = SendMessageW(tree, 0x110A /* TVM_GETNEXTITEM */, IntPtr.Zero, IntPtr.Zero);
+        for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1 /* TVGN_NEXT */, item)) {
+            List<Part> row = new List<Part>();
+            int id = (int)SendMessageW(tree, 0x112B /* TVM_MAPHTREEITEMTOACCID */, item, IntPtr.Zero);
+            AddPart(Accessible(tree), id, row);
+            if (row.Count == 0 || row[0].Name != name) continue;
+            SendMessageW(tree, 0x1114 /* TVM_ENSUREVISIBLE */, IntPtr.Zero, item);
+            row.Clear();
+            AddPart(Accessible(tree), id, row);
             RECT rect;
             GetWindowRect(tree, out rect);
-            if (found.Bottom == 0 || (rect.Top > found.Top) == lower) found = rect;
+            return new int[] { rect.Left + 60, row[0].Top + row[0].Height / 2 };
         }
-        return new int[] { found.Left + 60, found.Top + 12 };
+        return null;
+    }
+
+    // Whether a row of the navigation pane can be seen.
+    public static bool InSight(IntPtr main, Part row) {
+        RECT rect;
+        GetWindowRect(FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null), out rect);
+        return row.Top >= rect.Top && row.Top + row.Height <= rect.Bottom;
+    }
+
+    // Scrolls a row of the navigation pane into sight, if there is one with this name.
+    public static void ShowRow(IntPtr main, string name) {
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        ShowRow(tree, Accessible(tree), SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
+    }
+
+    // The same for the list in the Options dialog.
+    public static void ShowOption(string name) {
+        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Folder Options");
+        IntPtr page = IntPtr.Zero;
+        while (box != IntPtr.Zero && (page = FindWindowExW(box, page, "#32770", null)) != IntPtr.Zero) {
+            IntPtr list = FindWindowExW(page, IntPtr.Zero, "SysTreeView32", null);
+            if (list != IntPtr.Zero && IsWindowVisible(list))
+                ShowRow(list, Accessible(list), SendMessageW(list, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
+        }
+    }
+
+    static bool ShowRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
+        for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1, item)) {
+            List<Part> row = new List<Part>();
+            AddPart(all, (int)SendMessageW(tree, 0x112B, item, IntPtr.Zero), row);
+            if (row.Count > 0 && string.Equals(row[0].Name, name, StringComparison.OrdinalIgnoreCase)) {
+                SendMessageW(tree, 0x1114, IntPtr.Zero, item);
+                return true;
+            }
+            if (ShowRow(tree, all, SendMessageW(tree, 0x110A, (IntPtr)4, item), name)) return true;
+        }
+        return false;
     }
 
     // A place near the bottom right of the list, where a short folder has nothing.
@@ -264,11 +339,105 @@ public static class Native {
         return new int[] { rect.Right - 150, rect.Bottom - 60 };
     }
 
+    // What screen readers say of a row besides its name: the text of its other columns.
+    public static string Describe(IntPtr main, string name) {
+        Guid kind = typeof(IAccessible).GUID;
+        IAccessible all;
+        if (AccessibleObjectFromWindow(List(main), 0xFFFFFFFC, ref kind, out all) != 0) return null;
+        for (int child = 1; child <= all.accChildCount; child++) {
+            try {
+                if (all.get_accName(child) == name) return all.get_accDescription(child);
+            } catch (Exception) { }
+        }
+        return null;
+    }
+
     // How many groups the list shows, or 0 if it isn't grouped.
     public static int Groups(IntPtr main) {
         IntPtr list = List(main);
         if (SendMessageW(list, 0x1000 + 175, IntPtr.Zero, IntPtr.Zero) == IntPtr.Zero) return 0; // LVM_ISGROUPVIEWENABLED
         return (int)SendMessageW(list, 0x1000 + 152, IntPtr.Zero, IntPtr.Zero); // LVM_GETGROUPCOUNT
+    }
+}
+'@
+
+# Makes a folder that Windows takes for a cloud's, as OneDrive does with its own. No program looks
+# after it, so nothing is ever uploaded or downloaded.
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class PretendCloud {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Registration {
+        public int Size;
+        public string Name, Version;
+        public IntPtr Identity;
+        public int IdentityLength;
+        public IntPtr FileIdentity;
+        public int FileIdentityLength;
+        public Guid Id;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Policies {
+        public int Size;
+        public ushort Hydration, HydrationModifier, Population, PopulationModifier;
+        public int InSync, HardLinks, Management;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Placeholder {
+        public string Name;
+        public long Created, Accessed, Written, Changed;
+        public uint Attributes;
+        public long Length;
+        public IntPtr Identity;
+        public int IdentityLength, Flags, Result;
+        public long Usn;
+    }
+    [DllImport("cldapi.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void CfRegisterSyncRoot(string path, ref Registration registration, ref Policies policies, int flags);
+    [DllImport("cldapi.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void CfUnregisterSyncRoot(string path);
+    [DllImport("cldapi.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void CfCreatePlaceholders(string folder, [In, Out] Placeholder[] items, int count, int flags, out int made);
+    [DllImport("cldapi.dll", PreserveSig = false)]
+    static extern void CfConvertToPlaceholder(IntPtr file, byte[] identity, int length, int flags, IntPtr usn, IntPtr overlapped);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+
+    public static void Register(string folder) {
+        Registration registration = new Registration();
+        registration.Size = Marshal.SizeOf(registration);
+        registration.Name = "Pretend Cloud";
+        registration.Version = "1";
+        registration.Id = new Guid("7f0c3a52-31c5-4f43-8a4e-5b7d1c0f9e21");
+        Policies policies = new Policies();
+        policies.Size = Marshal.SizeOf(policies);
+        policies.Hydration = 2;  // CF_HYDRATION_POLICY_FULL
+        policies.Population = 3; // CF_POPULATION_POLICY_ALWAYS_FULL
+        CfRegisterSyncRoot(folder, ref registration, ref policies, 0);
+    }
+    public static void Unregister(string folder) { CfUnregisterSyncRoot(folder); }
+
+    // A file that is online only.
+    public static void AddOnline(string folder, string name) {
+        IntPtr identity = Marshal.StringToHGlobalUni(name);
+        long now = DateTime.Now.ToFileTime();
+        Placeholder[] items = { new Placeholder {
+            Name = name, Created = now, Accessed = now, Written = now, Changed = now,
+            Attributes = 0x20, Length = 5000, Identity = identity, IdentityLength = 2 * name.Length,
+            Flags = 2 /* CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC */ } };
+        int made;
+        CfCreatePlaceholders(folder, items, 1, 0, out made);
+        Marshal.FreeHGlobal(identity);
+    }
+
+    // Has the cloud take in a file or folder that is there, as if it had been uploaded.
+    public static void TakeIn(string path) {
+        IntPtr file = CreateFileW(path, 0x40000000, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (file == (IntPtr)(-1)) throw new Win32Exception();
+        try {
+            CfConvertToPlaceholder(file, new byte[] { 1 }, 1, 1 /* CF_CONVERT_FLAG_MARK_IN_SYNC */, IntPtr.Zero, IntPtr.Zero);
+        } finally { CloseHandle(file); }
     }
 }
 '@
@@ -344,6 +513,8 @@ function Click-InTree([string] $name, [switch] $Right) {
         Save-Screen 'missing-in-tree'
         throw "$name is not in the tree, only: $([Native]::TreeRows($app.MainWindowHandle).Name -join ', ')"
     }
+    [Native]::ShowRow($app.MainWindowHandle, $name)
+    Start-Sleep -Milliseconds 300
     $row = Find-InTree $name
     Click-At ($row.Left + $row.Width / 2) ($row.Top + $row.Height / 2) -Right:$Right
 }
@@ -483,6 +654,8 @@ function Click-Options([string[]] $names) {
             Save-Screen 'missing-option'
             throw "No $name in Options, only: $([Native]::OptionRows().Name -join ', ')"
         }
+        [Native]::ShowOption($name)
+        Start-Sleep -Milliseconds 200
         $row = [Native]::OptionRows() | Where-Object Name -eq $name
         Click-At ($row.Left + $row.Width / 2) ($row.Top + $row.Height / 2)
     }
@@ -574,7 +747,7 @@ $picture.Dispose()
 
 # The names of files are looked for with their extensions.
 $settings = 'Hidden', 'ShowSuperHidden', 'HideFileExt', 'HideDrivesWithNoMedia', 'IconsOnly',
-    'ShowEncryptCompressedColor', 'UseCompactMode', 'ShowStatusBar'
+    'ShowEncryptCompressedColor', 'UseCompactMode', 'ShowStatusBar', 'NavPaneShowAllCloudStates'
 $before = @{}
 foreach ($name in $settings) { $before[$name] = Get-Setting $name }
 $fullPathBefore = Get-Setting 'FullPath' 'CabinetState'
@@ -589,6 +762,57 @@ Set-Setting 'IconsOnly' 0
 $linuxKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
 $fakeLinux = "$linuxKey\{00000000-0000-0000-0000-0000$('{0:x8}' -f $PID)}"
 $hadLinuxKey = Test-Path $linuxKey
+
+# What a cloud's program puts in the registry to be in Explorer's navigation pane, and for Explorer
+# to show the status of its files.
+$cloud = Join-Path $env:SystemDrive "\OneDrive - rsfe-$PID"
+$cloudClass = '{5b1de9b6-6a0a-4c0e-9d0c-2f6a3c1b7e44}'
+$cloudKey = "HKCU:\Software\Classes\CLSID\$cloudClass"
+$cloudPlace = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\$cloudClass"
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$cloudRoot = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\PretendCloud!$sid!Test"
+function Add-Cloud {
+    New-Item -ItemType Directory "$cloud\Papers\Old" -Force | Out-Null
+    [PretendCloud]::Register($cloud)
+    Set-Content "$cloud\here.txt" 'here'
+    Set-Content "$cloud\Papers\paper.txt" 'paper'
+    # A folder with an icon of its own: a red cross.
+    New-Item -ItemType Directory "$cloud\Shapes" -Force | Out-Null
+    Set-Content "$cloud\Shapes\desktop.ini" "[.ShellClassInfo]`r`nIconResource=%SystemRoot%\system32\shell32.dll,131"
+    foreach ($item in 'here.txt', 'Papers\paper.txt', 'Papers\Old', 'Papers', 'Shapes\desktop.ini', 'Shapes') { [PretendCloud]::TakeIn("$cloud\$item") }
+    attrib +s +h "$cloud\Shapes\desktop.ini"
+    attrib +r "$cloud\Shapes"
+    [PretendCloud]::AddOnline($cloud, 'online.txt')
+    [PretendCloud]::AddOnline($cloud, 'program.exe')
+
+    New-Item "$cloudRoot\UserSyncRoots" -Force | Out-Null
+    Set-ItemProperty "$cloudRoot\UserSyncRoots" $sid $cloud
+    Set-ItemProperty $cloudRoot 'DisplayNameResource' 'Pretend Cloud'
+    Set-ItemProperty $cloudRoot 'IconResource' '%SystemRoot%\system32\imageres.dll,-1043' -Type ExpandString
+    Set-ItemProperty $cloudRoot 'Flags' 34 -Type DWord
+
+    New-Item "$cloudKey\Instance\InitPropertyBag", "$cloudKey\DefaultIcon", "$cloudKey\InProcServer32", "$cloudKey\ShellFolder", $cloudPlace -Force | Out-Null
+    Set-Item $cloudKey 'Pretend Cloud'
+    Set-ItemProperty $cloudKey 'System.IsPinnedToNameSpaceTree' 1 -Type DWord
+    Set-ItemProperty $cloudKey 'SortOrderIndex' 0x42 -Type DWord
+    Set-ItemProperty "$cloudKey\DefaultIcon" '(default)' '%SystemRoot%\system32\imageres.dll,-1043' -Type ExpandString
+    Set-ItemProperty "$cloudKey\InProcServer32" '(default)' '%SystemRoot%\system32\shell32.dll' -Type ExpandString
+    Set-ItemProperty "$cloudKey\Instance" 'CLSID' '{0E5AAE11-A475-4c5b-AB00-C66DE400274E}'
+    Set-ItemProperty "$cloudKey\Instance\InitPropertyBag" 'Attributes' 0x11 -Type DWord
+    Set-ItemProperty "$cloudKey\Instance\InitPropertyBag" 'TargetFolderPath' $cloud -Type ExpandString
+    Set-ItemProperty "$cloudKey\ShellFolder" 'FolderValueFlags' 0x28 -Type DWord
+    Set-ItemProperty "$cloudKey\ShellFolder" 'Attributes' ([BitConverter]::ToInt32([BitConverter]::GetBytes(0xF080004DL), 0)) -Type DWord
+    Set-Item $cloudPlace 'Pretend Cloud'
+}
+function Remove-Cloud {
+    Remove-Item -Recurse $cloudPlace, $cloudKey, $cloudRoot -ErrorAction SilentlyContinue
+    if (Test-Path $cloud) {
+        try { [PretendCloud]::Unregister($cloud) } catch { Write-Host "$_" }
+        Remove-Item -Recurse -Force $cloud -ErrorAction SilentlyContinue
+    }
+}
+function Get-Status([string] $name) { "$([Native]::Describe($app.MainWindowHandle, $name))" }
+function Get-CloudAttributes([string] $name) { [int][System.IO.File]::GetAttributes("$cloud\$name") }
 
 $app = $null
 try {
@@ -764,7 +988,7 @@ try {
     Check-MenuIcons 'a drive'
     Send-Keys '{ESC}'
     foreach ($place in 'This PC', 'Home', 'Quick access') {
-        $x, $y = [Native]::FirstRow($app.MainWindowHandle, $place -eq 'This PC')
+        $x, $y = [Native]::RootRow($app.MainWindowHandle, $(if ($place -eq 'This PC') { $place } else { 'Home' }))
         if ($place -eq 'Quick access') { $y += 64 } # the link under Home and the line
         Click-At $x $y -Right
         Check-MenuIcons $place
@@ -842,6 +1066,165 @@ try {
     Send-Keys '^l'
     Send-Keys "$folder{ENTER}"
     Check 'back from Linux' { Find-Item 'one.txt' }
+
+    # OneDrive, for which another cloud stands in, as it needs an account.
+    Add-Cloud
+    Write-Host "      attributes: $('here.txt', 'online.txt', 'Papers' | ForEach-Object { '{0} 0x{1:x}' -f $_, (Get-CloudAttributes $_) })"
+    # This PC, which may be out of sight in the tree.
+    Send-Keys '%{UP}'
+    Send-Keys '%{UP}'
+    Send-Keys '{F5}'
+    Check 'a cloud is on the left' { Find-InTree 'Pretend Cloud' }
+    Check 'a cloud is between Home and Quick access' {
+        $place = (Find-InTree 'Pretend Cloud').Top
+        # Not "home", which is in the tree too.
+        $homeRow = [Native]::TreeRows($app.MainWindowHandle) | Where-Object Name -ceq 'Home' | Select-Object -First 1
+        $place -gt $homeRow.Top -and $place -lt (Find-InTree 'Desktop').Top
+    }
+    Save-Screen '22-cloud-under-home'
+    Click-InTree 'Pretend Cloud'
+    Check 'the files of a cloud are listed' { (Find-Item 'here.txt') -and (Find-Item 'online.txt') }
+    Check 'an online file is shown as one' { (Get-Status 'online.txt') -like '*Available when online*' }
+    Check 'a downloaded file is shown as one' { (Get-Status 'here.txt') -like '*Available on this device*' }
+    Write-Host "      $('here.txt', 'online.txt', 'program.exe', 'Papers' | ForEach-Object { "[$_] $(Get-Status $_)" })"
+    Save-Screen '22-cloud'
+    # The keyboard is in the navigation pane after the click.
+    Send-Keys '{RIGHT}'
+    Check 'a cloud expands where it is' {
+        $root, $row = (Find-InTree 'Pretend Cloud'), (Find-InTree 'Papers')
+        $row -and $row.Top -gt $root.Top -and $row.Top -lt (Find-InTree 'Videos').Top
+    }
+    Save-Screen '22-cloud-expanded'
+    # The whole navigation pane has one scroll bar, as in Explorer.
+    function Get-HomeRow { [Native]::TreeRows($app.MainWindowHandle) | Where-Object Name -ceq 'Home' | Select-Object -First 1 }
+    Check 'the navigation pane is one' { [Native]::Trees($app.MainWindowHandle) -eq 1 }
+    [Native]::ScrollTree($app.MainWindowHandle, $true)
+    Check 'Home scrolls with the rest' { -not [Native]::InSight($app.MainWindowHandle, (Get-HomeRow)) }
+    Save-Screen '22-scrolled-down'
+    [Native]::ScrollTree($app.MainWindowHandle, $false)
+    Check 'and back' { [Native]::InSight($app.MainWindowHandle, (Get-HomeRow)) }
+    Save-Screen '22-scrolled-up'
+    Set-Content "$cloud\fresh.txt" 'not uploaded yet'
+    Check 'a new file in a cloud appears' { Find-Item 'fresh.txt' }
+    New-Item -ItemType Directory "$cloud\Elsewhere" | Out-Null
+    Check 'a folder made in a cloud by another program appears' { Find-Item 'Elsewhere' }
+    Remove-Item "$cloud\Elsewhere"
+    Check 'a folder deleted from a cloud by another program goes' { -not (Find-Item 'Elsewhere') }
+    Start-Sleep 2
+    Write-Host "      [fresh.txt] $(Get-Status 'fresh.txt')"
+
+    Click-Item 'here.txt' -Right
+    Check-MenuIcons 'a file in a cloud'
+    Click-Menu 'Always keep on this device'
+    Check 'a file is always kept' { (Get-CloudAttributes 'here.txt') -band 0x80000 }
+    Check 'a file that is kept is shown as one' { (Get-Status 'here.txt') -like '*Always available on this device*' }
+    Click-Item 'online.txt' -Right
+    Check 'an online file has no space to free up' {
+        (Find-MenuItem 'Always keep on this device') -and -not (Find-MenuItem 'Free up space')
+    }
+    Send-Keys '{ESC}'
+    Click-Item 'Papers' -Right
+    Click-Menu 'Always keep on this device'
+    Check 'a folder is kept with what is in it' {
+        (Get-CloudAttributes 'Papers') -band (Get-CloudAttributes 'Papers\paper.txt') -band 0x80000
+    }
+    Start-Sleep 1
+    Save-Screen '22-cloud-kept'
+    # The status in the navigation pane, of a folder that has a green one now.
+    function Test-TreeStatus([string] $name) { Test-IconColor (Find-InTree $name) 'G' 28 }
+    # Whether a row's icon, or the status on it, has much red (R) or green (G). In the tree the
+    # icon is before where the row starts.
+    function Test-IconColor($row, [string] $color, [int] $before = 0) {
+        $left = $row.Left - $before
+        $area = New-Object System.Drawing.Bitmap 28, $row.Height
+        $canvas = [System.Drawing.Graphics]::FromImage($area)
+        $canvas.CopyFromScreen($left, $row.Top, 0, 0, $area.Size)
+        $other = if ($color -eq 'G') { 'R' } else { 'G' }
+        $found = 0
+        foreach ($x in 0..($area.Width - 1)) {
+            foreach ($y in 0..($area.Height - 1)) {
+                $dot = $area.GetPixel($x, $y)
+                if ($dot.$color -gt $dot.$other + 90 -and $dot.$color -gt $dot.B + 60) { $found++ }
+            }
+        }
+        $canvas.Dispose()
+        $area.Dispose()
+        return $found -gt 20
+    }
+    [Native]::ShowRow($app.MainWindowHandle, 'Papers')
+    Check 'a folder with an icon of its own has it in the list' { Test-IconColor (Find-Item 'Shapes') 'R' }
+    Check 'and in the tree' { Test-IconColor (Find-InTree 'Shapes') 'R' 28 }
+    Check 'other folders have the usual one' { -not (Test-IconColor (Find-InTree 'Papers') 'R' 28) }
+    Check 'the navigation pane has no statuses at first' { -not (Test-TreeStatus 'Papers') }
+    Pick-Options @('Always show availability status') '22-availability-option'
+    Check 'the option is the one Explorer has' { (Get-Setting 'NavPaneShowAllCloudStates') -eq 1 }
+    Check 'the navigation pane shows statuses' { Test-TreeStatus 'Papers' }
+    Save-Screen '22-cloud-tree-statuses'
+    Set-Setting 'NavPaneShowAllCloudStates' 0
+    Check 'and stops when it is turned off in Explorer' { -not (Test-TreeStatus 'Papers') }
+    Click-Item 'here.txt' -Right
+    Save-Screen '22-cloud-kept-menu'
+    Click-Menu 'Always keep on this device'
+    Check 'a file is no longer always kept' { -not ((Get-CloudAttributes 'here.txt') -band 0x180000) }
+    Click-Item 'here.txt' -Right
+    Click-Menu 'Free up space'
+    Check 'the space of a file is to be freed up' { (Get-CloudAttributes 'here.txt') -band 0x100000 }
+    Check 'nothing was downloaded' { (Get-CloudAttributes 'program.exe') -band 0x400000 }
+
+    Click-Item 'Papers'
+    Send-Keys '{ENTER}'
+    Check 'a folder in a cloud opens' { Find-Item 'paper.txt' }
+    # Under This PC the tree would have opened down to it.
+    Check 'it is shown under the cloud, not under This PC' {
+        @([Native]::TreeRows($app.MainWindowHandle) | Where-Object Name -ceq 'Papers').Count -eq 1
+    }
+    Save-Screen '22-cloud-folder'
+    # The address bar starts with OneDrive, the cloud's name and then its folders.
+    [Native]::ShowRow($app.MainWindowHandle, 'Pretend Cloud')
+    $x, $y = [Native]::DriveArrow($app.MainWindowHandle)
+    Click-At ($x - 40) $y # after the icon
+    Check 'the address bar starts at the cloud' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'OneDrive - rsfe-*' -and (Find-Item 'online.txt')
+    }
+    Save-Screen '22-cloud-address'
+    Send-Keys '%{LEFT}'
+    Check 'back in its folder' { Find-Item 'paper.txt' }
+    Send-Keys '^+n'
+    Send-Keys 'Fresh{ENTER}'
+    Check 'a folder can be made in a cloud' { Test-Path "$cloud\Papers\Fresh" }
+    # By way of the cloud, as a click on the folder that is selected would start naming it.
+    Click-InTree 'Pretend Cloud'
+    Click-InTree 'Papers'
+    Send-Keys '{RIGHT}'
+    Click-InTree 'Fresh'
+    Check 'a folder under a cloud opens with a click' { -not (Find-Item 'Fresh') -and -not (Find-Item 'paper.txt') }
+    Send-Keys '{F2}'
+    Send-Keys 'Renamed{ENTER}'
+    Check 'a folder under a cloud is renamed' { (Test-Path "$cloud\Papers\Renamed") -and (Find-InTree 'Renamed') }
+    Save-Screen '22-cloud-deeper'
+    Send-Keys '{DELETE}'
+    Check 'a folder under a cloud is deleted' { -not (Test-Path "$cloud\Papers\Renamed") -and -not (Find-InTree 'Renamed') }
+    Check 'its parent is shown then' { Find-Item 'paper.txt' }
+    Click-InTree 'Pretend Cloud' -Right
+    Check 'a cloud itself can be opened but not deleted' { (Find-MenuItem 'Open') -and -not (Find-MenuItem 'Delete') }
+    Check-MenuIcons 'a cloud'
+    Send-Keys '{ESC}'
+
+    Send-Keys '^l'
+    Send-Keys "$folder{ENTER}"
+    Check 'back from a cloud' { Find-Item 'one.txt' }
+    Check 'other folders have no Status column' { (Get-Status 'one.txt') -notlike '*vailable*' }
+    Save-Screen '22-after-cloud'
+    Remove-Cloud
+    # This PC, which may be out of sight in the tree.
+    Send-Keys '%{UP}'
+    Send-Keys '%{UP}'
+    Send-Keys '{F5}'
+    Check 'a cloud that was removed goes' { -not (Find-InTree 'Pretend Cloud') }
+    Send-Keys '^l'
+    Send-Keys "$folder{ENTER}"
+    Check 'the folder is back' { Find-Item 'one.txt' }
 
     # The spacing of the menus and their submenus.
     Click-Item 'one.txt' -Right
@@ -1607,7 +1990,7 @@ try {
         Start-Sleep 2
     }
     Remove-Item "$folder\gone.txt"
-    $x, $y = [Native]::FirstRow($app.MainWindowHandle, $false)
+    $x, $y = [Native]::RootRow($app.MainWindowHandle, 'Home')
     Click-At $x $y
     Check 'Home is in the navigation pane' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }
     # The first link is under the line, which can't be picked.
@@ -1826,7 +2209,7 @@ try {
     Send-Keys '{ENTER}'
     Check 'the app remembers to open to This PC' { (Get-ItemProperty $own).StartAtHome -eq 0 }
     Check-Start 'This PC'
-    $x, $y = [Native]::FirstRow($app.MainWindowHandle, $false)
+    $x, $y = [Native]::RootRow($app.MainWindowHandle, 'Home')
     Click-At $x $y -Right
     Click-Menu 'Open in new window'
     Check 'Home opens in a new window all the same' {
@@ -1863,6 +2246,7 @@ try {
         $app.WaitForExit(5000) | Out-Null
     }
     Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
+    Remove-Cloud
     Remove-Item $fakeLinux -ErrorAction SilentlyContinue
     if (-not $hadLinuxKey -and -not (Get-ChildItem $linuxKey -ErrorAction SilentlyContinue)) { Remove-Item $linuxKey -ErrorAction SilentlyContinue }
     foreach ($name in $settings) { Set-Setting $name $before[$name] }
