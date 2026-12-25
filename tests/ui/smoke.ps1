@@ -55,7 +55,19 @@ public static class Native {
     [DllImport("user32.dll")]
     static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint wait, out IntPtr result);
 
-    // Waits until the app has answered a message and then used next to no processor time for a
+    // Windows takes the keyboard from the app for a moment during a file operation, even if it shows
+    // nothing. Keys typed then are lost.
+    static bool BetweenWindows(IntPtr main) {
+        IntPtr front = GetForegroundWindow();
+        if (front == IntPtr.Zero || !IsWindowVisible(front)) return true;
+        if (front != main) return false;
+        GUITHREADINFO info = new GUITHREADINFO();
+        info.Size = Marshal.SizeOf(info);
+        GetGUIThreadInfo(GetWindowThreadProcessId(main, IntPtr.Zero), ref info);
+        return info.Focus == IntPtr.Zero || !IsWindowEnabled(main);
+    }
+
+    // Waits until the app has answered a message, has the keyboard and then used next to no processor time for a
     // while, or for the longest time given. Both are in milliseconds.
     public static void WaitQuiet(IntPtr process, IntPtr main, int quiet, int longest) {
         System.Diagnostics.Stopwatch time = System.Diagnostics.Stopwatch.StartNew();
@@ -68,7 +80,7 @@ public static class Native {
             System.Threading.Thread.Sleep(15);
             QueryProcessCycleTime(process, out now);
             // About a millisecond of work.
-            if (now - last > 3000000) since = time.ElapsedMilliseconds;
+            if (now - last > 3000000 || BetweenWindows(main)) since = time.ElapsedMilliseconds;
             else if (time.ElapsedMilliseconds - since >= quiet) return;
             last = now;
         }
@@ -843,14 +855,14 @@ function Send-Keys([string] $keys) {
     Wait-Quiet
 }
 
-# Undoes the last file operation. Windows takes the keyboard for a moment during one, and what is
-# typed then is lost.
+# Undoes the last file operation, once the keyboard is where that works.
 function Undo-Last {
     $time = [System.Diagnostics.Stopwatch]::StartNew()
+    $state = [Native]::Keyboard($app.MainWindowHandle)
     if (-not (Wait-For { [Native]::TakesShortcuts($app.MainWindowHandle) })) {
         throw "Can't type Ctrl+Z, $([Native]::Keyboard($app.MainWindowHandle))"
     }
-    if ($time.ElapsedMilliseconds -gt 40) { Write-Host "      waited $($time.ElapsedMilliseconds) ms to undo" }
+    if ($time.ElapsedMilliseconds -gt 40) { Write-Host "      waited $($time.ElapsedMilliseconds) ms to undo, $state" }
     Send-Keys '^z'
 }
 
