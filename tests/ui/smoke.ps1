@@ -1070,6 +1070,8 @@ try {
     Send-Keys '^+n'
     Send-Keys 'Fresh{ENTER}'
     Check 'a folder can be made in a cloud' { Test-Path "$cloud\Papers\Fresh" }
+    # By way of the cloud, as a click on the folder that is selected would start naming it.
+    Click-InTree 'Pretend Cloud'
     Click-InTree 'Papers'
     Send-Keys '{RIGHT}'
     Click-InTree 'Fresh'
