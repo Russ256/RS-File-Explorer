@@ -517,6 +517,8 @@ struct App {
     /// Which items in the list are underlined (see `set_clicks`).
     underline: Cell<Underline>,
     crumbs: RefCell<Vec<Crumb>>,
+    /// The icon before them, in the system image list: that of the cloud they start at.
+    crumbs_icon: Cell<Option<i32>>,
     crumb_boxes: RefCell<Vec<CrumbBox>>,
     /// How many of the first crumbs didn't fit and are behind "«".
     crumbs_hidden: Cell<usize>,
@@ -1641,9 +1643,9 @@ impl App {
         unsafe { InvalidateRect(self.main, &rect, 1) };
     }
 
-    /// The address bar's parts for the folder being shown. In OneDrive or the like they start
-    /// there, as in Explorer, and not at the drive.
-    fn build_crumbs(&self) -> Vec<Crumb> {
+    /// Gives the address bar its parts for the folder being shown. In OneDrive or the like they
+    /// start there, with its icon, as in Explorer, and not at the drive.
+    fn set_crumbs(&self) {
         let current = self.current.borrow();
         let clouds = self.clouds.borrow();
         let holding = clouds
@@ -1651,13 +1653,17 @@ impl App {
             .filter_map(|cloud| Some((cloud, fs_model::names_under(&current, &cloud.path)?)))
             // In case one is in another.
             .min_by_key(|(_, names)| names.len());
-        match holding {
+        self.crumbs_icon
+            .set(holding.as_ref().map(|(cloud, _)| cloud.icon));
+        *self.crumbs.borrow_mut() = match holding {
             Some((cloud, names)) => fs_model::cloud_crumbs(&cloud.name, &cloud.path, names)
                 .into_iter()
                 .map(|(label, path)| Crumb { label, path })
                 .collect(),
             None => build_crumbs(&current),
-        }
+        };
+        self.crumb_hover.set(None);
+        self.invalidate_address();
     }
 
     /// Lays out the path's parts left to right, each followed by its arrow. If they don't
@@ -1665,8 +1671,9 @@ impl App {
     fn layout_crumbs(&self, dc: HDC) -> Vec<CrumbBox> {
         let bar = self.address_box();
         let (top, bottom) = (bar.top + 2, bar.bottom - 2);
-        let (left, right) = (bar.left + self.px(4.0), bar.right - self.px(4.0));
         let pad = self.px(6.0);
+        let icon_w = self.crumbs_icon.get().map_or(0, |_| self.icon_size() + pad);
+        let (left, right) = (bar.left + self.px(4.0) + icon_w, bar.right - self.px(4.0));
         let arrow_w = self.px(18.0);
         let crumbs = self.crumbs.borrow();
         let widths: Vec<i32> = crumbs
@@ -1720,6 +1727,15 @@ impl App {
             let old_font = SelectObject(dc, self.fonts.get().text);
             SetBkMode(dc, TRANSPARENT as i32);
             let boxes = self.layout_crumbs(dc);
+            if let Some(icon) = self.crumbs_icon.get() {
+                let icons = self.row_icons.get();
+                let (mut w, mut h) = (0, 0);
+                ImageList_GetIconSize(icons, &mut w, &mut h);
+                let bar = self.address_box();
+                let x = bar.left + self.px(4.0) + self.px(6.0);
+                let y = (bar.top + bar.bottom - h) / 2;
+                ImageList_Draw(icons, self.row_icon(icon), dc, x, y, ILD_TRANSPARENT);
+            }
             let hover_brush = CreateSolidBrush(0x00FF_F3E5); // light blue, as in Explorer
             let pressed_brush = CreateSolidBrush(0x00FF_E8CC);
             let crumbs = self.crumbs.borrow();
@@ -3464,10 +3480,8 @@ impl App {
             self.set_up_page(home);
         }
         self.show_entries(entries, same_folder);
-        *self.crumbs.borrow_mut() = self.build_crumbs();
         *self.address_error.borrow_mut() = error;
-        self.crumb_hover.set(None);
-        self.invalidate_address();
+        self.set_crumbs();
         self.update_title();
         self.select_quick_link();
         if home {
@@ -3984,9 +3998,7 @@ impl App {
             self.fill_quick_panel();
             self.watch_tree_states();
             // The folder being shown may be in one.
-            *self.crumbs.borrow_mut() = self.build_crumbs();
-            self.crumb_hover.set(None);
-            self.invalidate_address();
+            self.set_crumbs();
         }
     }
 
@@ -10330,6 +10342,7 @@ pub fn run() {
             fonts: Cell::new(fonts),
             underline: Cell::new(Underline::No),
             crumbs: RefCell::new(Vec::new()),
+            crumbs_icon: Cell::new(None),
             crumb_boxes: RefCell::new(Vec::new()),
             crumbs_hidden: Cell::new(0),
             crumb_hover: Cell::new(None),
