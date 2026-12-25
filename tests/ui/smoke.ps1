@@ -986,7 +986,9 @@ try {
     # OneDrive, for which another cloud stands in, as it needs an account.
     Add-Cloud
     Write-Host "      attributes: $('here.txt', 'online.txt', 'Papers' | ForEach-Object { '{0} 0x{1:x}' -f $_, (Get-CloudAttributes $_) })"
-    Click-InTree 'This PC'
+    # This PC, which may be out of sight in the tree.
+    Send-Keys '%{UP}'
+    Send-Keys '%{UP}'
     Send-Keys '{F5}'
     Check 'a cloud is in the tree' { Find-InTree 'Pretend Cloud' }
     Check 'a cloud is above This PC' { (Find-InTree 'Pretend Cloud').Top -lt (Find-InTree 'This PC').Top }
@@ -1049,7 +1051,9 @@ try {
     Check 'other folders have no Status column' { (Get-Status 'one.txt') -notlike '*vailable*' }
     Save-Screen '22-after-cloud'
     Remove-Cloud
-    Click-InTree 'This PC'
+    # This PC, which may be out of sight in the tree.
+    Send-Keys '%{UP}'
+    Send-Keys '%{UP}'
     Send-Keys '{F5}'
     Check 'a cloud that was removed goes' { -not (Find-InTree 'Pretend Cloud') }
     Send-Keys '^l'
