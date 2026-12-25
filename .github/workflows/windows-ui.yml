@@ -53,8 +53,21 @@ jobs:
   ui:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.only_docs != 'true' }}
+    # Each machine builds the app and runs some of the parts of the tests, chosen so that all
+    # take about as long. GitHub charges for the minutes of each, rounded up.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: files
+            parts: files,linux,cloud,menus
+          - name: search
+            parts: search,home
+          - name: settings
+            parts: taskbar,settings,clicks
+    name: ui (${{ matrix.name }})
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - name: Build
@@ -62,6 +75,7 @@ jobs:
       # For the tests of Linux in the navigation pane, which are skipped if this fails. WSL 1, as
       # the runner can't start the virtual machine of WSL 2.
       - name: Install a small Linux
+        if: contains(matrix.parts, 'linux')
         continue-on-error: true
         timeout-minutes: 3
         shell: pwsh
@@ -76,10 +90,10 @@ jobs:
           wsl.exe --distribution rsfe-linux -- uname -a
       - name: Drive the app
         shell: powershell
-        run: ./tests/ui/smoke.ps1 -Exe target/release/rs-file-explorer.exe -Shots shots -LogShots
+        run: ./tests/ui/smoke.ps1 -Exe target/release/rs-file-explorer.exe -Shots shots -LogShots -Parts '${{ matrix.parts }}'
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: shots
+          name: shots-${{ matrix.name }}
           path: shots
           retention-days: 7

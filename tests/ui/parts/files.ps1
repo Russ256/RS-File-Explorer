@@ -1,0 +1,176 @@
+# The basics: About, copying, renaming, deleting, New, Open with and the right-click menus.
+Click-Button 'See more'
+Save-Screen 'about-menu'
+Send-Keys 'b'
+$version = (Get-Item $Exe).VersionInfo.ProductVersion
+Check 'About shows the version' {
+    "$([Native]::MessageText('About RS File Explorer'))".EndsWith("Version $version")
+}
+Save-Screen 'about'
+Send-Keys '{ENTER}'
+Check 'About closes' { $null -eq [Native]::MessageText('About RS File Explorer') }
+
+Click-Item 'one.txt'
+Send-Keys '^c'
+Send-Keys '^v'
+Check 'copy and paste' { Test-Path "$folder\one - Copy.txt" }
+
+Click-Item 'two.txt'
+Send-Keys '{F2}'
+Wait-Naming
+Send-Keys '^a'
+Send-Keys 'three.txt{ENTER}'
+Check 'rename' { (Test-Path "$folder\three.txt") -and -not (Test-Path "$folder\two.txt") }
+Send-Keys '^z'
+Check 'undo a rename' { Test-Path "$folder\two.txt" }
+
+# AltGr+E, which types a letter on many keyboards, is Ctrl+Alt+E to Windows.
+Click-Item 'two.txt'
+Send-Keys '{F2}'
+Wait-Naming
+Send-Keys '^%e'
+Send-Keys '^a'
+Send-Keys 'altgr.txt{ENTER}'
+Check 'AltGr+E while renaming is not Ctrl+E' {
+    (Test-Path "$folder\altgr.txt") -and -not (Test-Path "$folder\two.txt")
+}
+Send-Keys '^z'
+Check 'undo that rename' { Test-Path "$folder\two.txt" }
+
+Set-Content "$folder\outside.txt" 'made by another program'
+Check 'a file made elsewhere appears' { Find-Item 'outside.txt' }
+
+Click-Item 'two.txt'
+Send-Keys '{DELETE}'
+if (-not (Wait-For { -not (Test-Path "$folder\two.txt") } 3)) {
+    Save-Screen '2-delete-question'
+    Send-Keys '{ENTER}'
+}
+Check 'delete' { -not (Test-Path "$folder\two.txt") }
+Send-Keys '^z'
+Check 'undo a delete' { Test-Path "$folder\two.txt" }
+
+Click-Item 'Alpha'
+Send-Keys '+{F10}'
+Save-Screen '3-right-click-menu'
+Send-Keys '{ESC}'
+
+Send-Keys '^+2'
+Check 'photos have thumbnails' { Test-Thumbnail }
+Save-Screen '4-large-icons'
+Send-Keys '^+6'
+
+# New, from the toolbar, the keyboard and the right-click menu.
+Click-Button 'New'
+Save-Screen '6-new-menu'
+Click-Menu 'Folder'
+Check 'New makes a folder' { Test-Path "$folder\New folder" }
+Wait-Naming
+Send-Keys 'Made{ENTER}'
+Check 'New lets it be named' { (Test-Path "$folder\Made") -and -not (Test-Path "$folder\New folder") }
+Send-Keys '^z'
+Send-Keys '^z'
+Check 'undo New' { -not (Test-Path "$folder\Made") -and -not (Test-Path "$folder\New folder") }
+Send-Keys '^+n'
+Check 'Ctrl+Shift+N makes a folder' { Test-Path "$folder\New folder" }
+Wait-Naming
+Send-Keys 'Yankee{ENTER}'
+$x, $y = [Native]::EmptySpace($app.MainWindowHandle)
+Click-At $x $y -Right
+Click-Menu 'New'
+Click-Menu 'Text Document'
+Check 'New makes a text document' { Test-Path "$folder\New Text Document.txt" }
+Wait-Naming
+Send-Keys 'written{ENTER}'
+Check 'the document keeps its extension' { Test-Path "$folder\written.txt" }
+
+# Open with. A .log file's submenu is made by the app, a .txt file's by Windows.
+foreach ($name in 'one.txt', 'events.log') {
+    Click-Item $name -Right
+    Click-Menu 'Open with'
+    Check "Open with for $name" { (Find-MenuItem 'Choose another app') -and (Find-MenuItem 'Notepad') }
+    Write-Host "      $([Native]::MenuItems().Name -join ', ')"
+    Save-Screen "7-open-with-$name"
+    Click-Menu 'Notepad'
+    Check "Open with opens $name in Notepad" {
+        Get-Process notepad -ErrorAction SilentlyContinue | Where-Object MainWindowTitle -like "*$name*"
+    }
+    Get-Process notepad -ErrorAction SilentlyContinue |
+        Where-Object MainWindowTitle -like "*$name*" | Stop-Process
+    Focus-App
+}
+Click-Item 'tool.exe' -Right
+Check 'programs have no Open with' {
+    (Find-MenuItem 'Properties') -and -not ([Native]::MenuItems() | Where-Object Name -like 'Open with*')
+}
+Send-Keys '{ESC}'
+
+# Run as administrator. This computer's user is one already, and Windows doesn't ask it.
+Set-Content "$folder\script.bat" '@echo ran> "%~dp0ran.log"'
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$folder\to-script.lnk")
+$shortcut.TargetPath = "$folder\script.bat"
+$shortcut.Save()
+# A shortcut's extension is never shown.
+Check 'the script and its shortcut are listed' { (Find-Item 'script.bat') -and (Find-Item 'to-script') }
+foreach ($name in 'one.txt', 'Alpha') {
+    Click-Item $name -Right
+    Check "$name has no Run as administrator" {
+        (Find-MenuItem 'Properties') -and -not (Find-MenuItem 'Run as administrator')
+    }
+    Send-Keys '{ESC}'
+}
+Click-Item 'tool.exe' -Right
+Check 'a program has Run as administrator' { Find-MenuItem 'Run as administrator' }
+Send-Keys '{ESC}'
+foreach ($name in 'script.bat', 'to-script') {
+    Click-Item $name -Right
+    Save-Screen "7-run-as-administrator-$name"
+    Click-Menu 'Run as administrator'
+    Check "Run as administrator runs $name" { Test-Path "$folder\ran.log" }
+    # The script may still have it open.
+    Wait-For {
+        Remove-Item "$folder\ran.log" -ErrorAction SilentlyContinue
+        -not (Test-Path "$folder\ran.log")
+    } | Out-Null
+    Start-Sleep -Milliseconds 500 # for its window to go
+    Focus-App
+}
+# The steps below count what is in the folder.
+Remove-Item "$folder\script.bat", "$folder\to-script.lnk"
+Check 'the script and its shortcut are gone' { -not (Find-Item 'script.bat') -and -not (Find-Item 'to-script') }
+
+# The icons and shortcuts of the right-click menus.
+foreach ($name in 'one.txt', 'picture.png', 'tool.exe', 'Alpha') {
+    Click-Item $name -Right
+    Check-MenuIcons $name
+    if ($name -eq 'one.txt') {
+        Check 'the menu shows the shortcuts' {
+            $wanted = @{
+                'Open' = 'Enter'; 'Copy as path' = 'Ctrl+Shift+C'; 'Delete' = 'Del'
+                'Rename' = 'F2'; 'Properties' = 'Alt+Enter'
+            }
+            -not ($wanted.Keys | Where-Object { (Find-MenuItem $_).Shortcut -ne $wanted[$_] })
+        }
+    }
+    Send-Keys '{ESC}'
+}
+$x, $y = [Native]::EmptySpace($app.MainWindowHandle)
+Click-At $x $y -Right
+Check-MenuIcons 'empty space'
+Send-Keys '{ESC}'
+Send-Keys '%{UP}'
+Send-Keys '%{UP}'
+Check 'up to This PC' { $app.Refresh(); $app.MainWindowTitle -like 'This PC*' }
+Click-Item ([Native]::Rows($app.MainWindowHandle)[0].Name) -Right
+Check-MenuIcons 'a drive'
+Send-Keys '{ESC}'
+foreach ($place in 'This PC', 'Home', 'Quick access') {
+    $x, $y = [Native]::RootRow($app.MainWindowHandle, $(if ($place -eq 'This PC') { $place } else { 'Home' }))
+    if ($place -eq 'Quick access') { $y += 64 } # the link under Home and the line
+    Click-At $x $y -Right
+    Check-MenuIcons $place
+    Send-Keys '{ESC}'
+}
+Send-Keys '%{LEFT}'
+Send-Keys '%{LEFT}'
+Check 'back in the folder' { Find-Item 'one.txt' }
