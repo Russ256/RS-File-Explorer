@@ -204,6 +204,10 @@ struct Showing {
 impl Drop for Showing {
     fn drop(&mut self) {
         self.image.leave();
+        // Not in a Drop of DropImage: the window's own lasts as long as the app, and would be
+        // released while the thread is ending.
+        unsafe { release(self.image.0) };
+        self.image.0 = null_mut();
     }
 }
 
