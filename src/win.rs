@@ -9386,7 +9386,11 @@ fn draw_status(dc: HDC, status: CloudStatus, font: HFONT, mut place: RECT, fill:
         let own_colors = window == 0x00FF_FFFF;
         SetTextColor(dc, if own_colors { color } else { old_color });
         let format = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP;
-        DrawTextW(dc, glyph, 1, &mut place, format);
+        // The font's lines are so thin that they come out faint when small. Drawn again, it is as strong as Explorer's. The solid ones needn't be.
+        let solid = matches!(status, CloudStatus::AlwaysAvailable | CloudStatus::Error);
+        for _ in 0..if fill && !solid { 3 } else { 1 } {
+            DrawTextW(dc, glyph, 1, &mut place, format);
+        }
         SetTextColor(dc, old_color);
         SetBkMode(dc, old_mode);
         SelectObject(dc, old_font);
