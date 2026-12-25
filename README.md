@@ -4,7 +4,7 @@ A small, fast file explorer for Windows, written in Rust.
 
 The window is split in two:
 
-- **Left:** Home, OneDrive if you use it, and your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. If you have the Windows Subsystem for Linux (WSL), Linux is under that, as in Explorer, with your distributions inside it. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
+- **Left:** Home, OneDrive if you use it, and your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. If you have the Windows Subsystem for Linux (WSL), Linux is under that, as in Explorer, with your distributions inside it. All of it scrolls as one, as in Explorer. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
 - **Right:** the contents of the selected folder, with name, date modified, type and size,
   or whichever columns you pick.
 
@@ -82,7 +82,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
 | Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut |
 | Copy as path | Right-click and pick Copy as path, click ⋯ on the toolbar and pick Copy path, or press Ctrl+Shift+C: puts the full path in quotes on the clipboard, one line per item, as Explorer does |
-| Drag and drop | Drag files and folders onto a folder in the tree or list, into the folder being shown, or to and from Explorer and other apps. As in Explorer, it moves within a drive and copies between drives; hold Ctrl to copy or Shift to move. The drag shows large icons with "Move to" or "Copy to" and the folder name under them. Hovering on a closed tree folder opens it, and dragging near the top or bottom edge scrolls. Undo reverses a drop made here |
+| Drag and drop | Drag files and folders onto a folder in the tree or list, onto OneDrive or a Quick access link, into the folder being shown, or to and from Explorer and other apps. As in Explorer, it moves within a drive and copies between drives; hold Ctrl to copy or Shift to move. The drag shows large icons with "Move to" or "Copy to" and the folder name under them. Hovering on a closed tree folder opens it, and dragging near the top or bottom edge scrolls. Undo reverses a drop made here |
 | Rename | F2, Rename in the right-click menu, or click the name of a selected item; type the new name and press Enter (Esc cancels) |
 | Undo | Ctrl+Z, or Undo in the right-click menu or under ⋯ on the toolbar: reverses the last delete, copy, move, rename or new item, one at a time |
 | Redo | Ctrl+Y, or Redo under ⋯ on the toolbar: does again what was last undone, one at a time, until something new is done |

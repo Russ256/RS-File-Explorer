@@ -123,7 +123,7 @@ public static class Native {
     static extern void SHAddToRecentDocs(uint kind, string path);
     public static void AddRecent(string path) { SHAddToRecentDocs(3, path); }
 
-    // The rows of the tree and of Quick access.
+    // The rows of the navigation pane: Home, the clouds, Quick access, This PC and Linux.
     public static Part[] TreeRows(IntPtr main) {
         List<Part> parts = new List<Part>();
         IntPtr tree = IntPtr.Zero;
@@ -262,16 +262,63 @@ public static class Native {
         return new int[] { rect.Left + 246, rect.Top + 51 };
     }
 
-    // The first row of the tree (the lower one) or of Quick access.
-    public static int[] FirstRow(IntPtr main, bool lower) {
-        RECT found = new RECT();
+    // How many trees the window has: the navigation pane is one, so that it scrolls as one.
+    public static int Trees(IntPtr main) {
+        int count = 0;
         IntPtr tree = IntPtr.Zero;
-        while ((tree = FindWindowExW(main, tree, "SysTreeView32", null)) != IntPtr.Zero) {
+        while ((tree = FindWindowExW(main, tree, "SysTreeView32", null)) != IntPtr.Zero) count++;
+        return count;
+    }
+
+    // Scrolls the navigation pane all the way up or down.
+    public static void ScrollTree(IntPtr main, bool down) {
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        SendMessageW(tree, 0x0115 /* WM_VSCROLL */, (IntPtr)(down ? 7 : 6), IntPtr.Zero);
+    }
+
+    // The outermost row of the navigation pane with this name, scrolled into sight.
+    public static int[] RootRow(IntPtr main, string name) {
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        IntPtr item = SendMessageW(tree, 0x110A /* TVM_GETNEXTITEM */, IntPtr.Zero, IntPtr.Zero);
+        for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1 /* TVGN_NEXT */, item)) {
+            List<Part> row = new List<Part>();
+            int id = (int)SendMessageW(tree, 0x112B /* TVM_MAPHTREEITEMTOACCID */, item, IntPtr.Zero);
+            AddPart(Accessible(tree), id, row);
+            if (row.Count == 0 || row[0].Name != name) continue;
+            SendMessageW(tree, 0x1114 /* TVM_ENSUREVISIBLE */, IntPtr.Zero, item);
+            row.Clear();
+            AddPart(Accessible(tree), id, row);
             RECT rect;
             GetWindowRect(tree, out rect);
-            if (found.Bottom == 0 || (rect.Top > found.Top) == lower) found = rect;
+            return new int[] { rect.Left + 60, row[0].Top + row[0].Height / 2 };
         }
-        return new int[] { found.Left + 60, found.Top + 12 };
+        return null;
+    }
+
+    // Whether a row of the navigation pane can be seen.
+    public static bool InSight(IntPtr main, Part row) {
+        RECT rect;
+        GetWindowRect(FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null), out rect);
+        return row.Top >= rect.Top && row.Top + row.Height <= rect.Bottom;
+    }
+
+    // Scrolls a row of the navigation pane into sight, if there is one with this name.
+    public static void ShowRow(IntPtr main, string name) {
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        ShowRow(tree, Accessible(tree), SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
+    }
+
+    static bool ShowRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
+        for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1, item)) {
+            List<Part> row = new List<Part>();
+            AddPart(all, (int)SendMessageW(tree, 0x112B, item, IntPtr.Zero), row);
+            if (row.Count > 0 && string.Equals(row[0].Name, name, StringComparison.OrdinalIgnoreCase)) {
+                SendMessageW(tree, 0x1114, IntPtr.Zero, item);
+                return true;
+            }
+            if (ShowRow(tree, all, SendMessageW(tree, 0x110A, (IntPtr)4, item), name)) return true;
+        }
+        return false;
     }
 
     // A place near the bottom right of the list, where a short folder has nothing.
@@ -455,6 +502,8 @@ function Click-InTree([string] $name, [switch] $Right) {
         Save-Screen 'missing-in-tree'
         throw "$name is not in the tree, only: $([Native]::TreeRows($app.MainWindowHandle).Name -join ', ')"
     }
+    [Native]::ShowRow($app.MainWindowHandle, $name)
+    Start-Sleep -Milliseconds 300
     $row = Find-InTree $name
     Click-At ($row.Left + $row.Width / 2) ($row.Top + $row.Height / 2) -Right:$Right
 }
@@ -921,7 +970,7 @@ try {
     Check-MenuIcons 'a drive'
     Send-Keys '{ESC}'
     foreach ($place in 'This PC', 'Home', 'Quick access') {
-        $x, $y = [Native]::FirstRow($app.MainWindowHandle, $place -eq 'This PC')
+        $x, $y = [Native]::RootRow($app.MainWindowHandle, $(if ($place -eq 'This PC') { $place } else { 'Home' }))
         if ($place -eq 'Quick access') { $y += 64 } # the link under Home and the line
         Click-At $x $y -Right
         Check-MenuIcons $place
@@ -1021,13 +1070,22 @@ try {
     Check 'a downloaded file is shown as one' { (Get-Status 'here.txt') -like '*Available on this device*' }
     Write-Host "      $('here.txt', 'online.txt', 'program.exe', 'Papers' | ForEach-Object { "[$_] $(Get-Status $_)" })"
     Save-Screen '22-cloud'
-    # The keyboard is in the panel after the click.
+    # The keyboard is in the navigation pane after the click.
     Send-Keys '{RIGHT}'
     Check 'a cloud expands where it is' {
         $root, $row = (Find-InTree 'Pretend Cloud'), (Find-InTree 'Papers')
         $row -and $row.Top -gt $root.Top -and $row.Top -lt (Find-InTree 'Videos').Top
     }
     Save-Screen '22-cloud-expanded'
+    # The whole navigation pane has one scroll bar, as in Explorer.
+    function Get-HomeRow { [Native]::TreeRows($app.MainWindowHandle) | Where-Object Name -ceq 'Home' | Select-Object -First 1 }
+    Check 'the navigation pane is one' { [Native]::Trees($app.MainWindowHandle) -eq 1 }
+    [Native]::ScrollTree($app.MainWindowHandle, $true)
+    Check 'Home scrolls with the rest' { -not [Native]::InSight($app.MainWindowHandle, (Get-HomeRow)) }
+    Save-Screen '22-scrolled-down'
+    [Native]::ScrollTree($app.MainWindowHandle, $false)
+    Check 'and back' { [Native]::InSight($app.MainWindowHandle, (Get-HomeRow)) }
+    Save-Screen '22-scrolled-up'
     Set-Content "$cloud\fresh.txt" 'not uploaded yet'
     Check 'a new file in a cloud appears' { Find-Item 'fresh.txt' }
     Start-Sleep 2
@@ -1867,7 +1925,7 @@ try {
         Start-Sleep 2
     }
     Remove-Item "$folder\gone.txt"
-    $x, $y = [Native]::FirstRow($app.MainWindowHandle, $false)
+    $x, $y = [Native]::RootRow($app.MainWindowHandle, 'Home')
     Click-At $x $y
     Check 'Home is in the navigation pane' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }
     # The first link is under the line, which can't be picked.
@@ -2086,7 +2144,7 @@ try {
     Send-Keys '{ENTER}'
     Check 'the app remembers to open to This PC' { (Get-ItemProperty $own).StartAtHome -eq 0 }
     Check-Start 'This PC'
-    $x, $y = [Native]::FirstRow($app.MainWindowHandle, $false)
+    $x, $y = [Native]::RootRow($app.MainWindowHandle, 'Home')
     Click-At $x $y -Right
     Click-Menu 'Open in new window'
     Check 'Home opens in a new window all the same' {
