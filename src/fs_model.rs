@@ -591,8 +591,9 @@ impl CloudStatus {
         }
     }
 
-    /// What to show until the shell has been asked, or if it has no answer. A file that is on this device has most likely
-    /// been uploaded too. There is no telling for a folder, unless it is set to be kept or not.
+    /// What to show until the shell has been asked, or if it has no answer. A file that is on this
+    /// device has most likely been uploaded too. There is no telling for a folder, unless it is
+    /// set to be kept or not.
     pub fn likely(is_dir: bool, attributes: u32) -> Option<CloudStatus> {
         CloudStatus::from_attributes(attributes)
             .or_else(|| (!is_dir).then_some(CloudStatus::Available))

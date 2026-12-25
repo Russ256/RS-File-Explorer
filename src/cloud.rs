@@ -315,7 +315,16 @@ impl Statuses {
         if is_online_only(entry.attributes) {
             return Some(CloudStatus::OnlineOnly);
         }
-        let path = folder.join(&entry.name);
+        let likely = CloudStatus::likely(entry.is_dir, entry.attributes);
+        self.look(folder.join(&entry.name), likely)
+    }
+
+    /// The same for a folder in the navigation pane, of which nothing else is known.
+    pub fn of_folder(&self, folder: PathBuf) -> Option<CloudStatus> {
+        self.look(folder, None)
+    }
+
+    fn look(&self, path: PathBuf, likely: Option<CloudStatus>) -> Option<CloudStatus> {
         let round = self.round.get();
         let mut known = self.known.borrow_mut();
         let old = known.get(&path).copied();
@@ -324,7 +333,6 @@ impl Statuses {
         {
             return old.status;
         }
-        let likely = CloudStatus::likely(entry.is_dir, entry.attributes);
         let status = old.map_or(likely, |old| old.status);
         known.insert(path.clone(), Known { status, round });
         let mut shared = self.shared.borrow_mut();
@@ -413,7 +421,10 @@ fn look_up(shared: &Shared, window: usize) {
         };
         drop(work);
         let state = state(&request.path).and_then(CloudStatus::from_state);
-        let status = state.or(request.likely);
+        let status = state
+            .or(request.likely)
+            // Those of a folder in the navigation pane weren't known.
+            .or_else(|| CloudStatus::from_attributes(attributes(&request.path)));
         work = shared.work();
         work.done.push(Answer {
             path: request.path,

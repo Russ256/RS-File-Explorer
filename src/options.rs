@@ -34,10 +34,10 @@ const UNDERLINE_POINTED: i32 = 123;
 /// The list of what to open the app to, and what is on it: the first for on.
 const START: i32 = 140;
 const START_CHOICES: [PCWSTR; 2] = [w!("Home"), w!("This PC")];
-const START_HOME_BIT: isize = 16;
+const START_HOME_BIT: isize = 17;
 /// The Privacy group on the General tab: the places of its tick boxes in `Options::ticks`, its
 /// button and its picture, which is Explorer's.
-const PRIVACY_BOXES: [(isize, i32); 2] = [(17, 150), (18, 151)];
+const PRIVACY_BOXES: [(isize, i32); 2] = [(18, 150), (19, 151)];
 const CLEAR: i32 = 152;
 const PRIVACY_PICTURE: i32 = 153;
 const PRIVACY_ICON: PCWSTR = 327 as PCWSTR;
@@ -58,25 +58,25 @@ const ARROW_ICON: PCWSTR = 187 as PCWSTR;
 const CHOICES: [(isize, i32, i32); 3] = [
     (OWN_WINDOW_BIT, OWN_WINDOW, SAME_WINDOW),
     (SINGLE_CLICK_BIT, SINGLE_CLICK, DOUBLE_CLICK),
-    (15, UNDERLINE_AS_BROWSER, UNDERLINE_POINTED),
+    (16, UNDERLINE_AS_BROWSER, UNDERLINE_POINTED),
 ];
-const SHARE_BIT: isize = 12;
-const OWN_WINDOW_BIT: isize = 13;
-const SINGLE_CLICK_BIT: isize = 14;
+const SHARE_BIT: isize = 13;
+const OWN_WINDOW_BIT: isize = 14;
+const SINGLE_CLICK_BIT: isize = 15;
 /// The tick boxes on the Search tab. They are Windows' own settings and not in `Options`, so
 /// their bits come after those of `Options::ticks`.
 const SEARCH_BOXES: [(isize, i32, WindowsSetting); 4] = [
-    (19, NO_INDEX_BOX, NO_INDEX),
-    (20, SYSTEM_FILES_BOX, SYSTEM_FILES),
-    (21, ARCHIVES_BOX, ARCHIVES),
-    (22, FILE_CONTENTS_BOX, FILE_CONTENTS),
+    (20, NO_INDEX_BOX, NO_INDEX),
+    (21, SYSTEM_FILES_BOX, SYSTEM_FILES),
+    (22, ARCHIVES_BOX, ARCHIVES),
+    (23, FILE_CONTENTS_BOX, FILE_CONTENTS),
 ];
 /// Where a dialog has room for a number of ours, which windows-sys doesn't say.
 const DWLP_USER: i32 = 2 * size_of::<isize>() as i32;
 
 /// The list on the View tab, laid out like Advanced settings in Explorer's Folder Options, whose
 /// words the shared ones have. Each has its place in `Options::ticks`, or None for a heading.
-const LISTED: [(Option<isize>, PCWSTR); 15] = [
+const LISTED: [(Option<isize>, PCWSTR); 17] = [
     (None, w!("Files and folders")),
     (
         Some(SHARE_BIT),
@@ -97,13 +97,15 @@ const LISTED: [(Option<isize>, PCWSTR); 15] = [
     ),
     (Some(0), w!("Show hidden files, folders, and drives")),
     (Some(8), w!("Show status bar")),
+    (None, w!("Navigation pane")),
+    (Some(9), w!("Always show availability status")),
     (None, w!("Only in this app")),
     (
-        Some(9),
+        Some(10),
         w!("Show a calendar in the filters of date columns"),
     ),
-    (Some(11), w!("Show a clicked link's folder in the tree too")),
-    (Some(10), w!("Show the Quick access panel")),
+    (Some(12), w!("Show a clicked link's folder in the tree too")),
+    (Some(11), w!("Show the Quick access panel")),
 ];
 
 const KEY: PCWSTR = w!("Software\\RS File Explorer");
@@ -264,8 +266,8 @@ impl Options {
     }
 
     /// What can be picked in the dialog, in the order that `LISTED` counts in.
-    fn ticks(&mut self) -> [&mut bool; 19] {
-        let [a, b, c, d, e, f, g, h, i] = self.explorer.all();
+    fn ticks(&mut self) -> [&mut bool; 20] {
+        let [a, b, c, d, e, f, g, h, i, j] = self.explorer.all();
         let own = [
             &mut self.calendar,
             &mut self.quick_access,
@@ -278,8 +280,8 @@ impl Options {
             &mut self.privacy.recent,
             &mut self.privacy.frequent,
         ];
-        let [j, k, l, m, n, o, p, q, r, s] = own;
-        [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s]
+        let [k, l, m, n, o, p, q, r, s, t] = own;
+        [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t]
     }
 }
 
@@ -337,6 +339,8 @@ pub struct ExplorerSettings {
     /// Show the folder's whole path in the title bar.
     pub full_path: bool,
     pub status_bar: bool,
+    /// Show in the navigation pane too whether folders in OneDrive are on this device.
+    pub cloud_states: bool,
 }
 
 impl ExplorerSettings {
@@ -363,7 +367,7 @@ impl ExplorerSettings {
     }
 
     /// In the order of `EXPLORER_SETTINGS`.
-    fn all(&mut self) -> [&mut bool; 9] {
+    fn all(&mut self) -> [&mut bool; 10] {
         [
             &mut self.show_hidden,
             &mut self.hide_protected,
@@ -374,6 +378,7 @@ impl ExplorerSettings {
             &mut self.compact,
             &mut self.full_path,
             &mut self.status_bar,
+            &mut self.cloud_states,
         ]
     }
 
@@ -522,7 +527,7 @@ const fn setting(
 }
 
 /// In the order of `ExplorerSettings::all`.
-const EXPLORER_SETTINGS: [WindowsSetting; 9] = [
+const EXPLORER_SETTINGS: [WindowsSetting; 10] = [
     setting(ADVANCED, w!("Hidden"), (1, 2), false),
     setting(ADVANCED, w!("ShowSuperHidden"), (0, 1), true),
     setting(ADVANCED, w!("HideFileExt"), (1, 0), true),
@@ -532,6 +537,7 @@ const EXPLORER_SETTINGS: [WindowsSetting; 9] = [
     setting(ADVANCED, w!("UseCompactMode"), (1, 0), false),
     setting(CABINET, w!("FullPath"), (1, 0), false),
     setting(ADVANCED, w!("ShowStatusBar"), (1, 0), true),
+    setting(ADVANCED, w!("NavPaneShowAllCloudStates"), (1, 0), false),
 ];
 
 // The search settings are also on the Search tab of Explorer's Folder Options, and some on its

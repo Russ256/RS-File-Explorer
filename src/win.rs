@@ -105,6 +105,9 @@ const TIMER_SYNCING: usize = 8;
 const TIMER_CLOUD_CHANGED: usize = 9;
 /// How often that is done, in ms.
 const CLOUD_CHANGED_EVERY: u32 = 1000;
+/// Looks again at the statuses in the navigation pane.
+const TIMER_TREE_STATES: usize = 10;
+const TREE_STATES_EVERY: u32 = 10_000;
 /// How long to wait after a change before updating, in ms, so a burst (many files being
 /// copied in, say) is one update. Folders that are slow to read are left longer.
 const FOLDER_CHANGED_DELAY: u32 = 250;
@@ -125,6 +128,8 @@ const SPLITTER_WIDTH: f32 = 7.0;
 /// kept for one, at 100% scaling.
 const PIN_SIZE: f32 = 10.0;
 const PIN_SPACE: f32 = 17.0;
+/// The same for a status there.
+const STATUS_SPACE: f32 = 22.0;
 /// The blue-grey of Explorer's pins.
 const PIN_COLOR: COLORREF = 0x00A6_A095;
 
@@ -3481,6 +3486,7 @@ impl App {
         self.file_icons.borrow_mut().clear();
         self.pictures.clear();
         self.statuses.leave();
+        self.redraw_statuses();
 
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
@@ -3651,9 +3657,40 @@ impl App {
     /// Has the statuses in the Status column looked up again. The cloud's program tells the shell
     /// of changes to them, as it does Explorer.
     fn refresh_statuses(&self) {
-        if self.in_cloud.get() {
+        if self.in_cloud.get() || self.shows_tree_states() {
             self.statuses.expire();
-            unsafe { InvalidateRect(self.list, null(), 0) };
+            self.redraw_statuses();
+        }
+    }
+
+    fn redraw_statuses(&self) {
+        unsafe {
+            if self.in_cloud.get() {
+                InvalidateRect(self.list, null(), 0);
+            }
+            if self.shows_tree_states() {
+                InvalidateRect(self.tree, null(), 0);
+            }
+        }
+    }
+
+    /// Whether the navigation pane has the statuses of OneDrive's folders too.
+    fn shows_tree_states(&self) -> bool {
+        let options = self.options.get();
+        options.explorer.cloud_states
+            && options.navigation_pane
+            && self.clouds.borrow().iter().any(|cloud| cloud.on_demand)
+    }
+
+    /// Looks at them again now and then while they are shown, as nothing tells when OneDrive
+    /// starts to upload or download something.
+    fn watch_tree_states(&self) {
+        unsafe {
+            if self.shows_tree_states() {
+                SetTimer(self.main, TIMER_TREE_STATES, TREE_STATES_EVERY, None);
+            } else {
+                KillTimer(self.main, TIMER_TREE_STATES);
+            }
         }
     }
 
@@ -3661,7 +3698,7 @@ impl App {
     fn show_statuses(&self) {
         let (changed, syncing) = self.statuses.collect();
         if changed {
-            unsafe { InvalidateRect(self.list, null(), 0) };
+            self.redraw_statuses();
         }
         if syncing {
             unsafe { SetTimer(self.main, TIMER_SYNCING, 3000, None) };
@@ -3670,16 +3707,22 @@ impl App {
 
     /// Draws an item's status in the Status column, as the icons Explorer has for it.
     fn paint_status(&self, dc: HDC, index: i32, cell: &RECT) {
-        const BLUE: COLORREF = 0x00D4_7800;
-        const GREEN: COLORREF = 0x0010_7C10;
-        const RED: COLORREF = 0x001C_2BC4;
-        const ORANGE: COLORREF = 0x0010_5DCA;
-        const GREY: COLORREF = 0x0080_8080;
         let status = {
             let entries = self.entries.borrow();
             let entry = entries.get(index as usize);
             entry.and_then(|entry| self.statuses.get(entry, &self.current.borrow()))
         };
+        let left = cell.left + self.px(ITEM_PAD);
+        self.draw_status(dc, status, RECT { left, ..*cell });
+    }
+
+    /// Draws a status at the left of `place`.
+    fn draw_status(&self, dc: HDC, status: Option<CloudStatus>, mut place: RECT) {
+        const BLUE: COLORREF = 0x00D4_7800;
+        const GREEN: COLORREF = 0x0010_7C10;
+        const RED: COLORREF = 0x001C_2BC4;
+        const ORANGE: COLORREF = 0x0010_5DCA;
+        const GREY: COLORREF = 0x0080_8080;
         let (glyph, color) = match status {
             None => return,
             Some(CloudStatus::OnlineOnly) => (w!("\u{E753}"), BLUE),
@@ -3689,10 +3732,6 @@ impl App {
             Some(CloudStatus::Error) => (w!("\u{EB90}"), RED),
             Some(CloudStatus::Warning) => (w!("\u{E7BA}"), ORANGE),
             Some(CloudStatus::Excluded) => (w!("\u{E733}"), GREY),
-        };
-        let mut place = RECT {
-            left: cell.left + self.px(ITEM_PAD),
-            ..*cell
         };
         unsafe {
             // In a high contrast theme, the color of the text there.
@@ -3943,6 +3982,7 @@ impl App {
             // Has them put in anew, and not only the links.
             self.remove_roots(|param| matches!(param, HOME_LINK) || is_cloud(param));
             self.fill_quick_panel();
+            self.watch_tree_states();
             // The folder being shown may be in one.
             *self.crumbs.borrow_mut() = self.build_crumbs();
             self.crumb_hover.set(None);
@@ -4232,11 +4272,34 @@ impl App {
         self.select_quick_link();
     }
 
-    /// Draws the pin at the right-hand end of a link, as Explorer does, once the tree has
-    /// drawn the rest of the row.
-    fn paint_pin(&self, draw: &NMTVCUSTOMDRAW) {
+    /// The status to show for an item of the tree. None if it isn't in OneDrive or the like, or
+    /// the options say not to.
+    fn tree_status(&self, item: HTREEITEM) -> Option<CloudStatus> {
+        if !self.shows_tree_states() {
+            return None;
+        }
+        let path = self.target_path(self.target_of(item)?)?;
+        cloud::holding(&self.clouds.borrow(), &path)?;
+        self.statuses.of_folder(path)
+    }
+
+    /// Draws what is at the right-hand end of a row of the tree, once the tree has drawn the
+    /// rest: the pin of a pinned link, and before it the status of a folder in OneDrive.
+    fn paint_row_end(&self, draw: &NMTVCUSTOMDRAW) {
         let dc = draw.nmcd.hdc;
         let item = draw.nmcd.dwItemSpec as HTREEITEM;
+        let pinned = match self.target_of(item) {
+            Some(Target::Quick(index)) => {
+                (self.quick_links.borrow().get(index)).is_some_and(|link| link.pinned)
+            }
+            _ => false,
+        };
+        let status = self.tree_status(item);
+        let pin_space = if pinned { self.px(PIN_SPACE) } else { 0 };
+        let status_space = status.map_or(0, |_| self.px(STATUS_SPACE));
+        if pin_space + status_space == 0 {
+            return;
+        }
         let mut client: RECT = unsafe { std::mem::zeroed() };
         // Where the row ends when not scrolled sideways, as that moves what is drawn.
         let scrolled = unsafe {
@@ -4249,13 +4312,13 @@ impl App {
             ..draw.nmcd.rc
         };
         let mut space = RECT {
-            left: row.right - self.px(PIN_SPACE),
+            left: row.right - pin_space - status_space,
             ..row
         };
         let name_end = tree_item_rect(self.tree, item, true).map_or(0, |name| name.right);
         unsafe {
             if name_end > space.left {
-                // Too long a name runs under the pin: draw the row's background over its end.
+                // Too long a name runs under them: draw the row's background over its end.
                 FillRect(dc, &space, GetSysColorBrush(COLOR_WINDOW));
                 let on = |state| draw.nmcd.uItemState & state != 0;
                 let state = match (on(CDIS_SELECTED), on(CDIS_HOT)) {
@@ -4272,6 +4335,13 @@ impl App {
                 if theme != 0 {
                     CloseThemeData(theme);
                 }
+            }
+            if status.is_some() {
+                self.draw_status(dc, status, space);
+                space.left += status_space;
+            }
+            if !pinned {
+                return;
             }
             let old_font = SelectObject(dc, self.fonts.get().pin);
             let old_color = SetTextColor(dc, PIN_COLOR);
@@ -4930,6 +5000,10 @@ impl App {
         // Days picked in a calendar that is gone couldn't be seen or changed.
         if !options.calendar && self.filters.borrow_mut().clear_days() {
             self.apply_filters();
+        }
+        self.watch_tree_states();
+        if was.cloud_states != now.cloud_states {
+            self.rows_changed();
         }
         if was.status_bar != now.status_bar {
             self.layout();
@@ -8255,17 +8329,9 @@ impl App {
                         self.paint_line(draw);
                         CDRF_SKIPDEFAULT as isize
                     }
-                    // Only links have pins. (The lParams of folders are 0 or 1.)
-                    CDDS_ITEMPREPAINT if draw.nmcd.lItemlParam < 0 => 0,
                     CDDS_ITEMPREPAINT => CDRF_NOTIFYPOSTPAINT as isize,
                     CDDS_ITEMPOSTPAINT => {
-                        let item = draw.nmcd.dwItemSpec as HTREEITEM;
-                        if let Some(Target::Quick(index)) = self.target_of(item)
-                            && (self.quick_links.borrow().get(index))
-                                .is_some_and(|link| link.pinned)
-                        {
-                            self.paint_pin(draw);
-                        }
+                        self.paint_row_end(draw);
                         0
                     }
                     _ => 0,
@@ -8713,6 +8779,11 @@ impl App {
             // Back from another app, which may have saved a file. That doesn't change its folder,
             // so `check_cloud_folder` can't tell.
             WM_ACTIVATEAPP if wparam != 0 && self.in_cloud.get() => self.folder_event(true),
+            WM_TIMER if wparam == TIMER_TREE_STATES => {
+                if unsafe { IsIconic(hwnd) } == 0 {
+                    self.refresh_statuses();
+                }
+            }
             WM_TIMER if wparam == TIMER_SYNCING => {
                 unsafe { KillTimer(hwnd, TIMER_SYNCING) };
                 self.refresh_statuses();
@@ -10353,6 +10424,7 @@ pub fn run() {
             *app.clouds.borrow_mut() = cloud::clouds();
             app.fill_quick_panel();
             app.add_this_pc();
+            app.watch_tree_states();
             app.update_buttons();
             app.update_status();
             // The list asks us, item by item, whether to draw it as cut or as a drop target.

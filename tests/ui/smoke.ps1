@@ -308,6 +308,17 @@ public static class Native {
         ShowRow(tree, Accessible(tree), SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
     }
 
+    // The same for the list in the Options dialog.
+    public static void ShowOption(string name) {
+        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Folder Options");
+        IntPtr page = IntPtr.Zero;
+        while (box != IntPtr.Zero && (page = FindWindowExW(box, page, "#32770", null)) != IntPtr.Zero) {
+            IntPtr list = FindWindowExW(page, IntPtr.Zero, "SysTreeView32", null);
+            if (list != IntPtr.Zero && IsWindowVisible(list))
+                ShowRow(list, Accessible(list), SendMessageW(list, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
+        }
+    }
+
     static bool ShowRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
         for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1, item)) {
             List<Part> row = new List<Part>();
@@ -643,6 +654,8 @@ function Click-Options([string[]] $names) {
             Save-Screen 'missing-option'
             throw "No $name in Options, only: $([Native]::OptionRows().Name -join ', ')"
         }
+        [Native]::ShowOption($name)
+        Start-Sleep -Milliseconds 200
         $row = [Native]::OptionRows() | Where-Object Name -eq $name
         Click-At ($row.Left + $row.Width / 2) ($row.Top + $row.Height / 2)
     }
@@ -734,7 +747,7 @@ $picture.Dispose()
 
 # The names of files are looked for with their extensions.
 $settings = 'Hidden', 'ShowSuperHidden', 'HideFileExt', 'HideDrivesWithNoMedia', 'IconsOnly',
-    'ShowEncryptCompressedColor', 'UseCompactMode', 'ShowStatusBar'
+    'ShowEncryptCompressedColor', 'UseCompactMode', 'ShowStatusBar', 'NavPaneShowAllCloudStates'
 $before = @{}
 foreach ($name in $settings) { $before[$name] = Get-Setting $name }
 $fullPathBefore = Get-Setting 'FullPath' 'CabinetState'
@@ -1112,6 +1125,32 @@ try {
     }
     Start-Sleep 1
     Save-Screen '22-cloud-kept'
+    # The status in the navigation pane, of a folder that has a green one now.
+    function Test-TreeStatus([string] $name) {
+        $row, $item = (Find-InTree $name), (Find-Item 'here.txt')
+        $left = $row.Left + $row.Width
+        $area = New-Object System.Drawing.Bitmap ($item.Left - 10 - $left), $row.Height
+        $canvas = [System.Drawing.Graphics]::FromImage($area)
+        $canvas.CopyFromScreen($left, $row.Top, 0, 0, $area.Size)
+        $green = 0
+        foreach ($x in 0..($area.Width - 1)) {
+            foreach ($y in 0..($area.Height - 1)) {
+                $dot = $area.GetPixel($x, $y)
+                if ($dot.G -gt $dot.R + 60 -and $dot.G -gt $dot.B + 60) { $green++ }
+            }
+        }
+        $canvas.Dispose()
+        $area.Dispose()
+        return $green -gt 20
+    }
+    [Native]::ShowRow($app.MainWindowHandle, 'Papers')
+    Check 'the navigation pane has no statuses at first' { -not (Test-TreeStatus 'Papers') }
+    Pick-Options @('Always show availability status') '22-availability-option'
+    Check 'the option is the one Explorer has' { (Get-Setting 'NavPaneShowAllCloudStates') -eq 1 }
+    Check 'the navigation pane shows statuses' { Test-TreeStatus 'Papers' }
+    Save-Screen '22-cloud-tree-statuses'
+    Set-Setting 'NavPaneShowAllCloudStates' 0
+    Check 'and stops when it is turned off in Explorer' { -not (Test-TreeStatus 'Papers') }
     Click-Item 'here.txt' -Right
     Save-Screen '22-cloud-kept-menu'
     Click-Menu 'Always keep on this device'
