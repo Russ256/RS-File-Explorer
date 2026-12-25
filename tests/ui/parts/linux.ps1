@@ -21,7 +21,7 @@ if (-not $why) {
     Send-Keys '^+n'
     Wait-Naming
     Send-Keys 'made here{ENTER}'
-    Check 'a folder can be made in Linux' { Test-Path "$realLinux\home\made here" }
+    Check 'a folder can be made in Linux' { (Find-Item 'made here') -and (Test-Path "$realLinux\home\made here") }
     Send-Keys '^l'
     Send-Keys '/etc{ENTER}'
     Check 'a path typed as in Linux works' { Find-Item 'passwd' }

@@ -20,9 +20,10 @@ Send-Keys '{F2}'
 Wait-Naming
 Send-Keys '^a'
 Send-Keys 'three.txt{ENTER}'
-Check 'rename' { (Test-Path "$folder\three.txt") -and -not (Test-Path "$folder\two.txt") }
+# The list changes when the app is done, a little after the disk. Keys are lost until then.
+Check 'rename' { (Find-Item 'three.txt') -and (Test-Path "$folder\three.txt") -and -not (Test-Path "$folder\two.txt") }
 Send-Keys '^z'
-Check 'undo a rename' { Test-Path "$folder\two.txt" }
+Check 'undo a rename' { (Find-Item 'two.txt') -and (Test-Path "$folder\two.txt") }
 
 # AltGr+E, which types a letter on many keyboards, is Ctrl+Alt+E to Windows.
 Click-Item 'two.txt'
@@ -32,10 +33,10 @@ Send-Keys '^%e'
 Send-Keys '^a'
 Send-Keys 'altgr.txt{ENTER}'
 Check 'AltGr+E while renaming is not Ctrl+E' {
-    (Test-Path "$folder\altgr.txt") -and -not (Test-Path "$folder\two.txt")
+    (Find-Item 'altgr.txt') -and (Test-Path "$folder\altgr.txt") -and -not (Test-Path "$folder\two.txt")
 }
 Send-Keys '^z'
-Check 'undo that rename' { Test-Path "$folder\two.txt" }
+Check 'undo that rename' { (Find-Item 'two.txt') -and (Test-Path "$folder\two.txt") }
 
 Set-Content "$folder\outside.txt" 'made by another program'
 Check 'a file made elsewhere appears' { Find-Item 'outside.txt' }
@@ -46,9 +47,9 @@ if (-not (Wait-For { -not (Test-Path "$folder\two.txt") } 3)) {
     Save-Screen '2-delete-question'
     Send-Keys '{ENTER}'
 }
-Check 'delete' { -not (Test-Path "$folder\two.txt") }
+Check 'delete' { -not (Find-Item 'two.txt') -and -not (Test-Path "$folder\two.txt") }
 Send-Keys '^z'
-Check 'undo a delete' { Test-Path "$folder\two.txt" }
+Check 'undo a delete' { (Find-Item 'two.txt') -and (Test-Path "$folder\two.txt") }
 
 Click-Item 'Alpha'
 Send-Keys '+{F10}'
@@ -67,10 +68,11 @@ Click-Menu 'Folder'
 Check 'New makes a folder' { Test-Path "$folder\New folder" }
 Wait-Naming
 Send-Keys 'Made{ENTER}'
-Check 'New lets it be named' { (Test-Path "$folder\Made") -and -not (Test-Path "$folder\New folder") }
+Check 'New lets it be named' { (Find-Item 'Made') -and (Test-Path "$folder\Made") -and -not (Test-Path "$folder\New folder") }
 Send-Keys '^z'
+Wait-For { Find-Item 'New folder' } | Out-Null
 Send-Keys '^z'
-Check 'undo New' { -not (Test-Path "$folder\Made") -and -not (Test-Path "$folder\New folder") }
+Check 'undo New' { -not (Find-Item 'New folder') -and -not (Test-Path "$folder\Made") -and -not (Test-Path "$folder\New folder") }
 Send-Keys '^+n'
 Check 'Ctrl+Shift+N makes a folder' { Test-Path "$folder\New folder" }
 Wait-Naming

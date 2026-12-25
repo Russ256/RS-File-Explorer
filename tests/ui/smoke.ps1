@@ -92,6 +92,14 @@ public static class Native {
         return IsWindowVisible(SendMessageW(List(main), 0x1018 /* LVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero));
     }
 
+    // Whether a name was typed in the list or the tree and the renaming hasn't finished. The box
+    // for it is there until then, but may be hidden.
+    public static bool Renaming(IntPtr main) {
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        return SendMessageW(List(main), 0x1018, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero
+            || SendMessageW(tree, 0x110F /* TVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero;
+    }
+
     // The text of a message box, or null if none with this title is open.
     public static string MessageText(string title) {
         IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", title);
@@ -529,7 +537,7 @@ function Wait-For([scriptblock] $condition, [int] $seconds = 8) {
     $waited = $false
     do {
         if (& $condition) {
-            if ($waited) { Wait-Quiet }
+            if ($waited) { Wait-Quiet 200 }
             return $true
         }
         $waited = $true
@@ -783,6 +791,8 @@ function Get-ExplorerNames {
 
 function Send-Keys([string] $keys) {
     [System.Windows.Forms.SendKeys]::SendWait($keys)
+    # The keys that come next would be lost while Windows is still renaming.
+    if ($keys -like '*{ENTER}') { Wait-For { -not [Native]::Renaming($app.MainWindowHandle) } | Out-Null }
     Wait-Quiet
 }
 
