@@ -1010,7 +1010,9 @@ try {
     Check 'a cloud is on the left' { Find-InTree 'Pretend Cloud' }
     Check 'a cloud is between Home and Quick access' {
         $place = (Find-InTree 'Pretend Cloud').Top
-        $place -gt (Find-InTree 'Home').Top -and $place -lt (Find-InTree 'Desktop').Top
+        # Not "home", which is in the tree too.
+        $homeRow = [Native]::TreeRows($app.MainWindowHandle) | Where-Object Name -ceq 'Home' | Select-Object -First 1
+        $place -gt $homeRow.Top -and $place -lt (Find-InTree 'Desktop').Top
     }
     Save-Screen '22-cloud-under-home'
     Click-InTree 'Pretend Cloud'

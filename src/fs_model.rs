@@ -591,7 +591,7 @@ impl CloudStatus {
         }
     }
 
-    /// What to show until the shell has been asked. A file that is on this device has most likely
+    /// What to show until the shell has been asked, or if it has no answer. A file that is on this device has most likely
     /// been uploaded too. There is no telling for a folder, unless it is set to be kept or not.
     pub fn likely(is_dir: bool, attributes: u32) -> Option<CloudStatus> {
         CloudStatus::from_attributes(attributes)
@@ -616,8 +616,18 @@ impl CloudStatus {
 /// are always kept on this device already, and whether there may be space to free up.
 pub fn cloud_choices(attributes: &[u32]) -> (bool, bool) {
     let all_kept = attributes.iter().all(|a| a & PINNED != 0);
-    let any_here = attributes.iter().any(|a| a & UNPINNED == 0);
+    // One to be kept can be waiting to be downloaded, which this calls off.
+    let any_here =
+        (attributes.iter()).any(|&a| a & UNPINNED == 0 && (!is_online_only(a) || a & PINNED != 0));
     (all_kept, any_here)
+}
+
+/// Whether a folder is where Windows shows the files of a phone that is linked to this computer,
+/// `C:\Users\<user>\CrossDevice\<phone>`. Windows adds that to Explorer as if it were a cloud, but
+/// it stays empty until the phone allows access, which only Explorer asks for.
+pub fn is_phone_folder(path: &str) -> bool {
+    let above = path.trim_end_matches('\\').rsplit('\\').nth(1);
+    above.is_some_and(|name| name.eq_ignore_ascii_case("CrossDevice"))
 }
 
 /// The names that lead from `folder` to `path`, if it is that folder or in it. Upper and lower
@@ -2767,6 +2777,15 @@ mod tests {
     }
 
     #[test]
+    fn phones_are_not_clouds() {
+        assert!(is_phone_folder(r"C:\Users\Ann\CrossDevice\Pixel 11 Pro"));
+        assert!(is_phone_folder(r"C:\Users\Ann\crossdevice\Phone\"));
+        assert!(!is_phone_folder(r"C:\Users\Ann\OneDrive"));
+        assert!(!is_phone_folder(r"C:\Users\Ann\CrossDevice"));
+        assert!(!is_phone_folder(""));
+    }
+
+    #[test]
     fn cloud_items_are_told_by_their_attributes() {
         const FOLDER: u32 = 0x10;
         const ONLINE: u32 = 0x501620;
@@ -2789,6 +2808,8 @@ mod tests {
         assert_eq!(cloud_choices(&[KEPT, KEPT]), (true, true));
         assert_eq!(cloud_choices(&[KEPT, ONLINE]), (false, true));
         assert_eq!(cloud_choices(&[ONLINE]), (false, false));
+        assert_eq!(cloud_choices(&[ONLINE & !UNPINNED]), (false, false));
+        assert_eq!(cloud_choices(&[ONLINE & !UNPINNED | PINNED]), (true, true));
         assert_eq!(cloud_choices(&[FOLDER]), (false, true));
         // Until the shell has been asked.
         let likely = CloudStatus::likely;

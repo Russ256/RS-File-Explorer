@@ -38,7 +38,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows_sys::core::{GUID, HRESULT, PCSTR, PCWSTR, s, w};
 
 use crate::com::{get, get_text, method, shell_folder, wide_path};
-use crate::fs_model::{CloudStatus, Entry, PINNED, UNPINNED, is_online_only, names_under};
+use crate::fs_model::{
+    CloudStatus, Entry, PINNED, UNPINNED, is_online_only, is_phone_folder, names_under,
+};
 use crate::quick::IID_ISHELLITEM2;
 use crate::registry::{read_number, read_text, subkeys};
 
@@ -126,7 +128,8 @@ fn folder_of(key: &str) -> Option<PathBuf> {
             .flatten()
     })?;
     // A network folder may be out of reach, which takes long to find out.
-    (!path.is_empty() && !path.starts_with("\\\\")).then(|| PathBuf::from(path))
+    let usable = !path.is_empty() && !path.starts_with("\\\\") && !is_phone_folder(&path);
+    usable.then(|| PathBuf::from(path))
 }
 
 /// The cloud, of those whose files can be online only, that a path is in.
@@ -220,7 +223,8 @@ pub fn attributes(path: &Path) -> u32 {
 
 struct Request {
     path: PathBuf,
-    attributes: u32,
+    /// What it is if the shell can't tell.
+    likely: Option<CloudStatus>,
     /// `Statuses::round` when it was made.
     round: u32,
 }
@@ -294,10 +298,8 @@ impl Statuses {
         {
             return old.status;
         }
-        let status = match old {
-            Some(old) => old.status,
-            None => CloudStatus::likely(entry.is_dir, entry.attributes),
-        };
+        let likely = CloudStatus::likely(entry.is_dir, entry.attributes);
+        let status = old.map_or(likely, |old| old.status);
         known.insert(path.clone(), Known { status, round });
         let mut shared = self.shared.borrow_mut();
         let shared = shared.get_or_insert_with(|| {
@@ -311,7 +313,7 @@ impl Statuses {
         let mut work = shared.work();
         work.queue.push(Request {
             path,
-            attributes: entry.attributes,
+            likely,
             round,
         });
         if work.queue.len() > QUEUE_LIMIT {
@@ -385,7 +387,7 @@ fn look_up(shared: &Shared, window: usize) {
         };
         drop(work);
         let state = state(&request.path).and_then(CloudStatus::from_state);
-        let status = state.or_else(|| CloudStatus::from_attributes(request.attributes));
+        let status = state.or(request.likely);
         work = shared.work();
         work.done.push(Answer {
             path: request.path,
