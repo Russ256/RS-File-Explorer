@@ -1,0 +1,178 @@
+# The settings shared with File Explorer. First changed elsewhere, as Explorer would.
+Set-Content "$folder\hidden.txt" 'h'
+(Get-Item "$folder\hidden.txt").Attributes = 'Hidden'
+Set-Content "$folder\protected.txt" 'p'
+(Get-Item "$folder\protected.txt" -Force).Attributes = 'Hidden, System'
+foreach ($name in 'plain.unknowntype', 'library.dll', 'page.html', 'pack.zip', '.gitignore', 'README') {
+    Set-Content "$folder\$name" 'x'
+}
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$folder\link.lnk")
+$shortcut.TargetPath = "$folder\one.txt"
+$shortcut.Save()
+Set-Content "$folder\squeezed.txt" ('squeezed ' * 5000)
+compact.exe /c "$folder\squeezed.txt" | Out-Null
+Check 'the new files are listed too' { (Find-Item 'squeezed.txt') -and (Find-Item 'README') }
+Check 'hidden files are not' { -not (Find-Item 'hidden.txt') -and -not (Find-Item 'protected.txt') }
+Set-Setting 'Hidden' 1
+Check 'showing hidden files in Explorer shows them here' {
+    (Find-Item 'hidden.txt') -and -not (Find-Item 'protected.txt')
+}
+Set-Setting 'ShowSuperHidden' 1
+Check 'and protected ones' { Find-Item 'protected.txt' }
+Set-Setting 'Hidden' 2
+Check 'which need both settings' { -not (Find-Item 'hidden.txt') -and -not (Find-Item 'protected.txt') }
+foreach ($hide in 0, 1) {
+    Set-Setting 'HideFileExt' $hide
+    # Asked from a new process, as Windows remembers the setting in each.
+    $wanted = powershell -NoProfile -Command "(New-Object -ComObject Shell.Application).NameSpace('$folder').Items() | ForEach-Object { `$_.Name }"
+    Check "the names are those Windows gives with HideFileExt $hide" {
+        -not (Compare-Object @($wanted) @([Native]::Rows($app.MainWindowHandle).Name))
+    }
+    Write-Host "      Windows: $(@($wanted | Sort-Object) -join ', ')"
+    Write-Host "      app:     $(@([Native]::Rows($app.MainWindowHandle).Name | Sort-Object) -join ', ')"
+}
+Save-Screen '17-extensions-hidden'
+Click-Item 'one'
+Send-Keys '{F2}'
+Wait-Naming
+Send-Keys 'uno{ENTER}'
+Check 'a rename keeps the hidden extension' {
+    (Test-Path "$folder\uno.txt") -and -not (Test-Path "$folder\uno") -and (Find-Item 'uno')
+}
+Undo-Last
+Check 'undo that rename too' { (Test-Path "$folder\one.txt") -and (Find-Item 'one') }
+Set-Setting 'ShowStatusBar' 0
+Check 'the status bar can be hidden' { -not [Native]::HasStatusBar($app.MainWindowHandle) }
+Set-Setting 'FullPath' 1 'CabinetState'
+Check 'the title can have the full path' {
+    $app.Refresh()
+    $app.MainWindowTitle -eq "$folder - RS File Explorer"
+}
+Set-Setting 'UseCompactMode' 1
+Start-Sleep -Milliseconds 500
+Save-Screen '17-compact-no-status-bar'
+
+# Then changed here, with File Explorer open at the same folder.
+Start-Process explorer.exe $folder
+Check 'File Explorer opens' { Get-ExplorerNames | Where-Object { $_ -eq 'one' } }
+Write-Host "      $(@(Get-ExplorerNames) -join ', ')"
+Focus-App
+Pick-Options -shot '17-options' @(
+    'Hide extensions for known file types', 'Show hidden files, folders, and drives',
+    'Show status bar', 'Decrease space between items (compact view)',
+    'Show encrypted or compressed NTFS files in color', 'Always show icons, never thumbnails')
+Check 'Options changes the settings Explorer has' {
+    (Get-Setting 'HideFileExt') -eq 0 -and (Get-Setting 'Hidden') -eq 1 -and
+        (Get-Setting 'ShowStatusBar') -eq 1 -and (Get-Setting 'UseCompactMode') -eq 0 -and
+        (Get-Setting 'ShowEncryptCompressedColor') -eq 1 -and (Get-Setting 'IconsOnly') -eq 1
+}
+Check 'and leaves the others as they are' {
+    (Get-Setting 'ShowSuperHidden') -eq 1 -and (Get-Setting 'FullPath' 'CabinetState') -eq 1 -and
+        $null -eq (Get-Setting 'HideDrivesWithNoMedia')
+}
+Check 'the app follows them' {
+    (Find-Item 'one.txt') -and (Find-Item 'hidden.txt') -and [Native]::HasStatusBar($app.MainWindowHandle)
+}
+Save-Screen '17-shared-settings'
+Check 'and so does the open File Explorer window' {
+    $names = @(Get-ExplorerNames)
+    $names -contains 'one.txt' -and $names -contains 'hidden.txt'
+}
+Write-Host "      $(@(Get-ExplorerNames) -join ', ')"
+$shell = New-Object -ComObject Shell.Application
+$shell.Windows() | ForEach-Object { $_.Left = 0; $_.Top = 0; $_.Width = 900; $_.Height = 700 }
+Start-Sleep 1
+[Native]::SetForegroundWindow([IntPtr]@($shell.Windows())[0].HWND) | Out-Null
+Start-Sleep 1
+Save-Screen '17-explorer-with-them'
+$shell.Windows() | ForEach-Object { $_.Quit() }
+Focus-App
+Send-Keys '^+2'
+Wait-Quiet 250
+Check 'photos have icons when thumbnails are turned off' { (Find-Item 'picture.png') -and -not (Test-Thumbnail) }
+Save-Screen '17-icons-only'
+Set-Setting 'IconsOnly' 0
+Check 'and thumbnails again when they are turned on' { Test-Thumbnail }
+Save-Screen '17-thumbnails-again'
+Send-Keys '^+7'
+Wait-Quiet 250
+Save-Screen '17-colors-in-tiles'
+Send-Keys '^+6'
+# An option of the app's own.
+Pick-Options @('Show the Quick access panel')
+Check 'the app keeps its own options to itself' { (Get-ItemProperty $own).QuickAccess -eq 0 }
+Pick-Options @('Show the Quick access panel')
+Check 'and they can be turned on again' { (Get-ItemProperty $own).QuickAccess -eq 1 }
+
+# Apply, which leaves the dialog open.
+Open-Options 'View'
+Check 'Apply is greyed at first' { [Native]::OptionButton('&Apply')[2] -eq 0 }
+Click-Options 'Show status bar'
+Check 'a change makes it available' { [Native]::OptionButton('&Apply')[2] -eq 1 }
+Click-Options 'Show status bar'
+Check 'and undoing the change greys it again' { [Native]::OptionButton('&Apply')[2] -eq 0 }
+Click-Options 'Show status bar'
+Click-OptionButton '&Apply'
+Check 'Apply applies the change with the dialog open' {
+    -not [Native]::HasStatusBar($app.MainWindowHandle) -and (Get-Setting 'ShowStatusBar') -eq 0 -and
+        [Native]::OptionButton('&Apply')[2] -eq 0
+}
+Save-Screen '17-applied'
+Click-Options 'Hide extensions for known file types'
+Send-Keys '{ESC}'
+Check 'Cancel leaves what was applied, and drops the rest' {
+    $null -eq [Native]::OptionButton('&Apply') -and (Get-Setting 'ShowStatusBar') -eq 0 -and
+        (Get-Setting 'HideFileExt') -eq 0 -and (Find-Item 'one.txt')
+}
+
+# Keeping the settings separate from File Explorer's.
+$share = 'Share these settings with File Explorer'
+Set-Setting 'ShowStatusBar' 1
+Check 'the settings are shared at first' { [Native]::HasStatusBar($app.MainWindowHandle) }
+Pick-Options @($share, 'Show status bar') '17-separate'
+Check 'separate settings change only the app' {
+    (Get-ItemProperty $own).ShareWithExplorer -eq 0 -and (Get-ItemProperty $own).ShowStatusBar -eq 0 -and
+        (Get-Setting 'ShowStatusBar') -eq 1 -and -not [Native]::HasStatusBar($app.MainWindowHandle)
+}
+Check 'and the others start as they were' { (Find-Item 'one.txt') -and (Find-Item 'hidden.txt') }
+Set-Setting 'HideFileExt' 1
+Set-Setting 'Hidden' 2
+Set-Setting 'IconsOnly' 1
+Start-Sleep -Milliseconds 1500
+Check 'a change in Explorer leaves the app alone' { (Find-Item 'one.txt') -and (Find-Item 'hidden.txt') }
+Send-Keys '^+2'
+Send-Keys '{F5}'
+Check 'the app has thumbnails though Explorer has icons only' { Test-Thumbnail }
+Save-Screen '17-separate-thumbnails'
+Pick-Options @('Always show icons, never thumbnails')
+Wait-Quiet 250
+Check 'the app can have icons only too' { (Find-Item 'picture.png') -and -not (Test-Thumbnail) }
+Pick-Options @('Always show icons, never thumbnails')
+Check 'and thumbnails again, without changing Explorer' {
+    (Test-Thumbnail) -and (Get-Setting 'IconsOnly') -eq 1
+}
+Send-Keys '^+6'
+Open-Options 'View'
+Click-Options $share
+Wait-Quiet 250
+Save-Screen '17-shared-again'
+Send-Keys '{ENTER}'
+Check 'sharing again uses what Explorer has' {
+    (Find-Item 'one') -and -not (Find-Item 'hidden.txt') -and -not (Find-Item 'hidden') -and
+        [Native]::HasStatusBar($app.MainWindowHandle)
+}
+Check 'and changes nothing there' {
+    (Get-Setting 'HideFileExt') -eq 1 -and (Get-Setting 'Hidden') -eq 2 -and
+        (Get-Setting 'IconsOnly') -eq 1 -and (Get-Setting 'ShowStatusBar') -eq 1
+}
+Pick-Options @($share)
+Check "the app's own settings come back" {
+    (Find-Item 'one.txt') -and (Find-Item 'hidden.txt') -and -not [Native]::HasStatusBar($app.MainWindowHandle)
+}
+Pick-Options @($share, 'Hide extensions for known file types')
+Check 'a setting changed along with sharing changes in Explorer' {
+    (Get-Setting 'HideFileExt') -eq 0 -and (Get-Setting 'Hidden') -eq 2 -and (Find-Item 'one.txt')
+}
+Set-Setting 'Hidden' 1
+Set-Setting 'IconsOnly' 0
+Check 'and Explorer changes the app again' { Find-Item 'hidden.txt' }
