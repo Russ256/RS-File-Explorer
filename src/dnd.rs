@@ -273,10 +273,7 @@ impl Standing {
                 };
                 showing.set_label(&label);
                 let (image, data) = (&showing.image, showing.data.0);
-                let test = std::env::temp_dir().join("rsfe-stand-in");
-                if !std::fs::read(test).is_ok_and(|t| t.starts_with(b"blank")) {
-                    image.enter(self.owner, data, point, DROPEFFECT_COPY);
-                }
+                image.enter(self.owner, data, point, DROPEFFECT_COPY);
                 showing
             }
         };
@@ -325,8 +322,7 @@ unsafe fn lacks_label(window: HWND) -> bool {
         let mut place: RECT = std::mem::zeroed();
         GetWindowRect(window, &mut place);
         let dpi = GetDpiForWindow(window) as i32;
-        let test = std::env::temp_dir().join("rsfe-stand-in").exists();
-        process != std::process::id() && (test || (place.right - place.left) * 96 < 300 * dpi)
+        process != std::process::id() && (place.right - place.left) * 96 < 300 * dpi
     }
 }
 
