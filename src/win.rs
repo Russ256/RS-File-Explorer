@@ -1636,6 +1636,25 @@ impl App {
         unsafe { InvalidateRect(self.main, &rect, 1) };
     }
 
+    /// The address bar's parts for the folder being shown. In OneDrive or the like they start
+    /// there, as in Explorer, and not at the drive.
+    fn build_crumbs(&self) -> Vec<Crumb> {
+        let current = self.current.borrow();
+        let clouds = self.clouds.borrow();
+        let holding = clouds
+            .iter()
+            .filter_map(|cloud| Some((cloud, fs_model::names_under(&current, &cloud.path)?)))
+            // In case one is in another.
+            .min_by_key(|(_, names)| names.len());
+        match holding {
+            Some((cloud, names)) => fs_model::cloud_crumbs(&cloud.name, &cloud.path, names)
+                .into_iter()
+                .map(|(label, path)| Crumb { label, path })
+                .collect(),
+            None => build_crumbs(&current),
+        }
+    }
+
     /// Lays out the path's parts left to right, each followed by its arrow. If they don't
     /// fit, the first ones are left out behind "«", as in Explorer.
     fn layout_crumbs(&self, dc: HDC) -> Vec<CrumbBox> {
@@ -1803,12 +1822,18 @@ impl App {
                     let next = crumbs.get(i + 1).map(|c| c.path.clone());
                     (crumbs[i].path.clone(), next)
                 };
-                let choices: Vec<(String, PathBuf)> = self
-                    .read_folder(&folder, true)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|e| (e.name.clone(), folder.join(&e.name)))
-                    .collect();
+                let choices: Vec<(String, PathBuf)> = if next.as_ref() == Some(&folder) {
+                    // "OneDrive", which has the folders of its accounts under it.
+                    let clouds = self.clouds.borrow();
+                    let accounts = clouds.iter().filter(|c| fs_model::is_onedrive(&c.path));
+                    accounts.map(|c| (c.name.clone(), c.path.clone())).collect()
+                } else {
+                    self.read_folder(&folder, true)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|e| (e.name.clone(), folder.join(&e.name)))
+                        .collect()
+                };
                 self.crumb_menu(part, choices, next);
             }
             Some(part @ CrumbPart::Overflow) => {
@@ -3434,7 +3459,7 @@ impl App {
             self.set_up_page(home);
         }
         self.show_entries(entries, same_folder);
-        *self.crumbs.borrow_mut() = build_crumbs(&self.current.borrow());
+        *self.crumbs.borrow_mut() = self.build_crumbs();
         *self.address_error.borrow_mut() = error;
         self.crumb_hover.set(None);
         self.invalidate_address();
@@ -3918,6 +3943,10 @@ impl App {
             // Has them put in anew, and not only the links.
             self.remove_roots(|param| matches!(param, HOME_LINK) || is_cloud(param));
             self.fill_quick_panel();
+            // The folder being shown may be in one.
+            *self.crumbs.borrow_mut() = self.build_crumbs();
+            self.crumb_hover.set(None);
+            self.invalidate_address();
         }
     }
 

@@ -648,6 +648,31 @@ pub fn names_under(path: &Path, folder: &Path) -> Option<Vec<String>> {
     Some(names.map(name).collect())
 }
 
+/// Whether a cloud's folder is one of OneDrive's, which are always called "OneDrive" or, for work
+/// accounts, "OneDrive - Contoso". In the navigation pane they can have other names.
+pub fn is_onedrive(folder: &Path) -> bool {
+    let name = folder.file_name().map(|name| name.to_string_lossy());
+    name.is_some_and(|name| name == "OneDrive" || name.starts_with("OneDrive - "))
+}
+
+/// The address bar's parts for a cloud's folder and those that lead from it to the one being
+/// shown (see `names_under`), as in Explorer: "OneDrive", "Ann - Personal", "Papers". "OneDrive",
+/// which stands for all its accounts, has the path of this one, and is left out if the name says
+/// it already.
+pub fn cloud_crumbs(cloud: &str, folder: &Path, names: Vec<String>) -> Vec<(String, PathBuf)> {
+    let mut crumbs = Vec::new();
+    if is_onedrive(folder) && !cloud.starts_with("OneDrive") {
+        crumbs.push(("OneDrive".to_owned(), folder.to_path_buf()));
+    }
+    let mut path = folder.to_path_buf();
+    crumbs.push((cloud.to_owned(), path.clone()));
+    for name in names {
+        path.push(&name);
+        crumbs.push((name, path.clone()));
+    }
+    crumbs
+}
+
 fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
     // Most names are plain letters, which are much faster to compare as bytes. The rest, from
     // the first character that isn't, goes the long way.
@@ -2817,6 +2842,35 @@ mod tests {
         assert_eq!(likely(true, 0x10), None);
         assert_eq!(likely(true, PINNED), Some(CloudStatus::AlwaysAvailable));
         assert_eq!(likely(false, UNPINNED), Some(CloudStatus::OnlineOnly));
+    }
+
+    #[test]
+    fn address_starts_at_the_cloud() {
+        let crumbs = |cloud, folder, names: &[&str]| {
+            let names = names.iter().map(|name| name.to_string()).collect();
+            cloud_crumbs(cloud, Path::new(folder), names)
+        };
+        let part = |label: &str, path: &str| (label.to_owned(), PathBuf::from(path));
+        assert_eq!(
+            crumbs("Ann - Personal", "/Ann/OneDrive", &["Papers", "Old"]),
+            [
+                part("OneDrive", "/Ann/OneDrive"),
+                part("Ann - Personal", "/Ann/OneDrive"),
+                part("Papers", "/Ann/OneDrive/Papers"),
+                part("Old", "/Ann/OneDrive/Papers/Old"),
+            ]
+        );
+        // Not "OneDrive" twice.
+        let work = "/Ann/OneDrive - Contoso";
+        assert_eq!(
+            crumbs("OneDrive - Contoso", work, &[]),
+            [part("OneDrive - Contoso", work)]
+        );
+        // Another cloud.
+        assert_eq!(
+            crumbs("Dropbox", "/Ann/Dropbox", &[]),
+            [part("Dropbox", "/Ann/Dropbox")]
+        );
     }
 
     #[test]

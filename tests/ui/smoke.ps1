@@ -752,7 +752,7 @@ $hadLinuxKey = Test-Path $linuxKey
 
 # What a cloud's program puts in the registry to be in Explorer's navigation pane, and for Explorer
 # to show the status of its files.
-$cloud = Join-Path $env:SystemDrive "\rsfe-cloud-$PID"
+$cloud = Join-Path $env:SystemDrive "\OneDrive - rsfe-$PID"
 $cloudClass = '{5b1de9b6-6a0a-4c0e-9d0c-2f6a3c1b7e44}'
 $cloudKey = "HKCU:\Software\Classes\CLSID\$cloudClass"
 $cloudPlace = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\$cloudClass"
@@ -1129,6 +1129,17 @@ try {
         @([Native]::TreeRows($app.MainWindowHandle) | Where-Object Name -ceq 'Papers').Count -eq 1
     }
     Save-Screen '22-cloud-folder'
+    # The address bar starts with OneDrive, the cloud's name and then its folders.
+    [Native]::ShowRow($app.MainWindowHandle, 'Pretend Cloud')
+    $x, $y = [Native]::DriveArrow($app.MainWindowHandle)
+    Click-At ($x - 65) $y
+    Check 'the address bar starts at the cloud' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'OneDrive - rsfe-*' -and (Find-Item 'online.txt')
+    }
+    Save-Screen '22-cloud-address'
+    Send-Keys '%{LEFT}'
+    Check 'back in its folder' { Find-Item 'paper.txt' }
     Send-Keys '^+n'
     Send-Keys 'Fresh{ENTER}'
     Check 'a folder can be made in a cloud' { Test-Path "$cloud\Papers\Fresh" }
