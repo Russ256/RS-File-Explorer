@@ -3,19 +3,24 @@
 //!
 //! The drop target builds its own vtable, as windows-sys has no COM interfaces (see `com.rs`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::null_mut;
+use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Com::*;
 use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Ole::*;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer,
+    PostMessageW, SW_HIDE, SetTimer, ShowWindow, USER_TIMER_MINIMUM, WM_USER,
+};
 use windows_sys::core::{GUID, HRESULT};
 
 use crate::com::{Com, IID_IUNKNOWN, get, method, release, same_guid, wide_path};
@@ -27,6 +32,9 @@ const IID_IDROPTARGETHELPER: GUID = GUID::from_u128(0x4657278b_411b_11d2_839a_00
 const IID_IDRAGSOURCEHELPER2: GUID = GUID::from_u128(0x83e07d0d_0c5f_4163_bf1a_60b274051e40);
 /// IDragSourceHelper2::SetFlags: show the drop target's "Move to ..." text on the image.
 const DSH_ALLOWDROPDESCRIPTIONTEXT: u32 = 0x1;
+
+/// Tells the window with the drag's picture to redraw it.
+const DDWM_UPDATEWINDOW: u32 = WM_USER + 3;
 
 /// Keys held during a drag, as OLE reports them.
 pub const MK_SHIFT: u32 = 0x4;
@@ -146,6 +154,7 @@ pub fn drag(owner: HWND, data: *mut c_void) -> u32 {
             release(helper);
         }
         let mut effect = DROPEFFECT_NONE;
+        let stand_in = StandIn::start(owner, data);
         SHDoDragDrop(
             owner,
             data,
@@ -153,7 +162,143 @@ pub fn drag(owner: HWND, data: *mut c_void) -> u32 {
             DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
             &mut effect,
         );
+        drop(stand_in);
         effect
+    }
+}
+
+/// Shows the drag's picture in place of another app's window for it, when that can't draw the
+/// label. Windows' desktop can't unless a File Explorer window is open: then the window it makes
+/// has no room for the label, and even in a larger one the text is on a black patch. Each app
+/// that is dragged over draws the picture itself, so the shell's helper in this process, which
+/// can, is given the drag as well, and the other window is hidden.
+struct StandIn {
+    timer: usize,
+}
+
+struct Standing {
+    owner: HWND,
+    data: *mut c_void,
+    image: DropImage,
+    /// The other app's window while this stands in for it, or null.
+    hidden: Cell<HWND>,
+    /// What the label was last drawn for.
+    drawn: Cell<Option<i32>>,
+}
+
+thread_local!(static STANDING: RefCell<Option<Rc<Standing>>> = const { RefCell::new(None) });
+
+impl StandIn {
+    fn start(owner: HWND, data: *mut c_void) -> Self {
+        STANDING.set(Some(Rc::new(Standing {
+            owner,
+            data,
+            image: DropImage::new(),
+            hidden: Cell::new(null_mut()),
+            drawn: Cell::new(None),
+        })));
+        // The drag's own loop runs this timer. It also moves the picture.
+        let timer = unsafe { SetTimer(null_mut(), 0, USER_TIMER_MINIMUM, Some(stand_in)) };
+        StandIn { timer }
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        unsafe { KillTimer(null_mut(), self.timer) };
+        stop_standing_in();
+        STANDING.set(None);
+    }
+}
+
+unsafe extern "system" fn stand_in(_: HWND, _: u32, _: usize, _: u32) {
+    if let Some(standing) = STANDING.with_borrow(Option::clone) {
+        unsafe { standing.check() };
+    }
+}
+
+/// Takes the picture away again, before the next window makes its own.
+fn stop_standing_in() {
+    if let Some(standing) = STANDING.with_borrow(Option::clone)
+        && !standing.hidden.replace(null_mut()).is_null()
+    {
+        standing.image.leave();
+    }
+}
+
+impl Standing {
+    unsafe fn check(&self) {
+        unsafe {
+            let mut point: POINT = std::mem::zeroed();
+            GetCursorPos(&mut point);
+            let theirs = self.hidden.get();
+            if theirs.is_null() {
+                let window = drag_window(self.data);
+                if !lacks_label(window)
+                    || number(self.data, windows_sys::w!("DropDescription"))
+                        .is_none_or(|image| image == DROPIMAGE_INVALID)
+                {
+                    return;
+                }
+                self.hidden.set(window);
+                self.drawn.set(None);
+                ShowWindow(window, SW_HIDE);
+                self.allow_label();
+                self.image
+                    .enter(self.owner, self.data, point, DROPEFFECT_COPY);
+                return;
+            }
+            // Its app destroys the window as the drag leaves it.
+            if IsWindow(theirs) == 0 {
+                let showing = number(self.data, windows_sys::w!("IsShowingText"));
+                stop_standing_in();
+                // This may be what the next window has already set.
+                if let Some(showing) = showing {
+                    set_data(self.data, windows_sys::w!("IsShowingText"), &showing);
+                }
+                return;
+            }
+            if IsWindowVisible(theirs) != 0 {
+                ShowWindow(theirs, SW_HIDE);
+            }
+            self.image.over(point, DROPEFFECT_COPY);
+            let disabled = number(self.data, windows_sys::w!("DisableDragText")) == Some(1);
+            if disabled {
+                self.allow_label();
+            }
+            let image = number(self.data, windows_sys::w!("DropDescription"));
+            if disabled || self.drawn.replace(image) != image {
+                let ours = drag_window(self.data);
+                if !ours.is_null() {
+                    PostMessageW(ours, DDWM_UPDATEWINDOW, 0, 0);
+                }
+            }
+        }
+    }
+
+    unsafe fn allow_label(&self) {
+        let (off, on) = (0i32, 1i32);
+        unsafe {
+            set_data(self.data, windows_sys::w!("DisableDragText"), &off);
+            set_data(self.data, windows_sys::w!("IsShowingText"), &on);
+        }
+    }
+}
+
+/// Whether `window`, another app's for the drag's picture, is too narrow to have been made for a
+/// label. One that was is 390 wide at 100%, whatever the label.
+unsafe fn lacks_label(window: HWND) -> bool {
+    unsafe {
+        if window.is_null() || IsWindowVisible(window) == 0 {
+            return false;
+        }
+        let mut process = 0;
+        GetWindowThreadProcessId(window, &mut process);
+        let mut place: RECT = std::mem::zeroed();
+        GetWindowRect(window, &mut place);
+        let dpi = GetDpiForWindow(window) as i32;
+        let test = std::env::temp_dir().join("rsfe-stand-in").exists();
+        process != std::process::id() && (test || (place.right - place.left) * 96 < 300 * dpi)
     }
 }
 
@@ -208,14 +353,14 @@ pub fn set_drop_description(
             let showing: i32 = 1;
             set_data(data, windows_sys::w!("IsShowingText"), &showing);
         }
-        // The picture only redraws when its window is told to (DDWM_UPDATEWINDOW).
+        // The picture only redraws when its window is told to.
         let window = if redraw {
             drag_window(data)
         } else {
             null_mut()
         };
         if !window.is_null() {
-            PostMessageW(window, WM_USER + 3, 0, 0);
+            PostMessageW(window, DDWM_UPDATEWINDOW, 0, 0);
         }
     }
 }
@@ -259,6 +404,13 @@ unsafe fn set_data<T>(data: *mut c_void, name: *const u16, value: &T) {
 
 /// The window showing the drag picture, which the shell names in the data object.
 unsafe fn drag_window(data: *mut c_void) -> HWND {
+    // Stored as 32 bits, as window handles are shared between 32- and 64-bit apps.
+    let window = unsafe { number(data, windows_sys::w!("DragWindow")) };
+    window.unwrap_or(0) as u32 as usize as HWND
+}
+
+/// The number that the data object has under the format `name`, or that it starts with there.
+unsafe fn number(data: *mut c_void, name: *const u16) -> Option<i32> {
     unsafe {
         let get: unsafe extern "system" fn(
             *mut c_void,
@@ -266,18 +418,16 @@ unsafe fn drag_window(data: *mut c_void) -> HWND {
             *mut STGMEDIUM,
         ) -> HRESULT = method(data, 3);
         let mut medium: STGMEDIUM = std::mem::zeroed();
-        if get(data, &format(windows_sys::w!("DragWindow")), &mut medium) < 0 {
-            return null_mut();
+        if get(data, &format(name), &mut medium) < 0 {
+            return None;
         }
-        let mut window: HWND = null_mut();
-        let handle = GlobalLock(medium.u.hGlobal) as *const u32;
-        if !handle.is_null() {
-            // Stored as 32 bits, as window handles are shared between 32- and 64-bit apps.
-            window = *handle as usize as HWND;
+        let value = GlobalLock(medium.u.hGlobal) as *const i32;
+        let number = (!value.is_null()).then(|| *value);
+        if number.is_some() {
             GlobalUnlock(medium.u.hGlobal);
         }
         ReleaseStgMedium(&mut medium);
-        window
+        number
     }
 }
 
@@ -472,6 +622,7 @@ unsafe extern "system" fn drag_enter(
     point: POINTL,
     effect: *mut u32,
 ) -> HRESULT {
+    stop_standing_in();
     unsafe {
         let target = &*this;
         let event = DropEvent::Enter {
