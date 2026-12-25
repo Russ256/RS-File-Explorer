@@ -6,9 +6,10 @@
 //! when they are read, which their attributes tell (`fs_model::is_online_only`). Nothing here
 //! reads a file.
 //!
-//! What the Status column shows is asked of the shell, as Explorer does, by a thread of its own:
-//! for a folder, the cloud's program has to look at what is in it. The thread is only started
-//! once a folder in a cloud is shown.
+//! What the Status column shows is asked of the shell, as Explorer does, by threads of its own:
+//! for a folder, the cloud's program has to look at what is in it. They are only started once a
+//! folder in a cloud is shown. As the answers take a moment, what the attributes say, or what
+//! was found the last time, shows until then.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -57,6 +58,13 @@ const STATE: PROPERTYKEY = PROPERTYKEY {
 /// How many items can wait for their status. The oldest requests are forgotten beyond this.
 /// They are asked for again if they are drawn.
 const QUEUE_LIMIT: usize = 300;
+
+/// How many threads look statuses up. Most of the time goes on waiting for the disk and the
+/// cloud's program, so several are faster than one.
+const THREADS: usize = 4;
+
+/// How many statuses are remembered from folder to folder.
+const KNOWN_LIMIT: usize = 5000;
 
 /// The folder that a cloud keeps its files in.
 #[derive(Clone, PartialEq)]
@@ -213,14 +221,23 @@ pub fn attributes(path: &Path) -> u32 {
 struct Request {
     path: PathBuf,
     attributes: u32,
+    /// `Statuses::round` when it was made.
+    round: u32,
 }
 
-/// What the window and the thread share.
+struct Answer {
+    path: PathBuf,
+    status: Option<CloudStatus>,
+    /// That of the request.
+    round: u32,
+}
+
+/// What the window and the threads share.
 #[derive(Default)]
 struct Work {
     /// The last one is looked up first, as it was drawn most recently.
     queue: Vec<Request>,
-    done: Vec<(PathBuf, Option<CloudStatus>)>,
+    done: Vec<Answer>,
 }
 
 #[derive(Default)]
@@ -242,12 +259,12 @@ struct Known {
     round: u32,
 }
 
-/// The statuses of the items in the folder being shown, by their paths.
+/// The statuses of the items in the folders that were shown, by their paths.
 pub struct Statuses {
     window: HWND,
     known: RefCell<HashMap<PathBuf, Known>>,
     round: Cell<u32>,
-    /// None until the first status is asked for, when the thread is started.
+    /// None until the first status is asked for, when the threads are started.
     shared: RefCell<Option<Arc<Shared>>>,
 }
 
@@ -277,23 +294,31 @@ impl Statuses {
         {
             return old.status;
         }
-        let status = old.and_then(|old| old.status);
+        let status = match old {
+            Some(old) => old.status,
+            None => CloudStatus::likely(entry.is_dir, entry.attributes),
+        };
         known.insert(path.clone(), Known { status, round });
         let mut shared = self.shared.borrow_mut();
         let shared = shared.get_or_insert_with(|| {
             let shared = Arc::new(Shared::default());
-            let (for_thread, window) = (shared.clone(), self.window as usize);
-            std::thread::spawn(move || look_up(&for_thread, window));
+            for _ in 0..THREADS {
+                let (for_thread, window) = (shared.clone(), self.window as usize);
+                std::thread::spawn(move || look_up(&for_thread, window));
+            }
             shared
         });
         let mut work = shared.work();
         work.queue.push(Request {
             path,
             attributes: entry.attributes,
+            round,
         });
         if work.queue.len() > QUEUE_LIMIT {
             let forgotten = work.queue.remove(0);
-            known.remove(&forgotten.path);
+            if let Some(known) = known.get_mut(&forgotten.path) {
+                known.round = round.wrapping_sub(1);
+            }
         }
         drop(work);
         shared.wake.notify_one();
@@ -309,9 +334,16 @@ impl Statuses {
         };
         let mut known = self.known.borrow_mut();
         let (mut changed, mut syncing) = (false, false);
-        for (path, status) in done {
-            // Not if the folder has been left.
-            if let Some(known) = known.get_mut(&path) {
+        for Answer {
+            path,
+            status,
+            round,
+        } in done
+        {
+            // Not if it has been asked for again since, as the threads can finish in any order.
+            if let Some(known) = known.get_mut(&path)
+                && known.round == round
+            {
                 changed |= known.status != status;
                 syncing |= status == Some(CloudStatus::Syncing);
                 known.status = status;
@@ -325,16 +357,21 @@ impl Statuses {
         self.round.set(self.round.get().wrapping_add(1));
     }
 
-    /// Forgets every status, for another folder.
-    pub fn clear(&self) {
-        *self.known.borrow_mut() = HashMap::new();
+    /// Stops looking up statuses, for another folder. Those found are remembered, to show at
+    /// once if the user comes back, but are then looked up again.
+    pub fn leave(&self) {
+        self.expire();
+        let mut known = self.known.borrow_mut();
+        if known.len() > KNOWN_LIMIT {
+            *known = HashMap::new();
+        }
         if let Some(shared) = &*self.shared.borrow() {
-            *shared.work() = Work::default();
+            shared.work().queue = Vec::new();
         }
     }
 }
 
-/// The thread's work: looks up the statuses that are asked for, for as long as the app runs.
+/// A thread's work: looks up the statuses that are asked for, for as long as the app runs.
 fn look_up(shared: &Shared, window: usize) {
     unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
     let mut work = shared.work();
@@ -350,7 +387,11 @@ fn look_up(shared: &Shared, window: usize) {
         let state = state(&request.path).and_then(CloudStatus::from_state);
         let status = state.or_else(|| CloudStatus::from_attributes(request.attributes));
         work = shared.work();
-        work.done.push((request.path, status));
+        work.done.push(Answer {
+            path: request.path,
+            status,
+            round: request.round,
+        });
         // One message covers every status found before it is handled.
         if work.done.len() == 1 {
             unsafe { PostMessageW(window as HWND, WM_CLOUD_STATUS, 0, 0) };

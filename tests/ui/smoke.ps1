@@ -61,23 +61,30 @@ public static class Native {
         return all.ToString();
     }
 
-    static void AddParts(IntPtr window, List<Part> parts) {
+    static IAccessible Accessible(IntPtr window) {
         Guid kind = typeof(IAccessible).GUID;
         IAccessible all;
-        if (AccessibleObjectFromWindow(window, 0xFFFFFFFC, ref kind, out all) != 0) return;
-        for (int child = 1; child <= all.accChildCount; child++) {
-            try {
-                Part part = new Part();
-                part.Name = all.get_accName(child);
-                if (String.IsNullOrEmpty(part.Name)) continue;
-                // The shortcut comes after a tab.
-                string[] texts = part.Name.Split('\t');
-                part.Name = texts[0];
-                part.Shortcut = texts.Length > 1 ? texts[1] : "";
-                all.accLocation(out part.Left, out part.Top, out part.Width, out part.Height, child);
-                parts.Add(part);
-            } catch (Exception) { }
-        }
+        return AccessibleObjectFromWindow(window, 0xFFFFFFFC, ref kind, out all) == 0 ? all : null;
+    }
+
+    static void AddParts(IntPtr window, List<Part> parts) {
+        IAccessible all = Accessible(window);
+        if (all == null) return;
+        for (int child = 1; child <= all.accChildCount; child++) AddPart(all, child, parts);
+    }
+
+    static void AddPart(IAccessible all, int child, List<Part> parts) {
+        try {
+            Part part = new Part();
+            part.Name = all.get_accName(child);
+            if (String.IsNullOrEmpty(part.Name)) return;
+            // The shortcut comes after a tab.
+            string[] texts = part.Name.Split('\t');
+            part.Name = texts[0];
+            part.Shortcut = texts.Length > 1 ? texts[1] : "";
+            all.accLocation(out part.Left, out part.Top, out part.Width, out part.Height, child);
+            parts.Add(part);
+        } catch (Exception) { }
     }
 
     static IntPtr List(IntPtr main) {
@@ -120,8 +127,18 @@ public static class Native {
     public static Part[] TreeRows(IntPtr main) {
         List<Part> parts = new List<Part>();
         IntPtr tree = IntPtr.Zero;
-        while ((tree = FindWindowExW(main, tree, "SysTreeView32", null)) != IntPtr.Zero) AddParts(tree, parts);
+        while ((tree = FindWindowExW(main, tree, "SysTreeView32", null)) != IntPtr.Zero)
+            AddTreeParts(tree, Accessible(tree), SendMessageW(tree, 0x110A /* TVM_GETNEXTITEM */, IntPtr.Zero, IntPtr.Zero), parts);
         return parts.ToArray();
+    }
+
+    // An item, those after it and what is in them. The numbers that accessibility has for a
+    // tree's items aren't used again after items are removed, so they can't just be counted.
+    static void AddTreeParts(IntPtr tree, IAccessible all, IntPtr item, List<Part> parts) {
+        for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1 /* TVGN_NEXT */, item)) {
+            AddPart(all, (int)SendMessageW(tree, 0x112B /* TVM_MAPHTREEITEMTOACCID */, item, IntPtr.Zero), parts);
+            AddTreeParts(tree, all, SendMessageW(tree, 0x110A, (IntPtr)4 /* TVGN_CHILD */, item), parts);
+        }
     }
 
     // The rows of the list in the Options dialog.
@@ -990,8 +1007,12 @@ try {
     Send-Keys '%{UP}'
     Send-Keys '%{UP}'
     Send-Keys '{F5}'
-    Check 'a cloud is in the tree' { Find-InTree 'Pretend Cloud' }
-    Check 'a cloud is above This PC' { (Find-InTree 'Pretend Cloud').Top -lt (Find-InTree 'This PC').Top }
+    Check 'a cloud is on the left' { Find-InTree 'Pretend Cloud' }
+    Check 'a cloud is between Home and Quick access' {
+        $place = (Find-InTree 'Pretend Cloud').Top
+        $place -gt (Find-InTree 'Home').Top -and $place -lt (Find-InTree 'Desktop').Top
+    }
+    Save-Screen '22-cloud-under-home'
     Click-InTree 'Pretend Cloud'
     Check 'the files of a cloud are listed' { (Find-Item 'here.txt') -and (Find-Item 'online.txt') }
     Check 'an online file is shown as one' { (Get-Status 'online.txt') -like '*Available when online*' }
@@ -1029,19 +1050,14 @@ try {
     Check 'the space of a file is to be freed up' { (Get-CloudAttributes 'here.txt') -band 0x100000 }
     Check 'nothing was downloaded' { (Get-CloudAttributes 'program.exe') -band 0x400000 }
 
-    # The folders of a cloud are in the tree twice, there and under the drive.
     Click-Item 'Papers'
     Send-Keys '{ENTER}'
     Check 'a folder in a cloud opens' { Find-Item 'paper.txt' }
-    Check 'a folder in a cloud is found under it' { (Find-InTree 'Papers').Top -lt (Find-InTree 'This PC').Top }
     Send-Keys '^+n'
     Send-Keys 'Fresh{ENTER}'
     Check 'a folder can be made in a cloud' { Test-Path "$cloud\Papers\Fresh" }
-    Click-InTree 'Papers' -Right
-    Check 'a folder right in a cloud can be deleted from the tree' { Find-MenuItem 'Delete' }
-    Send-Keys '{ESC}'
     Click-InTree 'Pretend Cloud' -Right
-    Check 'a cloud itself can not' { (Find-MenuItem 'Open') -and -not (Find-MenuItem 'Delete') }
+    Check 'a cloud itself can be opened but not deleted' { (Find-MenuItem 'Open') -and -not (Find-MenuItem 'Delete') }
     Check-MenuIcons 'a cloud'
     Send-Keys '{ESC}'
 

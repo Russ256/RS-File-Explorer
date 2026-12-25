@@ -591,6 +591,13 @@ impl CloudStatus {
         }
     }
 
+    /// What to show until the shell has been asked. A file that is on this device has most likely
+    /// been uploaded too. There is no telling for a folder, unless it is set to be kept or not.
+    pub fn likely(is_dir: bool, attributes: u32) -> Option<CloudStatus> {
+        CloudStatus::from_attributes(attributes)
+            .or_else(|| (!is_dir).then_some(CloudStatus::Available))
+    }
+
     /// In Explorer's words.
     pub fn text(self) -> &'static str {
         match self {
@@ -2783,6 +2790,12 @@ mod tests {
         assert_eq!(cloud_choices(&[KEPT, ONLINE]), (false, true));
         assert_eq!(cloud_choices(&[ONLINE]), (false, false));
         assert_eq!(cloud_choices(&[FOLDER]), (false, true));
+        // Until the shell has been asked.
+        let likely = CloudStatus::likely;
+        assert_eq!(likely(false, 0x20), Some(CloudStatus::Available));
+        assert_eq!(likely(true, 0x10), None);
+        assert_eq!(likely(true, PINNED), Some(CloudStatus::AlwaysAvailable));
+        assert_eq!(likely(false, UNPINNED), Some(CloudStatus::OnlineOnly));
     }
 
     #[test]

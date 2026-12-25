@@ -183,10 +183,8 @@ const HOME_INDENT: f32 = 28.0;
 const HOME_LINK: isize = -1;
 /// And that of the row under Home, which only has a line across it, as in Explorer.
 const LINE_LINK: isize = -2;
-/// The lParams of the roots of the tree. Those of the clouds, which come first, are their places
-/// in `App::clouds`, counted from 1.
-const THIS_PC_ROOT: isize = 0;
-const LINUX_ROOT: isize = -1;
+/// The same for the first of `App::clouds`, which are between those two. The next is one less.
+const CLOUD_LINK: isize = -3;
 /// The drawing of one column of an item.
 const CDDS_SUBITEMPREPAINT: NMCUSTOMDRAW_DRAW_STAGE = CDDS_ITEMPREPAINT | CDDS_SUBITEM;
 /// Space for the arrow before a group's label.
@@ -266,6 +264,8 @@ enum Target {
     Quick(usize),
     /// The Home page, from the Quick access panel.
     Home,
+    /// OneDrive or the like, from the Quick access panel, by its place in `App::clouds`.
+    Cloud(usize),
     /// The empty space in the contents pane: the folder (or "This PC") being shown.
     CurrentFolder,
 }
@@ -517,7 +517,8 @@ struct App {
     tree: HWND,
     list: HWND,
     /// The panel of Quick access links above the tree: a tree of its own, one level deep,
-    /// whose items' lParams are indexes into `quick_links`. Home is always its first item.
+    /// whose items' lParams are indexes into `quick_links`. Home is always its first item, and
+    /// OneDrive comes next.
     quick: HWND,
     /// The folders in Quick access: the pinned ones, which the panel has, and then those used
     /// often, which only the Home page has.
@@ -564,7 +565,8 @@ struct App {
     /// room for its icons by this, and we draw the pictures there. Null in the other views.
     blank_icons: Cell<HIMAGELIST>,
     pictures: Pictures,
-    /// OneDrive and the like, as they are in the tree and in Explorer's navigation pane.
+    /// OneDrive and the like. Those that Explorer has in its navigation pane are under Home in the
+    /// Quick access panel.
     clouds: RefCell<Vec<Cloud>>,
     /// Whether the folder being shown is in one, and so has the Status column.
     in_cloud: Cell<bool>,
@@ -806,6 +808,32 @@ fn tree_icon(tree: HWND, item: HTREEITEM) -> i32 {
 
 fn tree_next(tree: HWND, flag: u32, item: HTREEITEM) -> HTREEITEM {
     send(tree, TVM_GETNEXTITEM, flag as usize, item)
+}
+
+/// Rebuilds the folder path of a tree item from the item and its parents. "This PC", the
+/// first root, has an empty path. The other root is Linux.
+fn tree_item_path(tree: HWND, mut item: HTREEITEM) -> PathBuf {
+    let mut names = Vec::new();
+    loop {
+        let parent = tree_next(tree, TVGN_PARENT, item);
+        let this_pc = tree_next(tree, TVGN_ROOT, 0);
+        if item == 0 || item == this_pc {
+            return PathBuf::new();
+        }
+        if parent == 0 {
+            let mut path = PathBuf::from(linux::root());
+            path.extend(names.iter().rev());
+            return path;
+        }
+        let (text, param) = tree_item(tree, item);
+        if parent == this_pc {
+            let mut path = PathBuf::from(format!("{}:\\", param as u8 as char));
+            path.extend(names.iter().rev());
+            return path;
+        }
+        names.push(text);
+        item = parent;
+    }
 }
 
 /// Where a tree item is, or only its text. None if the branch it is in is closed.
@@ -1165,7 +1193,7 @@ impl App {
     /// Where the Quick access panel starts: with as much space above Home as there is between it
     /// and the line under it, which is halfway down the next row, or else under the panel.
     fn quick_top(&self) -> i32 {
-        let has_line = send(self.quick, TVM_GETCOUNT, 0, 0) > 1;
+        let has_line = self.options.get().quick_access && !self.quick_links.borrow().is_empty();
         let space = if has_line {
             send(self.quick, TVM_GETITEMHEIGHT, 0, 0) as i32
         } else {
@@ -1992,61 +2020,9 @@ impl App {
 
     // ---- Tree ----
 
-    /// Rebuilds the folder path of a tree item from the item and its parents. "This PC" has an
-    /// empty path. The other roots are Linux and the clouds.
-    fn tree_item_path(&self, mut item: HTREEITEM) -> PathBuf {
-        let this_pc = self.this_pc();
-        let mut names = Vec::new();
-        loop {
-            if item == 0 || item == this_pc {
-                return PathBuf::new();
-            }
-            let parent = tree_next(self.tree, TVGN_PARENT, item);
-            let (text, param) = tree_item(self.tree, item);
-            let start = if parent == 0 {
-                self.root_path(param)
-            } else if parent == this_pc {
-                PathBuf::from(format!("{}:\\", param as u8 as char))
-            } else {
-                names.push(text);
-                item = parent;
-                continue;
-            };
-            let mut path = start;
-            path.extend(names.iter().rev());
-            return path;
-        }
-    }
-
-    /// The path of a root of the tree other than "This PC", by its lParam.
-    fn root_path(&self, param: isize) -> PathBuf {
-        if param == LINUX_ROOT {
-            return PathBuf::from(linux::root());
-        }
-        let clouds = self.clouds.borrow();
-        let cloud = clouds.get((param - 1) as usize);
-        cloud.map_or(PathBuf::new(), |cloud| cloud.path.clone())
-    }
-
-    /// The root of the tree with an lParam, or 0.
-    fn root(&self, param: isize) -> HTREEITEM {
-        let mut item = tree_next(self.tree, TVGN_ROOT, 0);
-        while item != 0 && tree_item(self.tree, item).1 != param {
-            item = tree_next(self.tree, TVGN_NEXT, item);
-        }
-        item
-    }
-
-    /// The root of the tree that holds the drives.
+    /// The top of the tree, which holds the drives.
     fn this_pc(&self) -> HTREEITEM {
-        self.root(THIS_PC_ROOT)
-    }
-
-    /// Whether a tree item is OneDrive or the like.
-    fn is_cloud_root(&self, item: HTREEITEM) -> bool {
-        item != 0
-            && tree_next(self.tree, TVGN_PARENT, item) == 0
-            && tree_item(self.tree, item).1 > THIS_PC_ROOT
+        tree_next(self.tree, TVGN_ROOT, 0)
     }
 
     /// Whether the contents pane is showing "This PC", or the results of a search of it.
@@ -2056,7 +2032,7 @@ impl App {
 
     /// The root of the tree that holds the Linux distributions, or 0 if there are none.
     fn linux(&self) -> HTREEITEM {
-        self.root(LINUX_ROOT)
+        tree_next(self.tree, TVGN_NEXT, self.this_pc())
     }
 
     /// Whether the contents pane lists the Linux distributions.
@@ -2070,61 +2046,13 @@ impl App {
         self.showing_this_pc() && !self.searching() || self.showing_linux()
     }
 
-    /// Starts the tree: OneDrive and the like, and "This PC", open, with the drives in it.
-    fn fill_tree(&self) {
-        self.sync_clouds();
+    /// Starts the tree: "This PC", open, with the drives in it.
+    fn add_this_pc(&self) {
         let icon = self.row_icon(stock_icon(SIID_DESKTOPPC).unwrap_or(self.folder_icon));
-        let item = tree_insert(
-            self.tree,
-            TVI_ROOT,
-            TVI_LAST,
-            "This PC",
-            icon,
-            icon,
-            THIS_PC_ROOT,
-        );
+        let item = tree_insert(self.tree, TVI_ROOT, TVI_LAST, "This PC", icon, icon, 0);
         self.sync_drives();
         send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
         self.sync_linux();
-    }
-
-    /// Brings OneDrive and the like at the top of the tree up to date with those that are set up.
-    /// The folder being shown stays, and is selected again if it was in one of them.
-    fn sync_clouds(&self) {
-        let clouds = cloud::clouds();
-        if *self.clouds.borrow() == clouds {
-            return;
-        }
-        let selected = self.selected_tree_item();
-        let path = self.tree_item_path(selected);
-        let first = tree_next(self.tree, TVGN_FIRSTVISIBLE, 0);
-        let at_top = first == tree_next(self.tree, TVGN_ROOT, 0);
-        let quiet = self.quiet_select.replace(true);
-        let mut item = tree_next(self.tree, TVGN_ROOT, 0);
-        while item != 0 {
-            let next = tree_next(self.tree, TVGN_NEXT, item);
-            if self.is_cloud_root(item) {
-                send(self.tree, TVM_DELETEITEM, 0, item);
-            }
-            item = next;
-        }
-        *self.clouds.borrow_mut() = clouds.clone();
-        let mut after = TVI_FIRST;
-        for (index, cloud) in clouds.iter().enumerate().filter(|(_, cloud)| cloud.pinned) {
-            let icon = self.row_icon(cloud.icon);
-            let param = index as isize + 1;
-            after = tree_insert(self.tree, TVI_ROOT, after, &cloud.name, icon, icon, param);
-        }
-        if selected != 0 && self.selected_tree_item() != selected {
-            let (item, _) = self.open_tree_to(&path);
-            self.select_tree_item(item);
-        }
-        if at_top {
-            // Or what was added would be out of sight, above the rest.
-            let top = tree_next(self.tree, TVGN_ROOT, 0);
-            send(self.tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as usize, top);
-        }
-        self.quiet_select.set(quiet);
     }
 
     /// Brings "Linux" in the tree up to date with the distributions that are installed, leaving
@@ -2142,9 +2070,7 @@ impl App {
         if item == 0 {
             let icon = linux::icon().unwrap_or_else(|| self.distribution_icon());
             let icon = self.row_icon(icon);
-            item = tree_insert(
-                self.tree, TVI_ROOT, TVI_LAST, "Linux", icon, icon, LINUX_ROOT,
-            );
+            item = tree_insert(self.tree, TVI_ROOT, TVI_LAST, "Linux", icon, icon, 0);
         }
         self.sync_item(item, Path::new(linux::root()), &distributions);
     }
@@ -2262,7 +2188,7 @@ impl App {
         if tree_next(self.tree, TVGN_CHILD, item) != 0 {
             return;
         }
-        let path = self.tree_item_path(item);
+        let path = tree_item_path(self.tree, item);
         let _busy = BusyCursor::for_folder(&path);
         let folders = self.read_folder(&path, true).unwrap_or_default();
         if folders.is_empty() {
@@ -2337,29 +2263,10 @@ impl App {
     /// The tree item that a path starts from, and the names under it that lead to the folder.
     /// The item is 0 if the tree doesn't have it, as for a network share.
     fn tree_start(&self, path: &Path) -> (HTREEITEM, Vec<String>) {
+        use std::path::Component;
         if let Some((_, names)) = fs_model::linux_path(path) {
             return (self.linux(), names);
         }
-        // As in Explorer, a folder in OneDrive is shown under that, not under its drive.
-        self.tree_start_in_cloud(path)
-            .unwrap_or_else(|| self.tree_start_on_drive(path))
-    }
-
-    /// `tree_start` for a folder in OneDrive or the like, if that is in the tree.
-    fn tree_start_in_cloud(&self, path: &Path) -> Option<(HTREEITEM, Vec<String>)> {
-        let clouds = self.clouds.borrow();
-        let pinned = clouds.iter().enumerate().filter(|(_, cloud)| cloud.pinned);
-        let (index, names) = pinned
-            .filter_map(|(index, cloud)| Some((index, fs_model::names_under(path, &cloud.path)?)))
-            // In case one is in another.
-            .min_by_key(|(_, names)| names.len())?;
-        drop(clouds);
-        Some((self.root(index as isize + 1), names))
-    }
-
-    /// `tree_start` for a folder's place under its drive.
-    fn tree_start_on_drive(&self, path: &Path) -> (HTREEITEM, Vec<String>) {
-        use std::path::Component;
         // An empty path is "This PC"; any other starts with a drive (or a network share).
         let mut item = self.this_pc();
         let mut names = Vec::new();
@@ -3245,6 +3152,7 @@ impl App {
 
     /// F5: searches again or, if there is no search, reads the folder again.
     fn reload(&self) {
+        self.update_clouds();
         let search = self.place().search;
         match search {
             Some(query) => self.start_search(query),
@@ -3282,7 +3190,6 @@ impl App {
         if item == self.this_pc() || item == self.linux() {
             self.sync_drives();
             self.sync_linux();
-            self.sync_clouds();
             return;
         }
         let state = send(
@@ -3319,7 +3226,8 @@ impl App {
         if current.starts_with(folder) {
             return false;
         }
-        for item in self.find_tree_items(folder) {
+        let item = self.find_tree_item(folder);
+        if item != 0 {
             self.reload_branch(item);
         }
         true
@@ -3472,7 +3380,7 @@ impl App {
         *self.entries.borrow_mut() = entries;
         self.file_icons.borrow_mut().clear();
         self.pictures.clear();
-        self.statuses.clear();
+        self.statuses.leave();
 
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
@@ -3841,7 +3749,8 @@ impl App {
     /// Adds and removes subfolders in `folder`'s branch of the tree, if it has been opened,
     /// to match `entries`. Unlike `reload_branch`, leaves the branches under it open.
     fn sync_branch(&self, folder: &Path, entries: &[Entry]) {
-        for item in self.find_tree_items(folder) {
+        let item = self.find_tree_item(folder);
+        if item != 0 {
             self.sync_item(item, folder, entries);
         }
     }
@@ -3901,6 +3810,15 @@ impl App {
         self.read_quick_links();
     }
 
+    /// Looks again at which clouds are set up, and brings the panel up to date with them.
+    fn update_clouds(&self) {
+        let clouds = cloud::clouds();
+        if *self.clouds.borrow() != clouds {
+            *self.clouds.borrow_mut() = clouds;
+            self.fill_quick_panel();
+        }
+    }
+
     /// Starts reading the links again. `show_quick_links` follows.
     fn read_quick_links(&self) {
         unsafe { KillTimer(self.main, TIMER_QUICK_CHANGED) };
@@ -3937,8 +3855,8 @@ impl App {
         }
     }
 
-    /// Puts Home and, unless the options say not to, the links in the Quick access panel: the
-    /// pinned ones and then those to folders used often.
+    /// Puts Home, OneDrive and, unless the options say not to, the links in the Quick access
+    /// panel: the pinned ones and then those to folders used often.
     fn fill_quick_panel(&self) {
         let links = if self.options.get().quick_access {
             self.quick_links.borrow().clone()
@@ -3952,6 +3870,14 @@ impl App {
             self.quick, TVI_ROOT, TVI_LAST, "Home", home, home, HOME_LINK,
         );
         tree_set_has_children(self.quick, item, false);
+        let clouds = self.clouds.borrow().clone();
+        for (index, cloud) in clouds.iter().enumerate().filter(|(_, cloud)| cloud.pinned) {
+            let icon = self.row_icon(cloud.icon);
+            let param = CLOUD_LINK - index as isize;
+            let name = &cloud.name;
+            let item = tree_insert(self.quick, TVI_ROOT, TVI_LAST, name, icon, icon, param);
+            tree_set_has_children(self.quick, item, false);
+        }
         if !links.is_empty() {
             let item = tree_insert(self.quick, TVI_ROOT, TVI_LAST, "", home, home, LINE_LINK);
             tree_set_has_children(self.quick, item, false);
@@ -4004,7 +3930,12 @@ impl App {
                 .iter()
                 .position(|link| recycle::same_path(&link.path, &current));
             let home = fs_model::is_home(&current).then_some(HOME_LINK);
-            home.or(link.map(|index| index as isize))
+            let clouds = self.clouds.borrow();
+            let cloud = clouds
+                .iter()
+                .position(|cloud| cloud.pinned && recycle::same_path(&cloud.path, &current));
+            home.or(cloud.map(|index| CLOUD_LINK - index as isize))
+                .or(link.map(|index| index as isize))
         } else {
             None
         };
@@ -4092,6 +4023,7 @@ impl App {
         match tree_item(self.quick, item).1 {
             HOME_LINK => Some(Target::Home),
             LINE_LINK => None,
+            param if param <= CLOUD_LINK => Some(Target::Cloud((CLOUD_LINK - param) as usize)),
             index => Some(Target::Quick(index as usize)),
         }
     }
@@ -4119,7 +4051,8 @@ impl App {
             return false;
         }
         if change.action == TVC_BYKEYBOARD {
-            let up = change.itemOld.lParam != HOME_LINK;
+            // The links are under it, and Home and OneDrive above.
+            let up = change.itemOld.lParam >= 0;
             let way = if up { TVGN_PREVIOUS } else { TVGN_NEXT };
             let item = tree_next(self.quick, way, change.itemNew.hItem);
             self.select_item(self.quick, item);
@@ -4140,19 +4073,32 @@ impl App {
 
     /// Goes to a link's folder.
     fn open_quick_link(&self, index: usize) {
-        let Some(link) = self.quick_links.borrow().get(index).cloned() else {
-            return;
-        };
+        let link = self.quick_links.borrow().get(index).cloned();
+        if let Some(link) = link {
+            self.open_from_panel(link.path);
+        }
+    }
+
+    /// Goes to the folder of OneDrive or the like.
+    fn open_cloud(&self, index: usize) {
+        let path = self.clouds.borrow().get(index).map(|c| c.path.clone());
+        if let Some(path) = path {
+            self.open_from_panel(path);
+        }
+    }
+
+    /// Goes to a folder that was picked in the Quick access panel or on the Home page.
+    fn open_from_panel(&self, path: PathBuf) {
         if self.options.get().link_in_tree {
-            self.go_to(&link.path);
+            self.go_to(&path);
         } else {
             // Leaves the tree as it is, with nothing selected.
-            self.record_history(&link.path);
+            self.record_history(&path);
             self.quiet_select.set(true);
             self.select_tree_item(0);
             self.quiet_select.set(false);
-            if !recycle::same_path(&self.current.borrow(), &link.path) || self.searching() {
-                self.show_folder(link.path);
+            if !recycle::same_path(&self.current.borrow(), &path) || self.searching() {
+                self.show_folder(path);
             }
             self.update_buttons();
         }
@@ -4167,6 +4113,7 @@ impl App {
         }
         let items = match target {
             Target::Home => return None,
+            Target::Cloud(_) => vec![(self.target_path(target)?, true)],
             // Nor can "This PC" and Linux be pinned.
             Target::Tree(_) => vec![(self.target_path(target)?, true)],
             Target::Item(_) if self.archived_selected() => return None,
@@ -4721,11 +4668,6 @@ impl App {
         }
         // Removing the selected folder from the tree would select, and show, another one.
         self.quiet_select.set(true);
-        let mut root = tree_next(self.tree, TVGN_ROOT, 0);
-        while root != 0 && self.is_cloud_root(root) {
-            self.reread_branches(root);
-            root = tree_next(self.tree, TVGN_NEXT, root);
-        }
         for root in [self.this_pc(), self.linux()] {
             // Without Linux that is 0, whose first child would be This PC.
             let mut item = match root {
@@ -4895,7 +4837,7 @@ impl App {
             self.reload_branch(item);
             return;
         }
-        let path = self.tree_item_path(item);
+        let path = tree_item_path(self.tree, item);
         if let Ok(folders) = self.read_folder(&path, true) {
             self.sync_item(item, &path, &folders);
             child = tree_next(self.tree, TVGN_CHILD, item);
@@ -6278,12 +6220,13 @@ impl App {
     /// The path of a target. "This PC" has none, and Linux none that files can be in.
     fn target_path(&self, target: Target) -> Option<PathBuf> {
         let path = match target {
-            Target::Tree(item) => self.tree_item_path(item),
+            Target::Tree(item) => tree_item_path(self.tree, item),
             Target::Item(index) => {
                 let name = self.entries.borrow().get(index as usize)?.name.clone();
                 self.current.borrow().join(name)
             }
             Target::Quick(index) => self.quick_links.borrow().get(index)?.path.clone(),
+            Target::Cloud(index) => self.clouds.borrow().get(index)?.path.clone(),
             Target::CurrentFolder => self.current.borrow().clone(),
             Target::Home => return None,
         };
@@ -6425,11 +6368,9 @@ impl App {
     fn can_delete(&self, target: Target) -> bool {
         match target {
             Target::Tree(item) => {
-                // Neither a root nor a drive or distribution, which are right under one.
+                // Neither a root nor right under one.
                 let parent = tree_next(self.tree, TVGN_PARENT, item);
-                parent != 0
-                    && (tree_next(self.tree, TVGN_PARENT, parent) != 0
-                        || self.is_cloud_root(parent))
+                parent != 0 && tree_next(self.tree, TVGN_PARENT, parent) != 0
             }
             // Not while the recent files are closed, and can't be seen.
             Target::Item(index) => {
@@ -6438,7 +6379,7 @@ impl App {
                     && !self.is_in_archive(index)
                     && !self.archived_selected()
             }
-            Target::Quick(_) | Target::CurrentFolder | Target::Home => false,
+            Target::Quick(_) | Target::Cloud(_) | Target::CurrentFolder | Target::Home => false,
         }
     }
 
@@ -6476,10 +6417,10 @@ impl App {
     /// If something is too big for the Recycle Bin, Windows warns before deleting it for good.
     fn delete(&self, target: Target) {
         let paths = match target {
-            Target::Tree(item) => vec![self.tree_item_path(item)],
+            Target::Tree(item) => vec![tree_item_path(self.tree, item)],
             // A right-click selects the clicked item, so act on the whole selection.
             Target::Item(_) => fs_model::without_nested(self.selected_list_paths()),
-            Target::Quick(_) | Target::CurrentFolder | Target::Home => return,
+            Target::Quick(_) | Target::Cloud(_) | Target::CurrentFolder | Target::Home => return,
         };
         if paths.is_empty() {
             return;
@@ -6684,7 +6625,7 @@ impl App {
                 SetFocus(self.list);
                 SendMessageW(self.list, LVM_EDITLABELW, index as usize, 0);
             },
-            Target::Quick(_) | Target::CurrentFolder | Target::Home => {}
+            Target::Quick(_) | Target::Cloud(_) | Target::CurrentFolder | Target::Home => {}
         }
     }
 
@@ -6742,11 +6683,7 @@ impl App {
 
     /// Finds a folder's item in the tree, without opening any branches.
     fn find_tree_item(&self, path: &Path) -> HTREEITEM {
-        self.find_from(self.tree_start(path))
-    }
-
-    /// Finds the item that `tree_start` leads to, or 0.
-    fn find_from(&self, (mut item, names): (HTREEITEM, Vec<String>)) -> HTREEITEM {
+        let (mut item, names) = self.tree_start(path);
         for name in names {
             if item == 0 {
                 return 0;
@@ -6756,22 +6693,11 @@ impl App {
         item
     }
 
-    /// Every item that a folder has in the tree. One in OneDrive can have two: under that, and
-    /// under its drive.
-    fn find_tree_items(&self, path: &Path) -> Vec<HTREEITEM> {
-        let item = self.find_tree_item(path);
-        let on_drive = match self.tree_start_in_cloud(path) {
-            Some(_) => self.find_from(self.tree_start_on_drive(path)),
-            None => 0,
-        };
-        let items = [item, on_drive].into_iter();
-        items.filter(|&item| item != 0).collect()
-    }
-
     /// Brings both panes up to date after `from` was renamed to `to`.
     fn after_rename(&self, from: &Path, to: &Path) {
         // Rename the folder in the tree, if it's there, and keep its siblings in order.
-        for item in self.find_tree_items(from) {
+        let item = self.find_tree_item(from);
+        if item != 0 {
             let mut text = wide(
                 &to.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -6850,7 +6776,7 @@ impl App {
     /// Paths to copy or cut: the selected list items, or a folder in the tree.
     fn paths_for_clipboard(&self, target: Target) -> Vec<PathBuf> {
         match target {
-            Target::Tree(item) if self.can_delete(target) => vec![self.tree_item_path(item)],
+            Target::Tree(item) if self.can_delete(target) => vec![tree_item_path(self.tree, item)],
             Target::Item(_) if self.can_delete(target) => self.selected_list_paths(),
             _ => Vec::new(),
         }
@@ -6888,14 +6814,16 @@ impl App {
     fn set_cut(&self, paths: Vec<PathBuf>) {
         let old = std::mem::replace(&mut *self.cut.borrow_mut(), paths);
         for path in &old {
-            for item in self.find_tree_items(path) {
+            let item = self.find_tree_item(path);
+            if item != 0 {
                 let hidden = tree_item(self.tree, item).1 != 0;
                 tree_set_faded(self.tree, item, hidden);
             }
         }
         let new = self.cut.borrow().clone();
         for path in &new {
-            for item in self.find_tree_items(path) {
+            let item = self.find_tree_item(path);
+            if item != 0 {
                 tree_set_faded(self.tree, item, true);
             }
         }
@@ -7278,7 +7206,9 @@ impl App {
                 Target::Tree(item) => tree_item_rect(self.tree, item, true),
                 Target::Item(index) => Some(self.item_rect(index, LVIR_BOUNDS)),
                 Target::Quick(index) if control == self.tiles => Some(self.tile_rect(index)),
-                Target::Quick(_) | Target::Home => tree_item_rect(self.quick, quick_item, true),
+                Target::Quick(_) | Target::Cloud(_) | Target::Home => {
+                    tree_item_rect(self.quick, quick_item, true)
+                }
                 Target::CurrentFolder => None,
             };
             let rc = rc.unwrap_or_default();
@@ -7459,6 +7389,7 @@ impl App {
             (MENU_RUN_AS_ADMIN, _) => self.run_as_admin(target),
             (MENU_LOCATION, Target::Item(index)) => self.open_location(index),
             (MENU_OPEN, Target::Quick(index)) => self.open_quick_link(index),
+            (MENU_OPEN, Target::Cloud(index)) => self.open_cloud(index),
             (MENU_OPEN, Target::Home) => self.go_home(),
             (MENU_PIN, _) => {
                 if let Some(choice) = pin_choice {
@@ -7642,6 +7573,10 @@ impl App {
                 let icon = self.quick_links.borrow().get(index)?.icon;
                 self.row_icon(icon)
             }
+            Target::Cloud(index) => {
+                let icon = self.clouds.borrow().get(index)?.icon;
+                self.row_icon(icon)
+            }
             Target::Home => self.row_icon(home_icon()?),
             Target::CurrentFolder => return None,
         };
@@ -7745,7 +7680,7 @@ impl App {
             };
             let item = send(self.tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize);
             if item != 0 && hit.flags & TVHT_ONITEM != 0 {
-                return (Some(self.tree_item_path(item)), (self.tree, item));
+                return (Some(tree_item_path(self.tree, item)), (self.tree, item));
             }
             return (None, none);
         }
@@ -8014,8 +7949,8 @@ impl App {
                         self.paint_line(draw);
                         CDRF_SKIPDEFAULT as isize
                     }
-                    // Home has no pin.
-                    CDDS_ITEMPREPAINT if draw.nmcd.lItemlParam == HOME_LINK => 0,
+                    // Home and OneDrive have no pin.
+                    CDDS_ITEMPREPAINT if draw.nmcd.lItemlParam < 0 => 0,
                     CDDS_ITEMPREPAINT => CDRF_NOTIFYPOSTPAINT as isize,
                     CDDS_ITEMPOSTPAINT => {
                         let index = draw.nmcd.lItemlParam as usize;
@@ -8039,6 +7974,7 @@ impl App {
                 };
                 let link = match self.quick_target(item) {
                     Some(Target::Quick(index)) => Some(index),
+                    Some(Target::Cloud(index)) => Some((CLOUD_LINK - index as isize) as usize),
                     Some(_) => Some(HOME_LINK as usize),
                     None => None,
                 };
@@ -8087,7 +8023,7 @@ impl App {
                     return Some(0);
                 }
                 let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
-                let path = self.tree_item_path(nm.itemNew.hItem);
+                let path = tree_item_path(self.tree, nm.itemNew.hItem);
                 self.record_history(&path);
                 self.show_folder(path);
                 self.update_buttons();
@@ -8296,7 +8232,7 @@ impl App {
                 let nm = unsafe { &*(hdr as *const NMTVDISPINFOW) };
                 if !nm.item.pszText.is_null() {
                     let typed = unsafe { from_wide_ptr(nm.item.pszText) };
-                    let path = self.tree_item_path(nm.item.hItem);
+                    let path = tree_item_path(self.tree, nm.item.hItem);
                     self.rename(&path, &typed, true);
                 }
                 // The tree's text is updated by `after_rename` if the rename happened.
@@ -8479,6 +8415,9 @@ impl App {
                 self.refresh_statuses();
             }
             WM_QUICK_OPEN if wparam as isize == HOME_LINK => self.go_home(),
+            WM_QUICK_OPEN if wparam as isize <= CLOUD_LINK => {
+                self.open_cloud((CLOUD_LINK - wparam as isize) as usize)
+            }
             WM_QUICK_OPEN => self.open_quick_link(wparam),
             WM_QUICK_READ => unsafe {
                 SetTimer(hwnd, TIMER_QUICK_LINKS, 1, None);
@@ -10123,7 +10062,8 @@ pub fn run() {
                 .set_icons_only(options.explorer.icons_only, options.share);
             app.set_clicks();
             app.size_rows();
-            app.fill_tree();
+            app.add_this_pc();
+            *app.clouds.borrow_mut() = cloud::clouds();
             app.fill_quick_panel();
             app.update_buttons();
             app.update_status();
