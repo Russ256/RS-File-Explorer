@@ -588,13 +588,17 @@ function Wait-For([scriptblock] $condition, [int] $seconds = 8) {
     $end = (Get-Date).AddSeconds($seconds)
     $waited = $false
     do {
-        if (& $condition) {
+        # A window that closes while it is being asked something gives an error.
+        $problem = $null
+        try { $holds = & $condition } catch { $holds = $false; $problem = $_ }
+        if ($holds) {
             if ($waited) { Wait-Quiet 200 }
             return $true
         }
         $waited = $true
         Start-Sleep -Milliseconds 50
     } while ((Get-Date) -lt $end)
+    if ($problem) { Write-Host "      $problem" }
     return $false
 }
 
