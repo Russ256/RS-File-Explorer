@@ -1021,6 +1021,13 @@ try {
     Check 'a downloaded file is shown as one' { (Get-Status 'here.txt') -like '*Available on this device*' }
     Write-Host "      $('here.txt', 'online.txt', 'program.exe', 'Papers' | ForEach-Object { "[$_] $(Get-Status $_)" })"
     Save-Screen '22-cloud'
+    # The keyboard is in the panel after the click.
+    Send-Keys '{RIGHT}'
+    Check 'a cloud expands where it is' {
+        $root, $row = (Find-InTree 'Pretend Cloud'), (Find-InTree 'Papers')
+        $row -and $row.Top -gt $root.Top -and $row.Top -lt (Find-InTree 'Videos').Top
+    }
+    Save-Screen '22-cloud-expanded'
     Set-Content "$cloud\fresh.txt" 'not uploaded yet'
     Check 'a new file in a cloud appears' { Find-Item 'fresh.txt' }
     Start-Sleep 2
@@ -1055,9 +1062,25 @@ try {
     Click-Item 'Papers'
     Send-Keys '{ENTER}'
     Check 'a folder in a cloud opens' { Find-Item 'paper.txt' }
+    # Under This PC the tree would have opened down to it.
+    Check 'it is shown under the cloud, not under This PC' {
+        @([Native]::TreeRows($app.MainWindowHandle) | Where-Object Name -ceq 'Papers').Count -eq 1
+    }
+    Save-Screen '22-cloud-folder'
     Send-Keys '^+n'
     Send-Keys 'Fresh{ENTER}'
     Check 'a folder can be made in a cloud' { Test-Path "$cloud\Papers\Fresh" }
+    Click-InTree 'Papers'
+    Send-Keys '{RIGHT}'
+    Click-InTree 'Fresh'
+    Check 'a folder under a cloud opens with a click' { -not (Find-Item 'Fresh') -and -not (Find-Item 'paper.txt') }
+    Send-Keys '{F2}'
+    Send-Keys 'Renamed{ENTER}'
+    Check 'a folder under a cloud is renamed' { (Test-Path "$cloud\Papers\Renamed") -and (Find-InTree 'Renamed') }
+    Save-Screen '22-cloud-deeper'
+    Send-Keys '{DELETE}'
+    Check 'a folder under a cloud is deleted' { -not (Test-Path "$cloud\Papers\Renamed") -and -not (Find-InTree 'Renamed') }
+    Check 'its parent is shown then' { Find-Item 'paper.txt' }
     Click-InTree 'Pretend Cloud' -Right
     Check 'a cloud itself can be opened but not deleted' { (Find-MenuItem 'Open') -and -not (Find-MenuItem 'Delete') }
     Check-MenuIcons 'a cloud'
