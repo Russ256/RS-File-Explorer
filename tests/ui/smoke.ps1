@@ -264,11 +264,105 @@ public static class Native {
         return new int[] { rect.Right - 150, rect.Bottom - 60 };
     }
 
+    // What screen readers say of a row besides its name: the text of its other columns.
+    public static string Describe(IntPtr main, string name) {
+        Guid kind = typeof(IAccessible).GUID;
+        IAccessible all;
+        if (AccessibleObjectFromWindow(List(main), 0xFFFFFFFC, ref kind, out all) != 0) return null;
+        for (int child = 1; child <= all.accChildCount; child++) {
+            try {
+                if (all.get_accName(child) == name) return all.get_accDescription(child);
+            } catch (Exception) { }
+        }
+        return null;
+    }
+
     // How many groups the list shows, or 0 if it isn't grouped.
     public static int Groups(IntPtr main) {
         IntPtr list = List(main);
         if (SendMessageW(list, 0x1000 + 175, IntPtr.Zero, IntPtr.Zero) == IntPtr.Zero) return 0; // LVM_ISGROUPVIEWENABLED
         return (int)SendMessageW(list, 0x1000 + 152, IntPtr.Zero, IntPtr.Zero); // LVM_GETGROUPCOUNT
+    }
+}
+'@
+
+# Makes a folder that Windows takes for a cloud's, as OneDrive does with its own. No program looks
+# after it, so nothing is ever uploaded or downloaded.
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class PretendCloud {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Registration {
+        public int Size;
+        public string Name, Version;
+        public IntPtr Identity;
+        public int IdentityLength;
+        public IntPtr FileIdentity;
+        public int FileIdentityLength;
+        public Guid Id;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Policies {
+        public int Size;
+        public ushort Hydration, HydrationModifier, Population, PopulationModifier;
+        public int InSync, HardLinks, Management;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Placeholder {
+        public string Name;
+        public long Created, Accessed, Written, Changed;
+        public uint Attributes;
+        public long Length;
+        public IntPtr Identity;
+        public int IdentityLength, Flags, Result;
+        public long Usn;
+    }
+    [DllImport("cldapi.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void CfRegisterSyncRoot(string path, ref Registration registration, ref Policies policies, int flags);
+    [DllImport("cldapi.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void CfUnregisterSyncRoot(string path);
+    [DllImport("cldapi.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void CfCreatePlaceholders(string folder, [In, Out] Placeholder[] items, int count, int flags, out int made);
+    [DllImport("cldapi.dll", PreserveSig = false)]
+    static extern void CfConvertToPlaceholder(IntPtr file, byte[] identity, int length, int flags, IntPtr usn, IntPtr overlapped);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+
+    public static void Register(string folder) {
+        Registration registration = new Registration();
+        registration.Size = Marshal.SizeOf(registration);
+        registration.Name = "Pretend Cloud";
+        registration.Version = "1";
+        registration.Id = new Guid("7f0c3a52-31c5-4f43-8a4e-5b7d1c0f9e21");
+        Policies policies = new Policies();
+        policies.Size = Marshal.SizeOf(policies);
+        policies.Hydration = 2;  // CF_HYDRATION_POLICY_FULL
+        policies.Population = 3; // CF_POPULATION_POLICY_ALWAYS_FULL
+        CfRegisterSyncRoot(folder, ref registration, ref policies, 0);
+    }
+    public static void Unregister(string folder) { CfUnregisterSyncRoot(folder); }
+
+    // A file that is online only.
+    public static void AddOnline(string folder, string name) {
+        IntPtr identity = Marshal.StringToHGlobalUni(name);
+        long now = DateTime.Now.ToFileTime();
+        Placeholder[] items = { new Placeholder {
+            Name = name, Created = now, Accessed = now, Written = now, Changed = now,
+            Attributes = 0x20, Length = 5000, Identity = identity, IdentityLength = 2 * name.Length,
+            Flags = 2 /* CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC */ } };
+        int made;
+        CfCreatePlaceholders(folder, items, 1, 0, out made);
+        Marshal.FreeHGlobal(identity);
+    }
+
+    // Has the cloud take in a file or folder that is there, as if it had been uploaded.
+    public static void TakeIn(string path) {
+        IntPtr file = CreateFileW(path, 0x40000000, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (file == (IntPtr)(-1)) throw new Win32Exception();
+        try {
+            CfConvertToPlaceholder(file, new byte[] { 1 }, 1, 1 /* CF_CONVERT_FLAG_MARK_IN_SYNC */, IntPtr.Zero, IntPtr.Zero);
+        } finally { CloseHandle(file); }
     }
 }
 '@
@@ -590,6 +684,52 @@ $linuxKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
 $fakeLinux = "$linuxKey\{00000000-0000-0000-0000-0000$('{0:x8}' -f $PID)}"
 $hadLinuxKey = Test-Path $linuxKey
 
+# What a cloud's program puts in the registry to be in Explorer's navigation pane, and for Explorer
+# to show the status of its files.
+$cloud = Join-Path $env:SystemDrive "\rsfe-cloud-$PID"
+$cloudClass = '{5b1de9b6-6a0a-4c0e-9d0c-2f6a3c1b7e44}'
+$cloudKey = "HKCU:\Software\Classes\CLSID\$cloudClass"
+$cloudPlace = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\$cloudClass"
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$cloudRoot = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\PretendCloud!$sid!Test"
+function Add-Cloud {
+    New-Item -ItemType Directory "$cloud\Papers\Old" -Force | Out-Null
+    [PretendCloud]::Register($cloud)
+    Set-Content "$cloud\here.txt" 'here'
+    Set-Content "$cloud\Papers\paper.txt" 'paper'
+    foreach ($item in 'here.txt', 'Papers\paper.txt', 'Papers\Old', 'Papers') { [PretendCloud]::TakeIn("$cloud\$item") }
+    [PretendCloud]::AddOnline($cloud, 'online.txt')
+    [PretendCloud]::AddOnline($cloud, 'program.exe')
+
+    New-Item "$cloudRoot\UserSyncRoots" -Force | Out-Null
+    Set-ItemProperty "$cloudRoot\UserSyncRoots" $sid $cloud
+    Set-ItemProperty $cloudRoot 'DisplayNameResource' 'Pretend Cloud'
+    Set-ItemProperty $cloudRoot 'IconResource' '%SystemRoot%\system32\imageres.dll,-1043' -Type ExpandString
+    Set-ItemProperty $cloudRoot 'Flags' 34 -Type DWord
+
+    New-Item "$cloudKey\Instance\InitPropertyBag", "$cloudKey\DefaultIcon", "$cloudKey\InProcServer32", "$cloudKey\ShellFolder", $cloudPlace -Force | Out-Null
+    Set-Item $cloudKey 'Pretend Cloud'
+    Set-ItemProperty $cloudKey 'System.IsPinnedToNameSpaceTree' 1 -Type DWord
+    Set-ItemProperty $cloudKey 'SortOrderIndex' 0x42 -Type DWord
+    Set-ItemProperty "$cloudKey\DefaultIcon" '(default)' '%SystemRoot%\system32\imageres.dll,-1043' -Type ExpandString
+    Set-ItemProperty "$cloudKey\InProcServer32" '(default)' '%SystemRoot%\system32\shell32.dll' -Type ExpandString
+    Set-ItemProperty "$cloudKey\Instance" 'CLSID' '{0E5AAE11-A475-4c5b-AB00-C66DE400274E}'
+    Set-ItemProperty "$cloudKey\Instance\InitPropertyBag" 'Attributes' 0x11 -Type DWord
+    Set-ItemProperty "$cloudKey\Instance\InitPropertyBag" 'TargetFolderPath' $cloud -Type ExpandString
+    Set-ItemProperty "$cloudKey\ShellFolder" 'FolderValueFlags' 0x28 -Type DWord
+    Set-ItemProperty "$cloudKey\ShellFolder" 'Attributes' ([BitConverter]::ToInt32([BitConverter]::GetBytes(0xF080004DL), 0)) -Type DWord
+    Set-Item $cloudPlace 'Pretend Cloud'
+}
+function Remove-Cloud {
+    Remove-Item -Recurse $cloudPlace, $cloudKey, $cloudRoot -ErrorAction SilentlyContinue
+    if (Test-Path $cloud) {
+        try { [PretendCloud]::Unregister($cloud) } catch { Write-Host "$_" }
+        Remove-Item -Recurse -Force $cloud -ErrorAction SilentlyContinue
+    }
+}
+function Get-Status([string] $name) { "$([Native]::Describe($app.MainWindowHandle, $name))" }
+function Get-CloudAttributes([string] $name) { [int][System.IO.File]::GetAttributes("$cloud\$name") }
+
 $app = $null
 try {
     # What it says if it panics is kept, to be shown if it stops by itself.
@@ -842,6 +982,79 @@ try {
     Send-Keys '^l'
     Send-Keys "$folder{ENTER}"
     Check 'back from Linux' { Find-Item 'one.txt' }
+
+    # OneDrive, for which another cloud stands in, as it needs an account.
+    Add-Cloud
+    Write-Host "      attributes: $('here.txt', 'online.txt', 'Papers' | ForEach-Object { '{0} 0x{1:x}' -f $_, (Get-CloudAttributes $_) })"
+    Click-InTree 'This PC'
+    Send-Keys '{F5}'
+    Check 'a cloud is in the tree' { Find-InTree 'Pretend Cloud' }
+    Check 'a cloud is above This PC' { (Find-InTree 'Pretend Cloud').Top -lt (Find-InTree 'This PC').Top }
+    Click-InTree 'Pretend Cloud'
+    Check 'the files of a cloud are listed' { (Find-Item 'here.txt') -and (Find-Item 'online.txt') }
+    Check 'an online file is shown as one' { (Get-Status 'online.txt') -like '*Available when online*' }
+    Check 'a downloaded file is shown as one' { (Get-Status 'here.txt') -like '*Available on this device*' }
+    Write-Host "      $('here.txt', 'online.txt', 'program.exe', 'Papers' | ForEach-Object { "[$_] $(Get-Status $_)" })"
+    Save-Screen '22-cloud'
+    Set-Content "$cloud\fresh.txt" 'not uploaded yet'
+    Check 'a new file in a cloud appears' { Find-Item 'fresh.txt' }
+    Start-Sleep 2
+    Write-Host "      [fresh.txt] $(Get-Status 'fresh.txt')"
+
+    Click-Item 'here.txt' -Right
+    Check-MenuIcons 'a file in a cloud'
+    Click-Menu 'Always keep on this device'
+    Check 'a file is always kept' { (Get-CloudAttributes 'here.txt') -band 0x80000 }
+    Check 'a file that is kept is shown as one' { (Get-Status 'here.txt') -like '*Always available on this device*' }
+    Click-Item 'online.txt' -Right
+    Check 'an online file has no space to free up' {
+        (Find-MenuItem 'Always keep on this device') -and -not (Find-MenuItem 'Free up space')
+    }
+    Send-Keys '{ESC}'
+    Click-Item 'Papers' -Right
+    Click-Menu 'Always keep on this device'
+    Check 'a folder is kept with what is in it' {
+        (Get-CloudAttributes 'Papers') -band (Get-CloudAttributes 'Papers\paper.txt') -band 0x80000
+    }
+    Start-Sleep 1
+    Save-Screen '22-cloud-kept'
+    Click-Item 'here.txt' -Right
+    Save-Screen '22-cloud-kept-menu'
+    Click-Menu 'Always keep on this device'
+    Check 'a file is no longer always kept' { -not ((Get-CloudAttributes 'here.txt') -band 0x180000) }
+    Click-Item 'here.txt' -Right
+    Click-Menu 'Free up space'
+    Check 'the space of a file is to be freed up' { (Get-CloudAttributes 'here.txt') -band 0x100000 }
+    Check 'nothing was downloaded' { (Get-CloudAttributes 'program.exe') -band 0x400000 }
+
+    # The folders of a cloud are in the tree twice, there and under the drive.
+    Click-Item 'Papers'
+    Send-Keys '{ENTER}'
+    Check 'a folder in a cloud opens' { Find-Item 'paper.txt' }
+    Check 'a folder in a cloud is found under it' { (Find-InTree 'Papers').Top -lt (Find-InTree 'This PC').Top }
+    Send-Keys '^+n'
+    Send-Keys 'Fresh{ENTER}'
+    Check 'a folder can be made in a cloud' { Test-Path "$cloud\Papers\Fresh" }
+    Click-InTree 'Papers' -Right
+    Check 'a folder right in a cloud can be deleted from the tree' { Find-MenuItem 'Delete' }
+    Send-Keys '{ESC}'
+    Click-InTree 'Pretend Cloud' -Right
+    Check 'a cloud itself can not' { (Find-MenuItem 'Open') -and -not (Find-MenuItem 'Delete') }
+    Check-MenuIcons 'a cloud'
+    Send-Keys '{ESC}'
+
+    Send-Keys '^l'
+    Send-Keys "$folder{ENTER}"
+    Check 'back from a cloud' { Find-Item 'one.txt' }
+    Check 'other folders have no Status column' { (Get-Status 'one.txt') -notlike '*vailable*' }
+    Save-Screen '22-after-cloud'
+    Remove-Cloud
+    Click-InTree 'This PC'
+    Send-Keys '{F5}'
+    Check 'a cloud that was removed goes' { -not (Find-InTree 'Pretend Cloud') }
+    Send-Keys '^l'
+    Send-Keys "$folder{ENTER}"
+    Check 'the folder is back' { Find-Item 'one.txt' }
 
     # The spacing of the menus and their submenus.
     Click-Item 'one.txt' -Right
@@ -1863,6 +2076,7 @@ try {
         $app.WaitForExit(5000) | Out-Null
     }
     Remove-Item -Recurse -Force $folder -ErrorAction SilentlyContinue
+    Remove-Cloud
     Remove-Item $fakeLinux -ErrorAction SilentlyContinue
     if (-not $hadLinuxKey -and -not (Get-ChildItem $linuxKey -ErrorAction SilentlyContinue)) { Remove-Item $linuxKey -ErrorAction SilentlyContinue }
     foreach ($name in $settings) { Set-Setting $name $before[$name] }

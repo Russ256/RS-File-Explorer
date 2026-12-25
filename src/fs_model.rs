@@ -270,11 +270,13 @@ pub enum Column {
     Attributes = 7,
     /// The folder an item is in. Only search results have it.
     Folder = 8,
+    /// Whether an item in OneDrive is on this device. Only folders kept in a cloud have it.
+    Status = 9,
 }
 
 impl Column {
     /// Every column, in the order they are shown and listed in the headings' menu.
-    pub const ALL: [Column; 9] = [
+    pub const ALL: [Column; 10] = [
         Column::Name,
         Column::Modified,
         Column::Type,
@@ -284,12 +286,23 @@ impl Column {
         Column::Extension,
         Column::Attributes,
         Column::Folder,
+        Column::Status,
     ];
 
-    /// The columns to choose from, which outside of a search leave out Folder path.
+    /// The columns to choose from, which outside of a search leave out Folder path. Status is
+    /// never one: it comes and goes by itself, and can't be sorted by.
     pub fn choices(searching: bool) -> &'static [Column] {
-        let count = Column::ALL.len() - usize::from(!searching);
-        &Column::ALL[..count]
+        let end = if searching {
+            Column::Status
+        } else {
+            Column::Folder
+        };
+        &Column::ALL[..end as usize]
+    }
+
+    /// Whether the contents can be sorted, grouped and filtered by it.
+    pub fn can_sort(self) -> bool {
+        self != Column::Status
     }
 
     /// The heading, with the name Explorer gives it.
@@ -304,6 +317,7 @@ impl Column {
             Column::Extension => "File extension",
             Column::Attributes => "Attributes",
             Column::Folder => "Folder path",
+            Column::Status => "Status",
         }
     }
 
@@ -313,6 +327,7 @@ impl Column {
             Column::Name | Column::Folder => 320,
             Column::Size | Column::Attributes => 100,
             Column::Extension => 120,
+            Column::Status => 70,
             _ => 150,
         }
     }
@@ -388,15 +403,20 @@ impl Columns {
         Columns::new([Name, Accessed, Folder])
     }
 
-    /// The columns to show for a search, or for a folder. Folder path is always there for a
-    /// search, after Name unless it was dragged elsewhere, and never otherwise.
-    pub fn for_search(self, searching: bool) -> Columns {
-        if searching == self.contains(Column::Folder) {
-            return self;
-        }
+    /// The columns to show for a search, or for a folder, which may be `in_cloud`. A search
+    /// always has Folder path, and a folder in the cloud Status, after Name unless it was
+    /// dragged elsewhere. Otherwise they are never there.
+    pub fn for_page(self, searching: bool, in_cloud: bool) -> Columns {
+        let extra = match (searching, in_cloud) {
+            (true, _) => Some(Column::Folder),
+            (false, true) => Some(Column::Status),
+            (false, false) => None,
+        };
+        let missing = extra.filter(|&column| !self.contains(column));
         Columns::new(self.left_to_right().flat_map(|column| {
-            let kept = (column != Column::Folder).then_some(column);
-            let added = (searching && column == Column::Name).then_some(Column::Folder);
+            let comes_and_goes = matches!(column, Column::Folder | Column::Status);
+            let kept = (!comes_and_goes || extra == Some(column)).then_some(column);
+            let added = missing.filter(|_| column == Column::Name);
             kept.into_iter().chain(added)
         }))
     }
@@ -517,6 +537,100 @@ pub fn attribute_letters(attributes: u32) -> String {
         .collect()
 }
 
+/// How an item in OneDrive, or another cloud that works with Windows as it does, is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudStatus {
+    /// Downloaded when it is opened.
+    OnlineOnly,
+    /// Downloaded, until space is freed up.
+    Available,
+    /// To be kept on this device.
+    AlwaysAvailable,
+    /// Being uploaded or downloaded, or waiting to be.
+    Syncing,
+    Error,
+    Warning,
+    /// Left out of the cloud.
+    Excluded,
+}
+
+/// The file attribute of what is always kept on this device.
+pub const PINNED: u32 = 0x80000;
+/// That of what is to be online only.
+pub const UNPINNED: u32 = 0x100000;
+/// That of a file whose contents, or part of them, aren't on this device.
+const RECALL_ON_DATA_ACCESS: u32 = 0x400000;
+
+/// Whether reading a file would first download it. Only folders are read otherwise.
+pub fn is_online_only(attributes: u32) -> bool {
+    attributes & RECALL_ON_DATA_ACCESS != 0
+}
+
+impl CloudStatus {
+    /// From Windows' own System.StorageProviderState property.
+    pub fn from_state(state: u32) -> Option<CloudStatus> {
+        Some(match state {
+            1 => CloudStatus::OnlineOnly,
+            2 => CloudStatus::Available,
+            3 => CloudStatus::AlwaysAvailable,
+            4..=6 | 10 => CloudStatus::Syncing,
+            7 => CloudStatus::Error,
+            8 => CloudStatus::Warning,
+            9 => CloudStatus::Excluded,
+            _ => return None,
+        })
+    }
+
+    /// What the file attributes say for certain. They don't tell whether a file has been
+    /// uploaded yet, nor whether what is in a folder is on this device.
+    pub fn from_attributes(attributes: u32) -> Option<CloudStatus> {
+        if is_online_only(attributes) || attributes & UNPINNED != 0 {
+            Some(CloudStatus::OnlineOnly)
+        } else {
+            (attributes & PINNED != 0).then_some(CloudStatus::AlwaysAvailable)
+        }
+    }
+
+    /// In Explorer's words.
+    pub fn text(self) -> &'static str {
+        match self {
+            CloudStatus::OnlineOnly => "Available when online",
+            CloudStatus::Available => "Available on this device",
+            CloudStatus::AlwaysAvailable => "Always available on this device",
+            CloudStatus::Syncing => "Sync pending",
+            CloudStatus::Error => "Sync error",
+            CloudStatus::Warning => "Sync warning",
+            CloudStatus::Excluded => "Excluded from sync",
+        }
+    }
+}
+
+/// What the right-click menu offers for items in the cloud, given their attributes: whether all
+/// are always kept on this device already, and whether there may be space to free up.
+pub fn cloud_choices(attributes: &[u32]) -> (bool, bool) {
+    let all_kept = attributes.iter().all(|a| a & PINNED != 0);
+    let any_here = attributes.iter().any(|a| a & UNPINNED == 0);
+    (all_kept, any_here)
+}
+
+/// The names that lead from `folder` to `path`, if it is that folder or in it. Upper and lower
+/// case are the same.
+pub fn names_under(path: &Path, folder: &Path) -> Option<Vec<String>> {
+    let mut names = path.components();
+    for wanted in folder.components() {
+        let name = names.next()?;
+        let same = cmp_ignore_case(
+            &name.as_os_str().to_string_lossy(),
+            &wanted.as_os_str().to_string_lossy(),
+        );
+        if same.is_ne() {
+            return None;
+        }
+    }
+    let name = |name: std::path::Component| name.as_os_str().to_string_lossy().into_owned();
+    Some(names.map(name).collect())
+}
+
 fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
     // Most names are plain letters, which are much faster to compare as bytes. The rest, from
     // the first character that isn't, goes the long way.
@@ -556,6 +670,7 @@ pub fn sort_entries<'k>(
                 attribute_letters(a.attributes).cmp(&attribute_letters(b.attributes))
             }
             Column::Folder => cmp_ignore_case(a.folder(), b.folder()),
+            Column::Status => Ordering::Equal,
         };
         let column = if ascending { column } else { column.reverse() };
         b.is_dir
@@ -773,6 +888,7 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
                 letters => Group::new(0, letters),
             },
             Column::Folder => Group::new(0, entry.folder()),
+            Column::Status => Group::unspecified(),
         }
     }
 
@@ -2026,15 +2142,15 @@ mod tests {
         use Column::*;
         let shown = |columns: Columns| columns.left_to_right().collect::<Vec<_>>();
         let columns = Columns::new([Size, Name, Type]);
-        let searching = columns.for_search(true);
+        let searching = columns.for_page(true, false);
         assert_eq!(shown(searching), [Size, Name, Folder, Type]);
-        assert_eq!(searching.for_search(false), columns);
+        assert_eq!(searching.for_page(false, false), columns);
         // It stays where it was dragged to.
         let dragged = Columns::new([Folder, Name]);
-        assert_eq!(dragged.for_search(true), dragged);
-        assert_eq!(shown(dragged.for_search(false)), [Name]);
+        assert_eq!(dragged.for_page(true, false), dragged);
+        assert_eq!(shown(dragged.for_page(false, false)), [Name]);
         assert!(!Column::choices(false).contains(&Folder));
-        assert_eq!(Column::choices(true), Column::ALL);
+        assert!(Column::choices(true).contains(&Folder));
     }
 
     #[test]
@@ -2620,7 +2736,66 @@ mod tests {
         assert_eq!(shown(Columns::from_bits(0x3F33)), [Name, Type]);
         assert_eq!(shown(Columns::from_bits(u64::MAX)), [Name]);
         // Every column fits.
-        assert_eq!(shown(Columns::from_bits(0x9_8765_4321)), Column::ALL);
+        assert_eq!(shown(Columns::from_bits(0xA9_8765_4321)), Column::ALL);
+    }
+
+    #[test]
+    fn folders_in_the_cloud_have_a_status_column() {
+        use Column::*;
+        let shown = |c: Columns| c.left_to_right().collect::<Vec<_>>();
+        let columns = Columns::default();
+        let cloud = columns.for_page(false, true);
+        assert_eq!(shown(cloud), [Name, Status, Modified, Type, Size]);
+        assert_eq!(cloud.for_page(false, false), columns);
+        // Dragged to the front of all, it stays there.
+        let dragged = Columns::new([Status, Name]);
+        assert_eq!(dragged.for_page(false, true), dragged);
+        // A search has the folders instead.
+        assert_eq!(shown(dragged.for_page(true, true)), [Name, Folder]);
+        // It isn't a choice in the menus.
+        assert!(!Column::choices(false).contains(&Status));
+        assert!(!Column::choices(true).contains(&Status));
+        assert_eq!(Column::choices(true).last(), Some(&Folder));
+        assert_eq!(Column::choices(false).last(), Some(&Attributes));
+    }
+
+    #[test]
+    fn cloud_items_are_told_by_their_attributes() {
+        const FOLDER: u32 = 0x10;
+        const ONLINE: u32 = 0x501620;
+        const HERE: u32 = 0x420;
+        const KEPT: u32 = HERE | PINNED;
+        let status = CloudStatus::from_attributes;
+        assert_eq!(status(ONLINE), Some(CloudStatus::OnlineOnly));
+        // Not yet freed up, or not asked to be.
+        assert_eq!(status(HERE | UNPINNED), Some(CloudStatus::OnlineOnly));
+        assert_eq!(status(0x401620), Some(CloudStatus::OnlineOnly));
+        assert_eq!(status(KEPT), Some(CloudStatus::AlwaysAvailable));
+        // To be kept, but not downloaded yet.
+        assert_eq!(
+            status(ONLINE & !UNPINNED | PINNED),
+            Some(CloudStatus::OnlineOnly)
+        );
+        assert_eq!(status(HERE), None);
+        assert_eq!(status(FOLDER), None);
+
+        assert_eq!(cloud_choices(&[KEPT, KEPT]), (true, true));
+        assert_eq!(cloud_choices(&[KEPT, ONLINE]), (false, true));
+        assert_eq!(cloud_choices(&[ONLINE]), (false, false));
+        assert_eq!(cloud_choices(&[FOLDER]), (false, true));
+    }
+
+    #[test]
+    fn paths_are_found_in_the_cloud() {
+        let names = |path| names_under(Path::new(path), Path::new("/Users/Zoë/OneDrive"));
+        assert_eq!(names("/Users/Zoë/OneDrive"), Some(vec![]));
+        assert_eq!(
+            names("/users/ZOË/onedrive/Notes/2024/"),
+            Some(vec!["Notes".into(), "2024".into()])
+        );
+        assert_eq!(names("/Users/Zoë/OneDrive - Contoso"), None);
+        assert_eq!(names("/Users/Zoë"), None);
+        assert_eq!(names(""), None);
     }
 
     #[test]

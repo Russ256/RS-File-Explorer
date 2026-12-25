@@ -49,12 +49,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, PCWSTR, w};
 
 use crate::archive;
+use crate::cloud::{self, Cloud, Keep, Statuses, WM_CLOUD_STATUS};
 use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
 use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
-    self, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group, GroupColumns, GroupRun,
-    Grouping, History, PinChoice, SEARCH_FILTERS, View, Widths,
+    self, CloudStatus, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group,
+    GroupColumns, GroupRun, Grouping, History, PinChoice, SEARCH_FILTERS, View, Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -99,6 +100,8 @@ const TIMER_QUICK_LINKS: usize = 5;
 const TIMER_QUICK_CHANGED: usize = 6;
 /// Runs during a search, to show what it has found.
 const TIMER_SEARCH: usize = 7;
+/// Looks again at the status of items that are being uploaded or downloaded.
+const TIMER_SYNCING: usize = 8;
 /// How long to wait after a change before updating, in ms, so a burst (many files being
 /// copied in, say) is one update. Folders that are slow to read are left longer.
 const FOLDER_CHANGED_DELAY: u32 = 250;
@@ -180,6 +183,10 @@ const HOME_INDENT: f32 = 28.0;
 const HOME_LINK: isize = -1;
 /// And that of the row under Home, which only has a line across it, as in Explorer.
 const LINE_LINK: isize = -2;
+/// The lParams of the roots of the tree. Those of the clouds, which come first, are their places
+/// in `App::clouds`, counted from 1.
+const THIS_PC_ROOT: isize = 0;
+const LINUX_ROOT: isize = -1;
 /// The drawing of one column of an item.
 const CDDS_SUBITEMPREPAINT: NMCUSTOMDRAW_DRAW_STAGE = CDDS_ITEMPREPAINT | CDDS_SUBITEM;
 /// Space for the arrow before a group's label.
@@ -243,6 +250,8 @@ const MENU_PIN: i32 = 11;
 const MENU_TERMINAL: i32 = 12;
 const MENU_LOCATION: i32 = 13;
 const MENU_RUN_AS_ADMIN: i32 = 14;
+const MENU_ALWAYS_KEEP: i32 = 15;
+const MENU_FREE_UP: i32 = 16;
 /// The space above and below the icons of menus, which sets their items apart.
 const MENU_ICON_MARGIN: f32 = 3.0;
 
@@ -555,6 +564,11 @@ struct App {
     /// room for its icons by this, and we draw the pictures there. Null in the other views.
     blank_icons: Cell<HIMAGELIST>,
     pictures: Pictures,
+    /// OneDrive and the like, as they are in the tree and in Explorer's navigation pane.
+    clouds: RefCell<Vec<Cloud>>,
+    /// Whether the folder being shown is in one, and so has the Status column.
+    in_cloud: Cell<bool>,
+    statuses: Statuses,
     /// How wide the columns of the list and small icons views were last made.
     name_width: Cell<i32>,
     /// Where the box for typing a new name goes, in the tiles and content views.
@@ -792,32 +806,6 @@ fn tree_icon(tree: HWND, item: HTREEITEM) -> i32 {
 
 fn tree_next(tree: HWND, flag: u32, item: HTREEITEM) -> HTREEITEM {
     send(tree, TVM_GETNEXTITEM, flag as usize, item)
-}
-
-/// Rebuilds the folder path of a tree item from the item and its parents. "This PC", the
-/// first root, has an empty path. The other root is Linux.
-fn tree_item_path(tree: HWND, mut item: HTREEITEM) -> PathBuf {
-    let mut names = Vec::new();
-    loop {
-        let parent = tree_next(tree, TVGN_PARENT, item);
-        let this_pc = tree_next(tree, TVGN_ROOT, 0);
-        if item == 0 || item == this_pc {
-            return PathBuf::new();
-        }
-        if parent == 0 {
-            let mut path = PathBuf::from(linux::root());
-            path.extend(names.iter().rev());
-            return path;
-        }
-        let (text, param) = tree_item(tree, item);
-        if parent == this_pc {
-            let mut path = PathBuf::from(format!("{}:\\", param as u8 as char));
-            path.extend(names.iter().rev());
-            return path;
-        }
-        names.push(text);
-        item = parent;
-    }
 }
 
 /// Where a tree item is, or only its text. None if the branch it is in is closed.
@@ -1341,7 +1329,9 @@ impl App {
         if self.at_home() {
             Columns::for_home()
         } else {
-            options.columns.for_search(self.searching())
+            options
+                .columns
+                .for_page(self.searching(), self.in_cloud.get())
         }
     }
 
@@ -1541,6 +1531,21 @@ impl App {
         self.set_search(None);
         self.update_headings();
         unsafe { SetWindowTextW(self.search_box, w!("")) };
+    }
+
+    /// Notes whether the folder about to be shown is in OneDrive or the like, and gives the list
+    /// the Status column if so.
+    fn set_in_cloud(&self, folder: &Path) {
+        let in_cloud = cloud::holding(&self.clouds.borrow(), folder).is_some();
+        if in_cloud == self.in_cloud.get() {
+            return;
+        }
+        self.save_column_widths();
+        let old = self.columns();
+        self.in_cloud.set(in_cloud);
+        if old != self.columns() && self.view.get() == View::Details {
+            self.update_columns(old, self.options.get().widths);
+        }
     }
 
     /// Adds what the search has found since the last time, keeping the selection and scroll
@@ -1987,9 +1992,61 @@ impl App {
 
     // ---- Tree ----
 
-    /// The top of the tree, which holds the drives.
+    /// Rebuilds the folder path of a tree item from the item and its parents. "This PC" has an
+    /// empty path. The other roots are Linux and the clouds.
+    fn tree_item_path(&self, mut item: HTREEITEM) -> PathBuf {
+        let this_pc = self.this_pc();
+        let mut names = Vec::new();
+        loop {
+            if item == 0 || item == this_pc {
+                return PathBuf::new();
+            }
+            let parent = tree_next(self.tree, TVGN_PARENT, item);
+            let (text, param) = tree_item(self.tree, item);
+            let start = if parent == 0 {
+                self.root_path(param)
+            } else if parent == this_pc {
+                PathBuf::from(format!("{}:\\", param as u8 as char))
+            } else {
+                names.push(text);
+                item = parent;
+                continue;
+            };
+            let mut path = start;
+            path.extend(names.iter().rev());
+            return path;
+        }
+    }
+
+    /// The path of a root of the tree other than "This PC", by its lParam.
+    fn root_path(&self, param: isize) -> PathBuf {
+        if param == LINUX_ROOT {
+            return PathBuf::from(linux::root());
+        }
+        let clouds = self.clouds.borrow();
+        let cloud = clouds.get((param - 1) as usize);
+        cloud.map_or(PathBuf::new(), |cloud| cloud.path.clone())
+    }
+
+    /// The root of the tree with an lParam, or 0.
+    fn root(&self, param: isize) -> HTREEITEM {
+        let mut item = tree_next(self.tree, TVGN_ROOT, 0);
+        while item != 0 && tree_item(self.tree, item).1 != param {
+            item = tree_next(self.tree, TVGN_NEXT, item);
+        }
+        item
+    }
+
+    /// The root of the tree that holds the drives.
     fn this_pc(&self) -> HTREEITEM {
-        tree_next(self.tree, TVGN_ROOT, 0)
+        self.root(THIS_PC_ROOT)
+    }
+
+    /// Whether a tree item is OneDrive or the like.
+    fn is_cloud_root(&self, item: HTREEITEM) -> bool {
+        item != 0
+            && tree_next(self.tree, TVGN_PARENT, item) == 0
+            && tree_item(self.tree, item).1 > THIS_PC_ROOT
     }
 
     /// Whether the contents pane is showing "This PC", or the results of a search of it.
@@ -1999,7 +2056,7 @@ impl App {
 
     /// The root of the tree that holds the Linux distributions, or 0 if there are none.
     fn linux(&self) -> HTREEITEM {
-        tree_next(self.tree, TVGN_NEXT, self.this_pc())
+        self.root(LINUX_ROOT)
     }
 
     /// Whether the contents pane lists the Linux distributions.
@@ -2013,13 +2070,61 @@ impl App {
         self.showing_this_pc() && !self.searching() || self.showing_linux()
     }
 
-    /// Starts the tree: "This PC", open, with the drives in it.
-    fn add_this_pc(&self) {
+    /// Starts the tree: OneDrive and the like, and "This PC", open, with the drives in it.
+    fn fill_tree(&self) {
+        self.sync_clouds();
         let icon = self.row_icon(stock_icon(SIID_DESKTOPPC).unwrap_or(self.folder_icon));
-        let item = tree_insert(self.tree, TVI_ROOT, TVI_LAST, "This PC", icon, icon, 0);
+        let item = tree_insert(
+            self.tree,
+            TVI_ROOT,
+            TVI_LAST,
+            "This PC",
+            icon,
+            icon,
+            THIS_PC_ROOT,
+        );
         self.sync_drives();
         send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
         self.sync_linux();
+    }
+
+    /// Brings OneDrive and the like at the top of the tree up to date with those that are set up.
+    /// The folder being shown stays, and is selected again if it was in one of them.
+    fn sync_clouds(&self) {
+        let clouds = cloud::clouds();
+        if *self.clouds.borrow() == clouds {
+            return;
+        }
+        let selected = self.selected_tree_item();
+        let path = self.tree_item_path(selected);
+        let first = tree_next(self.tree, TVGN_FIRSTVISIBLE, 0);
+        let at_top = first == tree_next(self.tree, TVGN_ROOT, 0);
+        let quiet = self.quiet_select.replace(true);
+        let mut item = tree_next(self.tree, TVGN_ROOT, 0);
+        while item != 0 {
+            let next = tree_next(self.tree, TVGN_NEXT, item);
+            if self.is_cloud_root(item) {
+                send(self.tree, TVM_DELETEITEM, 0, item);
+            }
+            item = next;
+        }
+        *self.clouds.borrow_mut() = clouds.clone();
+        let mut after = TVI_FIRST;
+        for (index, cloud) in clouds.iter().enumerate().filter(|(_, cloud)| cloud.pinned) {
+            let icon = self.row_icon(cloud.icon);
+            let param = index as isize + 1;
+            after = tree_insert(self.tree, TVI_ROOT, after, &cloud.name, icon, icon, param);
+        }
+        if selected != 0 && self.selected_tree_item() != selected {
+            let (item, _) = self.open_tree_to(&path);
+            self.select_tree_item(item);
+        }
+        if at_top {
+            // Or what was added would be out of sight, above the rest.
+            let top = tree_next(self.tree, TVGN_ROOT, 0);
+            send(self.tree, TVM_SELECTITEM, TVGN_FIRSTVISIBLE as usize, top);
+        }
+        self.quiet_select.set(quiet);
     }
 
     /// Brings "Linux" in the tree up to date with the distributions that are installed, leaving
@@ -2037,7 +2142,9 @@ impl App {
         if item == 0 {
             let icon = linux::icon().unwrap_or_else(|| self.distribution_icon());
             let icon = self.row_icon(icon);
-            item = tree_insert(self.tree, TVI_ROOT, TVI_LAST, "Linux", icon, icon, 0);
+            item = tree_insert(
+                self.tree, TVI_ROOT, TVI_LAST, "Linux", icon, icon, LINUX_ROOT,
+            );
         }
         self.sync_item(item, Path::new(linux::root()), &distributions);
     }
@@ -2155,7 +2262,7 @@ impl App {
         if tree_next(self.tree, TVGN_CHILD, item) != 0 {
             return;
         }
-        let path = tree_item_path(self.tree, item);
+        let path = self.tree_item_path(item);
         let _busy = BusyCursor::for_folder(&path);
         let folders = self.read_folder(&path, true).unwrap_or_default();
         if folders.is_empty() {
@@ -2230,10 +2337,29 @@ impl App {
     /// The tree item that a path starts from, and the names under it that lead to the folder.
     /// The item is 0 if the tree doesn't have it, as for a network share.
     fn tree_start(&self, path: &Path) -> (HTREEITEM, Vec<String>) {
-        use std::path::Component;
         if let Some((_, names)) = fs_model::linux_path(path) {
             return (self.linux(), names);
         }
+        // As in Explorer, a folder in OneDrive is shown under that, not under its drive.
+        self.tree_start_in_cloud(path)
+            .unwrap_or_else(|| self.tree_start_on_drive(path))
+    }
+
+    /// `tree_start` for a folder in OneDrive or the like, if that is in the tree.
+    fn tree_start_in_cloud(&self, path: &Path) -> Option<(HTREEITEM, Vec<String>)> {
+        let clouds = self.clouds.borrow();
+        let pinned = clouds.iter().enumerate().filter(|(_, cloud)| cloud.pinned);
+        let (index, names) = pinned
+            .filter_map(|(index, cloud)| Some((index, fs_model::names_under(path, &cloud.path)?)))
+            // In case one is in another.
+            .min_by_key(|(_, names)| names.len())?;
+        drop(clouds);
+        Some((self.root(index as isize + 1), names))
+    }
+
+    /// `tree_start` for a folder's place under its drive.
+    fn tree_start_on_drive(&self, path: &Path) -> (HTREEITEM, Vec<String>) {
+        use std::path::Component;
         // An empty path is "This PC"; any other starts with a drive (or a network share).
         let mut item = self.this_pc();
         let mut names = Vec::new();
@@ -3156,6 +3282,7 @@ impl App {
         if item == self.this_pc() || item == self.linux() {
             self.sync_drives();
             self.sync_linux();
+            self.sync_clouds();
             return;
         }
         let state = send(
@@ -3192,8 +3319,7 @@ impl App {
         if current.starts_with(folder) {
             return false;
         }
-        let item = self.find_tree_item(folder);
-        if item != 0 {
+        for item in self.find_tree_items(folder) {
             self.reload_branch(item);
         }
         true
@@ -3319,6 +3445,7 @@ impl App {
             // While they are still the folder's.
             self.save_column_widths();
         }
+        self.set_in_cloud(&path);
         *self.current.borrow_mut() = path;
         if turned {
             self.set_up_page(home);
@@ -3345,6 +3472,7 @@ impl App {
         *self.entries.borrow_mut() = entries;
         self.file_icons.borrow_mut().clear();
         self.pictures.clear();
+        self.statuses.clear();
 
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
@@ -3482,6 +3610,121 @@ impl App {
         self.read_time.set(started.elapsed());
         self.sync_branch(&folder, &entries);
         self.replace_entries(self.prepare_entries(entries));
+        self.refresh_statuses();
+    }
+
+    // ---- OneDrive ----
+
+    /// Has the statuses in the Status column looked up again. The cloud's program tells the shell
+    /// of changes to them, as it does Explorer.
+    fn refresh_statuses(&self) {
+        if self.in_cloud.get() {
+            self.statuses.expire();
+            unsafe { InvalidateRect(self.list, null(), 0) };
+        }
+    }
+
+    /// Shows the statuses that were looked up.
+    fn show_statuses(&self) {
+        let (changed, syncing) = self.statuses.collect();
+        if changed {
+            unsafe { InvalidateRect(self.list, null(), 0) };
+        }
+        if syncing {
+            unsafe { SetTimer(self.main, TIMER_SYNCING, 3000, None) };
+        }
+    }
+
+    /// Draws an item's status in the Status column, as the icons Explorer has for it.
+    fn paint_status(&self, dc: HDC, index: i32, cell: &RECT) {
+        const BLUE: COLORREF = 0x00D4_7800;
+        const GREEN: COLORREF = 0x0010_7C10;
+        const RED: COLORREF = 0x001C_2BC4;
+        const ORANGE: COLORREF = 0x0010_5DCA;
+        const GREY: COLORREF = 0x0080_8080;
+        let status = {
+            let entries = self.entries.borrow();
+            let entry = entries.get(index as usize);
+            entry.and_then(|entry| self.statuses.get(entry, &self.current.borrow()))
+        };
+        let (glyph, color) = match status {
+            None => return,
+            Some(CloudStatus::OnlineOnly) => (w!("\u{E753}"), BLUE),
+            Some(CloudStatus::Available) => (w!("\u{E930}"), GREEN),
+            Some(CloudStatus::AlwaysAvailable) => (w!("\u{EC61}"), GREEN),
+            Some(CloudStatus::Syncing) => (w!("\u{E895}"), BLUE),
+            Some(CloudStatus::Error) => (w!("\u{EB90}"), RED),
+            Some(CloudStatus::Warning) => (w!("\u{E7BA}"), ORANGE),
+            Some(CloudStatus::Excluded) => (w!("\u{E733}"), GREY),
+        };
+        let mut place = RECT {
+            left: cell.left + self.px(ITEM_PAD),
+            ..*cell
+        };
+        unsafe {
+            // In a high contrast theme, the color of the text there.
+            let own_colors = GetSysColor(COLOR_WINDOW) == 0x00FF_FFFF;
+            let old_color = own_colors.then(|| SetTextColor(dc, color));
+            let old_font = SelectObject(dc, self.fonts.get().icon);
+            let old_mode = SetBkMode(dc, TRANSPARENT as i32);
+            let format = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+            DrawTextW(dc, glyph, 1, &mut place, format);
+            SetBkMode(dc, old_mode);
+            SelectObject(dc, old_font);
+            if let Some(color) = old_color {
+                SetTextColor(dc, color);
+            }
+        }
+    }
+
+    /// The items a menu for `target` is about, with their file attributes, if all are in OneDrive
+    /// or the like. Empty otherwise.
+    fn cloud_items(&self, target: Target) -> Vec<(PathBuf, u32)> {
+        let clouds = self.clouds.borrow();
+        if clouds.is_empty() {
+            return Vec::new();
+        }
+        let paths = match target {
+            Target::Item(_) if self.archived_selected() => return Vec::new(),
+            Target::Item(_) => self.selected_list_paths(),
+            _ => self.target_path(target).into_iter().collect(),
+        };
+        if !(paths.iter()).all(|path| cloud::holding(&clouds, path).is_some()) {
+            return Vec::new();
+        }
+        paths
+            .into_iter()
+            .map(|path| {
+                let attributes = cloud::attributes(&path);
+                (path, attributes)
+            })
+            .collect()
+    }
+
+    /// Changes whether items in OneDrive are kept on this device. That can take a while for a big
+    /// folder, so a thread does it.
+    fn keep_on_device(&self, items: Vec<(PathBuf, u32)>, how: Keep) {
+        let window = self.main as usize;
+        std::thread::spawn(move || {
+            let mut all_done = true;
+            let mut folders: Vec<PathBuf> = Vec::new();
+            for (path, _) in &items {
+                all_done &= cloud::keep(path, how);
+                if let Some(folder) = path.parent()
+                    && !folders.iter().any(|other| other == folder)
+                {
+                    folders.push(folder.to_path_buf());
+                }
+            }
+            for folder in &folders {
+                notify_changed(folder);
+            }
+            if !all_done {
+                let text = w!("Windows couldn't change this for every item.");
+                let title = w!("RS File Explorer");
+                unsafe { MessageBoxW(window as HWND, text, title, MB_OK | MB_ICONERROR) };
+            }
+        });
     }
 
     /// The folder being shown was deleted or renamed: goes to the nearest folder above it
@@ -3598,8 +3841,7 @@ impl App {
     /// Adds and removes subfolders in `folder`'s branch of the tree, if it has been opened,
     /// to match `entries`. Unlike `reload_branch`, leaves the branches under it open.
     fn sync_branch(&self, folder: &Path, entries: &[Entry]) {
-        let item = self.find_tree_item(folder);
-        if item != 0 {
+        for item in self.find_tree_items(folder) {
             self.sync_item(item, folder, entries);
         }
     }
@@ -4479,6 +4721,11 @@ impl App {
         }
         // Removing the selected folder from the tree would select, and show, another one.
         self.quiet_select.set(true);
+        let mut root = tree_next(self.tree, TVGN_ROOT, 0);
+        while root != 0 && self.is_cloud_root(root) {
+            self.reread_branches(root);
+            root = tree_next(self.tree, TVGN_NEXT, root);
+        }
         for root in [self.this_pc(), self.linux()] {
             // Without Linux that is 0, whose first child would be This PC.
             let mut item = match root {
@@ -4648,7 +4895,7 @@ impl App {
             self.reload_branch(item);
             return;
         }
-        let path = tree_item_path(self.tree, item);
+        let path = self.tree_item_path(item);
         if let Ok(folders) = self.read_folder(&path, true) {
             self.sync_item(item, &path, &folders);
             child = tree_next(self.tree, TVGN_CHILD, item);
@@ -4803,7 +5050,7 @@ impl App {
         if self.at_home() {
             return;
         }
-        let Some(by) = self.columns().at(index) else {
+        let Some(by) = self.columns().at(index).filter(|by| by.can_sort()) else {
             return;
         };
         let (current, ascending) = self.sort.get();
@@ -4872,7 +5119,7 @@ impl App {
             send(header, HDM_GETITEMW, index, &mut item as *mut _ as isize);
             item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN | HDF_SPLITBUTTON);
             // The recent files can't be sorted or filtered.
-            if !home {
+            if !home && column.can_sort() {
                 item.fmt |= HDF_SPLITBUTTON;
             }
             if column == by && !home {
@@ -5849,7 +6096,8 @@ impl App {
             item.iImage = if self.view.get().picture_size().is_some() {
                 // Drawn by `paint_picture`.
                 0
-            } else if kind.own_icons {
+            // Reading the icon of a file that is online only would download the file.
+            } else if kind.own_icons && !fs_model::is_online_only(entry.attributes) {
                 self.file_icon(&entry.name).unwrap_or(kind.icon)
             } else {
                 kind.icon
@@ -5891,6 +6139,11 @@ impl App {
                         write_text(dst, cap, &fs_model::attribute_letters(entry.attributes))
                     }
                     Some(Column::Folder) => write_text(dst, cap, entry.folder()),
+                    // For screen readers. What is seen is drawn by `paint_status`.
+                    Some(Column::Status) => {
+                        let status = self.statuses.get(entry, &self.current.borrow());
+                        write_text(dst, cap, status.map_or("", CloudStatus::text))
+                    }
                     Some(Column::Size) | None => write_text(dst, cap, ""),
                 }
             }
@@ -6025,7 +6278,7 @@ impl App {
     /// The path of a target. "This PC" has none, and Linux none that files can be in.
     fn target_path(&self, target: Target) -> Option<PathBuf> {
         let path = match target {
-            Target::Tree(item) => tree_item_path(self.tree, item),
+            Target::Tree(item) => self.tree_item_path(item),
             Target::Item(index) => {
                 let name = self.entries.borrow().get(index as usize)?.name.clone();
                 self.current.borrow().join(name)
@@ -6172,9 +6425,11 @@ impl App {
     fn can_delete(&self, target: Target) -> bool {
         match target {
             Target::Tree(item) => {
-                // Neither a root nor right under one.
+                // Neither a root nor a drive or distribution, which are right under one.
                 let parent = tree_next(self.tree, TVGN_PARENT, item);
-                parent != 0 && tree_next(self.tree, TVGN_PARENT, parent) != 0
+                parent != 0
+                    && (tree_next(self.tree, TVGN_PARENT, parent) != 0
+                        || self.is_cloud_root(parent))
             }
             // Not while the recent files are closed, and can't be seen.
             Target::Item(index) => {
@@ -6221,7 +6476,7 @@ impl App {
     /// If something is too big for the Recycle Bin, Windows warns before deleting it for good.
     fn delete(&self, target: Target) {
         let paths = match target {
-            Target::Tree(item) => vec![tree_item_path(self.tree, item)],
+            Target::Tree(item) => vec![self.tree_item_path(item)],
             // A right-click selects the clicked item, so act on the whole selection.
             Target::Item(_) => fs_model::without_nested(self.selected_list_paths()),
             Target::Quick(_) | Target::CurrentFolder | Target::Home => return,
@@ -6487,7 +6742,11 @@ impl App {
 
     /// Finds a folder's item in the tree, without opening any branches.
     fn find_tree_item(&self, path: &Path) -> HTREEITEM {
-        let (mut item, names) = self.tree_start(path);
+        self.find_from(self.tree_start(path))
+    }
+
+    /// Finds the item that `tree_start` leads to, or 0.
+    fn find_from(&self, (mut item, names): (HTREEITEM, Vec<String>)) -> HTREEITEM {
         for name in names {
             if item == 0 {
                 return 0;
@@ -6497,11 +6756,22 @@ impl App {
         item
     }
 
+    /// Every item that a folder has in the tree. One in OneDrive can have two: under that, and
+    /// under its drive.
+    fn find_tree_items(&self, path: &Path) -> Vec<HTREEITEM> {
+        let item = self.find_tree_item(path);
+        let on_drive = match self.tree_start_in_cloud(path) {
+            Some(_) => self.find_from(self.tree_start_on_drive(path)),
+            None => 0,
+        };
+        let items = [item, on_drive].into_iter();
+        items.filter(|&item| item != 0).collect()
+    }
+
     /// Brings both panes up to date after `from` was renamed to `to`.
     fn after_rename(&self, from: &Path, to: &Path) {
         // Rename the folder in the tree, if it's there, and keep its siblings in order.
-        let item = self.find_tree_item(from);
-        if item != 0 {
+        for item in self.find_tree_items(from) {
             let mut text = wide(
                 &to.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -6580,7 +6850,7 @@ impl App {
     /// Paths to copy or cut: the selected list items, or a folder in the tree.
     fn paths_for_clipboard(&self, target: Target) -> Vec<PathBuf> {
         match target {
-            Target::Tree(item) if self.can_delete(target) => vec![tree_item_path(self.tree, item)],
+            Target::Tree(item) if self.can_delete(target) => vec![self.tree_item_path(item)],
             Target::Item(_) if self.can_delete(target) => self.selected_list_paths(),
             _ => Vec::new(),
         }
@@ -6618,16 +6888,14 @@ impl App {
     fn set_cut(&self, paths: Vec<PathBuf>) {
         let old = std::mem::replace(&mut *self.cut.borrow_mut(), paths);
         for path in &old {
-            let item = self.find_tree_item(path);
-            if item != 0 {
+            for item in self.find_tree_items(path) {
                 let hidden = tree_item(self.tree, item).1 != 0;
                 tree_set_faded(self.tree, item, hidden);
             }
         }
         let new = self.cut.borrow().clone();
         for path in &new {
-            let item = self.find_tree_item(path);
-            if item != 0 {
+            for item in self.find_tree_items(path) {
                 tree_set_faded(self.tree, item, true);
             }
         }
@@ -7030,6 +7298,9 @@ impl App {
             send(self.quick, TVM_SELECTITEM, highlight, quick_item);
         }
         let pin_choice = self.pin_choice(target);
+        let cloud_items = self.cloud_items(target);
+        let attributes: Vec<u32> = cloud_items.iter().map(|&(_, a)| a).collect();
+        let (always_kept, can_free_up) = fs_model::cloud_choices(&attributes);
         let is_folder = self.folder_of(target).is_some();
         let in_results = self.gathered()
             && matches!(target, Target::Item(_))
@@ -7093,6 +7364,21 @@ impl App {
                 }
             } else if is_folder {
                 menu_icons.append(menu, MENU_TERMINAL, terminal.0, terminal.1, true);
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            if !cloud_items.is_empty() {
+                let tick = if always_kept { "\u{E73E}" } else { "\u{E930}" };
+                let tick = wide(tick);
+                let text = w!("Always &keep on this device");
+                menu_icons.append(menu, MENU_ALWAYS_KEEP, text, glyph(tick.as_ptr()), true);
+                if always_kept {
+                    // Its icon is the tick, but screen readers are told by this.
+                    CheckMenuItem(menu, MENU_ALWAYS_KEEP as u32, MF_CHECKED);
+                }
+                if can_free_up {
+                    let text = w!("&Free up space");
+                    menu_icons.append(menu, MENU_FREE_UP, text, glyph(w!("\u{E753}")), true);
+                }
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
             if self.can_delete(target) {
@@ -7179,6 +7465,11 @@ impl App {
                     self.change_pins(choice);
                 }
             }
+            (MENU_ALWAYS_KEEP, _) if always_kept => {
+                self.keep_on_device(cloud_items, Keep::AsNeeded)
+            }
+            (MENU_ALWAYS_KEEP, _) => self.keep_on_device(cloud_items, Keep::Always),
+            (MENU_FREE_UP, _) => self.keep_on_device(cloud_items, Keep::Online),
             (MENU_NEW_WINDOW, _) => self.open_in_new_window(target),
             (MENU_TERMINAL, _) => self.open_in_terminal(target),
             (MENU_PROPERTIES, _) => self.show_properties(target),
@@ -7454,7 +7745,7 @@ impl App {
             };
             let item = send(self.tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize);
             if item != 0 && hit.flags & TVHT_ONITEM != 0 {
-                return (Some(tree_item_path(self.tree, item)), (self.tree, item));
+                return (Some(self.tree_item_path(item)), (self.tree, item));
             }
             return (None, none);
         }
@@ -7796,7 +8087,7 @@ impl App {
                     return Some(0);
                 }
                 let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
-                let path = tree_item_path(self.tree, nm.itemNew.hItem);
+                let path = self.tree_item_path(nm.itemNew.hItem);
                 self.record_history(&path);
                 self.show_folder(path);
                 self.update_buttons();
@@ -7894,6 +8185,7 @@ impl App {
                 }
                 let pictures = view.picture_size().is_some();
                 let colors = self.options.get().explorer.color;
+                let statuses = view == View::Details && self.columns().contains(Column::Status);
                 Some(match draw.dwDrawStage {
                     CDDS_PREPAINT if self.groups.in_columns() => {
                         CDRF_NOTIFYPOSTPAINT | if colors { CDRF_NOTIFYITEMDRAW } else { 0 }
@@ -7902,7 +8194,7 @@ impl App {
                         self.paint_column_headings(draw.hdc);
                         CDRF_DODEFAULT
                     }
-                    CDDS_PREPAINT if pictures || colors => CDRF_NOTIFYITEMDRAW,
+                    CDDS_PREPAINT if pictures || colors || statuses => CDRF_NOTIFYITEMDRAW,
                     CDDS_ITEMPREPAINT if matches!(view, View::Tiles | View::Content) => {
                         self.paint_item(draw);
                         CDRF_SKIPDEFAULT
@@ -7914,7 +8206,7 @@ impl App {
                         if let Some(color) = color {
                             list_draw.clrText = color;
                         }
-                        if color.is_some() && view == View::Details {
+                        if statuses || color.is_some() && view == View::Details {
                             CDRF_NOTIFYSUBITEMDRAW
                         } else if pictures {
                             CDRF_NOTIFYPOSTPAINT
@@ -7922,9 +8214,18 @@ impl App {
                             CDRF_DODEFAULT
                         }
                     }
+                    CDDS_SUBITEMPREPAINT
+                        if self.columns().at(list_draw.iSubItem) == Some(Column::Status) =>
+                    {
+                        self.paint_status(draw.hdc, index, &draw.rc);
+                        CDRF_SKIPDEFAULT
+                    }
                     // Only the name has the color, which would go on to the other columns.
                     CDDS_SUBITEMPREPAINT => {
-                        if list_draw.iSubItem != 0 {
+                        let entries = self.entries.borrow();
+                        let entry = entries.get(index as usize);
+                        let colored = entry.is_some_and(|entry| self.name_color(entry).is_some());
+                        if colored && list_draw.iSubItem != 0 {
                             list_draw.clrText = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
                         }
                         CDRF_DODEFAULT
@@ -7995,7 +8296,7 @@ impl App {
                 let nm = unsafe { &*(hdr as *const NMTVDISPINFOW) };
                 if !nm.item.pszText.is_null() {
                     let typed = unsafe { from_wide_ptr(nm.item.pszText) };
-                    let path = tree_item_path(self.tree, nm.item.hItem);
+                    let path = self.tree_item_path(nm.item.hItem);
                     self.rename(&path, &typed, true);
                 }
                 // The tree's text is updated by `after_rename` if the rename happened.
@@ -8172,6 +8473,11 @@ impl App {
             WM_COLUMNS_DRAGGED => self.columns_dragged(),
             WM_FIT_CONTENT => self.fit_content(),
             WM_PICTURES_READY => self.show_pictures(),
+            WM_CLOUD_STATUS => self.show_statuses(),
+            WM_TIMER if wparam == TIMER_SYNCING => {
+                unsafe { KillTimer(hwnd, TIMER_SYNCING) };
+                self.refresh_statuses();
+            }
             WM_QUICK_OPEN if wparam as isize == HOME_LINK => self.go_home(),
             WM_QUICK_OPEN => self.open_quick_link(wparam),
             WM_QUICK_READ => unsafe {
@@ -9711,7 +10017,7 @@ pub fn run() {
             SHGFI_USEFILEATTRIBUTES | SHGFI_OPENICON,
         );
         let options = Options::load();
-        let columns = options.columns.for_search(false);
+        let columns = options.columns.for_page(false, false);
         for (index, column) in columns.by_index().enumerate() {
             let width = options.widths.pixels(column, scale);
             insert_column(list, index, column, width);
@@ -9759,6 +10065,9 @@ pub fn run() {
             view: Cell::new(options::load_view()),
             blank_icons: Cell::new(0),
             pictures: Pictures::new(main),
+            clouds: RefCell::new(Vec::new()),
+            in_cloud: Cell::new(false),
+            statuses: Statuses::new(main),
             name_width: Cell::new(0),
             rename_box: Cell::new(std::mem::zeroed()),
             wheel: Cell::new(0),
@@ -9814,7 +10123,7 @@ pub fn run() {
                 .set_icons_only(options.explorer.icons_only, options.share);
             app.set_clicks();
             app.size_rows();
-            app.add_this_pc();
+            app.fill_tree();
             app.fill_quick_panel();
             app.update_buttons();
             app.update_status();
