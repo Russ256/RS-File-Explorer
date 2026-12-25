@@ -3,19 +3,27 @@
 //!
 //! The drop target builds its own vtable, as windows-sys has no COM interfaces (see `com.rs`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::null_mut;
+use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
 use windows_sys::Win32::System::Com::*;
 use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows_sys::Win32::System::Ole::*;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer,
+    PostMessageW, SetTimer, USER_TIMER_MINIMUM, WM_USER,
+};
 use windows_sys::core::{GUID, HRESULT};
 
 use crate::com::{Com, IID_IUNKNOWN, get, method, release, same_guid, wide_path};
@@ -27,6 +35,9 @@ const IID_IDROPTARGETHELPER: GUID = GUID::from_u128(0x4657278b_411b_11d2_839a_00
 const IID_IDRAGSOURCEHELPER2: GUID = GUID::from_u128(0x83e07d0d_0c5f_4163_bf1a_60b274051e40);
 /// IDragSourceHelper2::SetFlags: show the drop target's "Move to ..." text on the image.
 const DSH_ALLOWDROPDESCRIPTIONTEXT: u32 = 0x1;
+
+/// Tells the window with the drag's picture to redraw it.
+const DDWM_UPDATEWINDOW: u32 = WM_USER + 3;
 
 /// Keys held during a drag, as OLE reports them.
 pub const MK_SHIFT: u32 = 0x4;
@@ -116,10 +127,28 @@ pub fn data_object_for(paths: &[PathBuf]) -> Option<Com> {
     data?.ok()
 }
 
-/// Runs a drag of `data` until the mouse is released, showing the same picture as
-/// Explorer: the items' large icons or thumbnails with a count, and under them the drop
-/// target's "Move to ..." or "Copy to ...". Returns the effect the drop target reported.
-pub fn drag(owner: HWND, data: *mut c_void) -> u32 {
+/// Runs a drag of `data`, which is for the items at `paths`, until the mouse is released, showing
+/// the same picture as Explorer: the items' large icons or thumbnails with a count, and under
+/// them the drop target's "Move to ..." or "Copy to ...". Returns the effect the drop target
+/// reported.
+pub fn drag(owner: HWND, data: *mut c_void, paths: &[PathBuf]) -> u32 {
+    let mut effect = DROPEFFECT_NONE;
+    let _stand_in = StandIn::start(owner, data, paths);
+    unsafe {
+        make_picture(data);
+        SHDoDragDrop(
+            owner,
+            data,
+            null_mut(),
+            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+            &mut effect,
+        );
+    }
+    effect
+}
+
+/// Puts the picture of the items in `data` with it.
+unsafe fn make_picture(data: *mut c_void) {
     unsafe {
         let mut helper: *mut c_void = null_mut();
         CoCreateInstance(
@@ -129,31 +158,175 @@ pub fn drag(owner: HWND, data: *mut c_void) -> u32 {
             &IID_IDRAGSOURCEHELPER2,
             &mut helper,
         );
-        if !helper.is_null() {
-            // IDragSourceHelper2::SetFlags, which must come before the image is made.
-            let set_flags: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT =
-                method(helper, 5);
-            set_flags(helper, DSH_ALLOWDROPDESCRIPTIONTEXT);
-            // IDragSourceHelper::InitializeFromWindow with no window: the shell draws its
-            // own picture of the items in the data object, as Explorer's is drawn.
-            let init: unsafe extern "system" fn(
-                *mut c_void,
-                HWND,
-                *mut POINT,
-                *mut c_void,
-            ) -> HRESULT = method(helper, 4);
-            init(helper, null_mut(), null_mut(), data);
-            release(helper);
+        if helper.is_null() {
+            return;
         }
-        let mut effect = DROPEFFECT_NONE;
-        SHDoDragDrop(
+        // IDragSourceHelper2::SetFlags, which must come before the image is made.
+        let set_flags: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT = method(helper, 5);
+        set_flags(helper, DSH_ALLOWDROPDESCRIPTIONTEXT);
+        // IDragSourceHelper::InitializeFromWindow with no window: the shell draws its own
+        // picture of the items in the data object, as Explorer's is drawn.
+        let init: unsafe extern "system" fn(*mut c_void, HWND, *mut POINT, *mut c_void) -> HRESULT =
+            method(helper, 4);
+        init(helper, null_mut(), null_mut(), data);
+        release(helper);
+    }
+}
+
+/// Shows the drag's picture in place of another app's window for it, when that can't draw the
+/// label. Windows' desktop can't unless a File Explorer window is open: then the window it makes
+/// has no room for the label, and even in a larger one the text is on a black patch. Each app
+/// that is dragged over draws the picture itself, so the shell's helper in this process, which
+/// can, is given the drag as well, and the other window is cut away.
+struct StandIn {
+    timer: usize,
+}
+
+struct Standing {
+    owner: HWND,
+    data: *mut c_void,
+    paths: Vec<PathBuf>,
+    showing: RefCell<Option<Showing>>,
+}
+
+/// The picture while it is shown for another app.
+struct Showing {
+    /// The other app's window.
+    hidden: HWND,
+    image: DropImage,
+    /// The same items again. The shell keeps its notes on the picture with the data, and the
+    /// other app's would be mixed up with these.
+    data: Com,
+    /// The label's DropDescription.
+    label: Vec<u8>,
+}
+
+impl Drop for Showing {
+    fn drop(&mut self) {
+        self.image.leave();
+        // Not in a Drop of DropImage: the window's own lasts as long as the app, and would be
+        // released while the thread is ending.
+        unsafe { release(self.image.0) };
+        self.image.0 = null_mut();
+    }
+}
+
+thread_local!(static STANDING: RefCell<Option<Rc<Standing>>> = const { RefCell::new(None) });
+
+impl StandIn {
+    fn start(owner: HWND, data: *mut c_void, paths: &[PathBuf]) -> Self {
+        STANDING.set(Some(Rc::new(Standing {
             owner,
             data,
-            null_mut(),
-            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
-            &mut effect,
-        );
-        effect
+            paths: paths.to_vec(),
+            showing: RefCell::new(None),
+        })));
+        // The drag's own loop runs this timer. It also moves the picture.
+        let timer = unsafe { SetTimer(null_mut(), 0, USER_TIMER_MINIMUM, Some(stand_in)) };
+        StandIn { timer }
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        unsafe { KillTimer(null_mut(), self.timer) };
+        stop_standing_in();
+        STANDING.set(None);
+    }
+}
+
+unsafe extern "system" fn stand_in(_: HWND, _: u32, _: usize, _: u32) {
+    if let Some(standing) = STANDING.with_borrow(Option::clone) {
+        // Taken out meanwhile, as this can run again while the shell is called.
+        let showing = standing.showing.take();
+        let showing = unsafe { standing.check(showing) };
+        standing.showing.replace(showing);
+    }
+}
+
+/// Takes the picture away again, before the next window makes its own.
+fn stop_standing_in() {
+    if let Some(standing) = STANDING.with_borrow(Option::clone) {
+        drop(standing.showing.take());
+    }
+}
+
+impl Standing {
+    unsafe fn check(&self, showing: Option<Showing>) -> Option<Showing> {
+        let label = unsafe { bytes(self.data, windows_sys::w!("DropDescription")) };
+        let mut point = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut point) };
+        let mut showing = match showing {
+            // Its app destroys the window as the drag leaves it.
+            Some(showing) if unsafe { IsWindow(showing.hidden) } != 0 => showing,
+            Some(_) => return None,
+            None => {
+                let hidden = unsafe { drag_window(self.data) };
+                if !unsafe { lacks_label(hidden) } || !has_label(&label) {
+                    return None;
+                }
+                // Cut down to nothing. The other app shows it again at once if it is hidden.
+                unsafe { SetWindowRgn(hidden, CreateRectRgn(0, 0, 0, 0), 0) };
+                let data = data_object_for(&self.paths)?;
+                unsafe { make_picture(data.0) };
+                let mut showing = Showing {
+                    hidden,
+                    image: DropImage::new(),
+                    data,
+                    label: Vec::new(),
+                };
+                showing.set_label(&label);
+                let (image, data) = (&showing.image, showing.data.0);
+                image.enter(self.owner, data, point, DROPEFFECT_COPY);
+                showing
+            }
+        };
+        showing.image.over(point, DROPEFFECT_COPY);
+        showing.set_label(&label);
+        Some(showing)
+    }
+}
+
+impl Showing {
+    fn set_label(&mut self, label: &[u8]) {
+        if self.label == label || !has_label(label) {
+            return;
+        }
+        self.label = label.to_vec();
+        let (off, on) = (0i32, 1i32);
+        let data = self.data.0;
+        unsafe {
+            let name = windows_sys::w!("DropDescription");
+            set_bytes(data, name, label.as_ptr(), label.len());
+            set_data(data, windows_sys::w!("DisableDragText"), &off);
+            set_data(data, windows_sys::w!("IsShowingText"), &on);
+            let window = drag_window(data);
+            if !window.is_null() {
+                PostMessageW(window, DDWM_UPDATEWINDOW, 0, 0);
+            }
+        }
+    }
+}
+
+/// Whether a DropDescription has something to show: it starts with the image's type.
+fn has_label(description: &[u8]) -> bool {
+    description.len() >= size_of::<DropDescription>()
+        && description[..4] != DROPIMAGE_INVALID.to_ne_bytes()
+}
+
+/// Whether `window`, another app's for the drag's picture, is too narrow to have been made for a
+/// label. One that was is 390 wide at 100%, whatever the label.
+unsafe fn lacks_label(window: HWND) -> bool {
+    unsafe {
+        if window.is_null() || IsWindowVisible(window) == 0 {
+            return false;
+        }
+        let mut process = 0;
+        GetWindowThreadProcessId(window, &mut process);
+        let mut place: RECT = std::mem::zeroed();
+        GetWindowRect(window, &mut place);
+        let dpi = GetDpiForWindow(window) as i32;
+        process != std::process::id() && (place.right - place.left) * 96 < 300 * dpi
     }
 }
 
@@ -208,14 +381,14 @@ pub fn set_drop_description(
             let showing: i32 = 1;
             set_data(data, windows_sys::w!("IsShowingText"), &showing);
         }
-        // The picture only redraws when its window is told to (DDWM_UPDATEWINDOW).
+        // The picture only redraws when its window is told to.
         let window = if redraw {
             drag_window(data)
         } else {
             null_mut()
         };
         if !window.is_null() {
-            PostMessageW(window, WM_USER + 3, 0, 0);
+            PostMessageW(window, DDWM_UPDATEWINDOW, 0, 0);
         }
     }
 }
@@ -229,8 +402,12 @@ fn format(name: *const u16) -> FORMATETC {
 
 /// Puts `value` in the data object, in memory of its own, under the format `name`.
 unsafe fn set_data<T>(data: *mut c_void, name: *const u16, value: &T) {
+    unsafe { set_bytes(data, name, value as *const T as *const u8, size_of::<T>()) }
+}
+
+unsafe fn set_bytes(data: *mut c_void, name: *const u16, value: *const u8, size: usize) {
     unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, size_of::<T>());
+        let memory = GlobalAlloc(GMEM_MOVEABLE, size);
         if memory.is_null() {
             return;
         }
@@ -239,7 +416,7 @@ unsafe fn set_data<T>(data: *mut c_void, name: *const u16, value: &T) {
             GlobalFree(memory);
             return;
         }
-        std::ptr::copy_nonoverlapping(value as *const T as *const u8, bytes, size_of::<T>());
+        std::ptr::copy_nonoverlapping(value, bytes, size);
         GlobalUnlock(memory);
         let mut medium: STGMEDIUM = std::mem::zeroed();
         medium.tymed = TYMED_HGLOBAL as u32;
@@ -259,6 +436,16 @@ unsafe fn set_data<T>(data: *mut c_void, name: *const u16, value: &T) {
 
 /// The window showing the drag picture, which the shell names in the data object.
 unsafe fn drag_window(data: *mut c_void) -> HWND {
+    // Stored as 32 bits, as window handles are shared between 32- and 64-bit apps.
+    let window = unsafe { bytes(data, windows_sys::w!("DragWindow")) };
+    match window.first_chunk() {
+        Some(window) => u32::from_ne_bytes(*window) as usize as HWND,
+        None => null_mut(),
+    }
+}
+
+/// What the data object has in memory under the format `name`; empty if it has nothing.
+unsafe fn bytes(data: *mut c_void, name: *const u16) -> Vec<u8> {
     unsafe {
         let get: unsafe extern "system" fn(
             *mut c_void,
@@ -266,18 +453,18 @@ unsafe fn drag_window(data: *mut c_void) -> HWND {
             *mut STGMEDIUM,
         ) -> HRESULT = method(data, 3);
         let mut medium: STGMEDIUM = std::mem::zeroed();
-        if get(data, &format(windows_sys::w!("DragWindow")), &mut medium) < 0 {
-            return null_mut();
+        if get(data, &format(name), &mut medium) < 0 {
+            return Vec::new();
         }
-        let mut window: HWND = null_mut();
-        let handle = GlobalLock(medium.u.hGlobal) as *const u32;
-        if !handle.is_null() {
-            // Stored as 32 bits, as window handles are shared between 32- and 64-bit apps.
-            window = *handle as usize as HWND;
-            GlobalUnlock(medium.u.hGlobal);
+        let memory = medium.u.hGlobal;
+        let start = GlobalLock(memory) as *const u8;
+        let mut bytes = Vec::new();
+        if !start.is_null() {
+            bytes = std::slice::from_raw_parts(start, GlobalSize(memory)).to_vec();
+            GlobalUnlock(memory);
         }
         ReleaseStgMedium(&mut medium);
-        window
+        bytes
     }
 }
 
@@ -472,6 +659,7 @@ unsafe extern "system" fn drag_enter(
     point: POINTL,
     effect: *mut u32,
 ) -> HRESULT {
+    stop_standing_in();
     unsafe {
         let target = &*this;
         let event = DropEvent::Enter {
