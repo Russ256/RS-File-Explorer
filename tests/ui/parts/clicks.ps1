@@ -90,6 +90,7 @@ Send-Keys '%{UP}'
 Check 'and back up' { Find-Item 'one.txt' }
 # The second click lands on what the first one opened.
 $row = Find-Item 'Alpha'
+Avoid-DoubleClick ($row.Left + 40) ($row.Top + $row.Height / 2)
 [Native]::SetCursorPos($row.Left + 40, $row.Top + $row.Height / 2) | Out-Null
 foreach ($click in 1, 2) {
     [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)

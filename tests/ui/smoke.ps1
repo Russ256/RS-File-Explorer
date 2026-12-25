@@ -92,10 +92,25 @@ public static class Native {
         return IsWindowVisible(SendMessageW(List(main), 0x1018 /* LVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero));
     }
 
-    // Whether a name was typed in the list or the tree and the renaming hasn't finished. The box
-    // for it is there until then, but may be hidden.
+    [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO {
+        public int Size, Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public RECT CaretPlace;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr process);
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr window);
+
+    // Whether a name was typed in the list or the tree and the renaming hasn't finished. The
+    // control forgets the box for it before then, but the box keeps the focus.
     public static bool Renaming(IntPtr main) {
         IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        GUITHREADINFO info = new GUITHREADINFO();
+        info.Size = Marshal.SizeOf(info);
+        if (GetGUIThreadInfo(GetWindowThreadProcessId(main, IntPtr.Zero), ref info) && info.Focus != IntPtr.Zero) {
+            IntPtr parent = GetParent(info.Focus);
+            if (parent == tree || parent == List(main)) return true;
+        }
         return SendMessageW(List(main), 0x1018, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero
             || SendMessageW(tree, 0x110F /* TVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero;
     }
@@ -569,16 +584,21 @@ function Find-Item([string] $name) {
 }
 
 $script:lastClick = @{ X = -100; Y = -100; Time = [System.Diagnostics.Stopwatch]::StartNew() }
-function Click-At([int] $x, [int] $y, [switch] $Right) {
-    $down, $up = if ($Right) { 8, 16 } else { 2, 4 }
-    [Native]::SetCursorPos($x, $y) | Out-Null
-    Start-Sleep -Milliseconds 30
-    # Two clicks at one place would be a double click.
+
+# Waits if a click here would make a double click with the one before.
+function Avoid-DoubleClick([int] $x, [int] $y) {
     $last = $script:lastClick
     if ([Math]::Abs($x - $last.X) -lt 10 -and [Math]::Abs($y - $last.Y) -lt 10) {
         $left = [System.Windows.Forms.SystemInformation]::DoubleClickTime + 100 - $last.Time.ElapsedMilliseconds
         if ($left -gt 0) { Start-Sleep -Milliseconds $left }
     }
+}
+
+function Click-At([int] $x, [int] $y, [switch] $Right) {
+    $down, $up = if ($Right) { 8, 16 } else { 2, 4 }
+    [Native]::SetCursorPos($x, $y) | Out-Null
+    Start-Sleep -Milliseconds 30
+    Avoid-DoubleClick $x $y
     [Native]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
     [Native]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
     $script:lastClick = @{ X = $x; Y = $y; Time = [System.Diagnostics.Stopwatch]::StartNew() }
@@ -640,6 +660,7 @@ function Drag-Item([string] $name, [string] $onto) {
     $dx, $dy = ($to.Left + 40 - $x), ($to.Top + $to.Height / 2 - $y)
     [Native]::SetCursorPos($x, $y) | Out-Null
     Start-Sleep -Milliseconds 100
+    Avoid-DoubleClick $x $y
     [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
     foreach ($step in 1..10) {
         Start-Sleep -Milliseconds 50
