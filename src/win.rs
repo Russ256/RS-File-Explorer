@@ -107,6 +107,8 @@ const TIMER_CLOUD_CHANGED: usize = 9;
 const CLOUD_CHANGED_EVERY: u32 = 1000;
 /// Looks again at the statuses in the navigation pane.
 const TIMER_TREE_STATES: usize = 10;
+/// Runs until there is a good moment to say that `App::keep_on_device` failed.
+const TIMER_KEEP_FAILED: usize = 11;
 const TREE_STATES_EVERY: u32 = 10_000;
 /// How long to wait after a change before updating, in ms, so a burst (many files being
 /// copied in, say) is one update. Folders that are slow to read are left longer.
@@ -247,6 +249,9 @@ const WM_QUICK_READ: u32 = WM_APP + 11;
 const WM_FIT_CONTENT: u32 = WM_APP + 13;
 /// Posted to ourselves when something was made from the New menu (see `App::new_item`).
 const WM_NEW_ITEM: u32 = WM_APP + 14;
+/// Posted by the thread of `App::keep_on_device` if it failed. (The numbers up to it are in
+/// options.rs and cloud.rs.)
+const WM_KEEP_FAILED: u32 = WM_APP + 18;
 
 // The right-click menu's commands. "Open with" has its own, from 1000 up, and New from 2000.
 const MENU_OPEN: i32 = 1;
@@ -3788,11 +3793,23 @@ impl App {
                 notify_changed(folder);
             }
             if !all_done {
-                let text = w!("Windows couldn't change this for every item.");
-                let title = w!("RS File Explorer");
-                unsafe { MessageBoxW(window as HWND, text, title, MB_OK | MB_ICONERROR) };
+                unsafe { PostMessageW(window as HWND, WM_KEEP_FAILED, 0, 0) };
             }
         });
+    }
+
+    /// Says that `keep_on_device` failed. Called when `TIMER_KEEP_FAILED` goes off, which it does
+    /// again if this returns early.
+    fn say_keep_failed(&self) {
+        if self.items_in_use() || self.options_open.get() {
+            return;
+        }
+        unsafe {
+            KillTimer(self.main, TIMER_KEEP_FAILED);
+            let text = w!("Windows couldn't change this for every item.");
+            let title = w!("RS File Explorer");
+            MessageBoxW(self.main, text, title, MB_OK | MB_ICONERROR);
+        }
     }
 
     /// The folder being shown was deleted or renamed: goes to the nearest folder above it
@@ -8790,6 +8807,9 @@ impl App {
             WM_FIT_CONTENT => self.fit_content(),
             WM_PICTURES_READY => self.show_pictures(),
             WM_CLOUD_STATUS => self.show_statuses(),
+            WM_KEEP_FAILED => unsafe {
+                SetTimer(hwnd, TIMER_KEEP_FAILED, 50, None);
+            },
             WM_TIMER if wparam == TIMER_CLOUD_CHANGED => self.check_cloud_folder(),
             // Back from another app, which may have saved a file. That doesn't change its folder,
             // so `check_cloud_folder` can't tell.
@@ -10580,13 +10600,18 @@ pub fn run() {
                 && msg.hwnd == main
                 && matches!(
                     msg.wParam,
-                    TIMER_FOLDER_CHANGED | TIMER_OPTIONS_CHANGED | TIMER_QUICK_LINKS | TIMER_SEARCH
+                    TIMER_FOLDER_CHANGED
+                        | TIMER_OPTIONS_CHANGED
+                        | TIMER_QUICK_LINKS
+                        | TIMER_SEARCH
+                        | TIMER_KEEP_FAILED
                 )
             {
                 APP.with(|cell| match cell.get() {
                     Some(app) if msg.wParam == TIMER_FOLDER_CHANGED => app.update_changed_folder(),
                     Some(app) if msg.wParam == TIMER_SEARCH => app.update_search(),
                     Some(app) if msg.wParam == TIMER_QUICK_LINKS => app.show_quick_links(),
+                    Some(app) if msg.wParam == TIMER_KEEP_FAILED => app.say_keep_failed(),
                     Some(app) => app.load_options(),
                     None => {}
                 });
