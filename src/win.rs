@@ -3580,7 +3580,7 @@ impl App {
                 .parent()
                 .map_or(0, |parent| watch(parent, WM_PARENT_CHANGED)),
         ]);
-        // For some users, Windows says nothing of changes in OneDrive's folders.
+        // The notices aren't enough in OneDrive's folders: a file deleted in Explorer stayed.
         if cloud::holding(&self.clouds.borrow(), folder).is_some() {
             self.cloud_change.set(cloud::last_change(folder));
             unsafe { SetTimer(self.main, TIMER_CLOUD_CHANGED, CLOUD_CHANGED_EVERY, None) };

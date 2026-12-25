@@ -106,7 +106,7 @@ The folder being shown updates by itself when something outside the app changes 
 folders that are added, deleted, renamed or saved show up within about a second, keeping
 the selection and scroll position. If the folder itself is deleted or renamed, the
 folder above it is shown. Some network drives don't report changes; use Refresh there. Windows
-doesn't always report them in OneDrive folders either, so there the app also looks for itself, once a
+doesn't always report them, deletions above all, in OneDrive folders either, so there the app also looks for itself, once a
 second, and when you come back to it from another app.
 
 ## Settings shared with File Explorer
