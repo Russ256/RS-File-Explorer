@@ -1088,6 +1088,10 @@ try {
     Save-Screen '22-scrolled-up'
     Set-Content "$cloud\fresh.txt" 'not uploaded yet'
     Check 'a new file in a cloud appears' { Find-Item 'fresh.txt' }
+    New-Item -ItemType Directory "$cloud\Elsewhere" | Out-Null
+    Check 'a folder made in a cloud by another program appears' { Find-Item 'Elsewhere' }
+    Remove-Item "$cloud\Elsewhere"
+    Check 'a folder deleted from a cloud by another program goes' { -not (Find-Item 'Elsewhere') }
     Start-Sleep 2
     Write-Host "      [fresh.txt] $(Get-Status 'fresh.txt')"
 

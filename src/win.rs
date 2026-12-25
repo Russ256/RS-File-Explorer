@@ -101,6 +101,10 @@ const TIMER_QUICK_CHANGED: usize = 6;
 const TIMER_SEARCH: usize = 7;
 /// Looks again at the status of items that are being uploaded or downloaded.
 const TIMER_SYNCING: usize = 8;
+/// Looks whether the folder being shown has changed, while it is in a cloud.
+const TIMER_CLOUD_CHANGED: usize = 9;
+/// How often that is done, in ms.
+const CLOUD_CHANGED_EVERY: u32 = 1000;
 /// How long to wait after a change before updating, in ms, so a burst (many files being
 /// copied in, say) is one update. Folders that are slow to read are left longer.
 const FOLDER_CHANGED_DELAY: u32 = 250;
@@ -654,6 +658,8 @@ struct App {
     /// The shell's change notifications for the folder being shown and the one holding it
     /// (0 if there are none).
     watches: Cell<[u32; 2]>,
+    /// What `cloud::last_change` had for the folder being shown, if it is in a cloud.
+    cloud_change: Cell<Option<i64>>,
     /// Set while `TIMER_FOLDER_CHANGED` is running.
     update_waiting: Cell<bool>,
     /// Set when the folder being shown must be re-read, not just checked to still exist.
@@ -3509,6 +3515,23 @@ impl App {
                 .parent()
                 .map_or(0, |parent| watch(parent, WM_PARENT_CHANGED)),
         ]);
+        // The notices aren't enough in OneDrive's folders: a file deleted in Explorer stayed.
+        if cloud::holding(&self.clouds.borrow(), folder).is_some() {
+            self.cloud_change.set(cloud::last_change(folder));
+            unsafe { SetTimer(self.main, TIMER_CLOUD_CHANGED, CLOUD_CHANGED_EVERY, None) };
+        }
+    }
+
+    /// Notices a change in a cloud's folder that Windows didn't tell of. Called when
+    /// `TIMER_CLOUD_CHANGED` goes off.
+    fn check_cloud_folder(&self) {
+        if unsafe { IsIconic(self.main) } != 0 {
+            return;
+        }
+        let change = cloud::last_change(&self.current.borrow());
+        if self.cloud_change.replace(change) != change {
+            self.folder_event(true);
+        }
     }
 
     fn stop_watching(&self) {
@@ -3517,7 +3540,10 @@ impl App {
                 unsafe { SHChangeNotifyDeregister(id) };
             }
         }
-        unsafe { KillTimer(self.main, TIMER_FOLDER_CHANGED) };
+        unsafe {
+            KillTimer(self.main, TIMER_FOLDER_CHANGED);
+            KillTimer(self.main, TIMER_CLOUD_CHANGED);
+        }
         self.update_waiting.set(false);
         self.contents_changed.set(false);
     }
@@ -8654,6 +8680,10 @@ impl App {
             WM_FIT_CONTENT => self.fit_content(),
             WM_PICTURES_READY => self.show_pictures(),
             WM_CLOUD_STATUS => self.show_statuses(),
+            WM_TIMER if wparam == TIMER_CLOUD_CHANGED => self.check_cloud_folder(),
+            // Back from another app, which may have saved a file. That doesn't change its folder,
+            // so `check_cloud_folder` can't tell.
+            WM_ACTIVATEAPP if wparam != 0 && self.in_cloud.get() => self.folder_event(true),
             WM_TIMER if wparam == TIMER_SYNCING => {
                 unsafe { KillTimer(hwnd, TIMER_SYNCING) };
                 self.refresh_statuses();
@@ -10279,6 +10309,7 @@ pub fn run() {
             menu_pictures: RefCell::new(Vec::new()),
             new_item: RefCell::new(None),
             watches: Cell::new([0; 2]),
+            cloud_change: Cell::new(None),
             update_waiting: Cell::new(false),
             contents_changed: Cell::new(false),
             read_time: Cell::new(Duration::ZERO),
