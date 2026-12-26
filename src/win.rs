@@ -126,6 +126,12 @@ const LIST_ROW: f32 = 28.0;
 const LIST_ROW_COMPACT: f32 = 21.0;
 /// Width of the draggable gap between the two panes, at 100% scaling.
 const SPLITTER_WIDTH: f32 = 7.0;
+/// The spacing of the address bar, as in Explorer: before and after its icon, on both sides of
+/// each folder's name, and the width of an arrow.
+const CRUMB_ICON_LEFT: f32 = 13.0;
+const CRUMB_ICON_GAP: f32 = 10.0;
+const CRUMB_PAD: f32 = 8.0;
+const CRUMB_ARROW: f32 = 26.0;
 /// Size of the pins of Quick access links, and of the space at the end of a row that is
 /// kept for one, at 100% scaling.
 const PIN_SIZE: f32 = 10.0;
@@ -1696,10 +1702,10 @@ impl App {
     fn layout_crumbs(&self, dc: HDC) -> Vec<CrumbBox> {
         let bar = self.address_box();
         let (top, bottom) = (bar.top + 2, bar.bottom - 2);
-        let pad = self.px(6.0);
-        let icon_w = self.icon_size() + pad;
-        let (left, right) = (bar.left + self.px(4.0) + icon_w, bar.right - self.px(4.0));
-        let arrow_w = self.px(18.0);
+        let pad = self.px(CRUMB_PAD);
+        let icon_end = bar.left + self.px(CRUMB_ICON_LEFT) + self.icon_size();
+        let (left, right) = (icon_end + self.px(CRUMB_ICON_GAP), bar.right - self.px(4.0));
+        let arrow_w = self.px(CRUMB_ARROW);
         let crumbs = self.crumbs.borrow();
         let widths: Vec<i32> = crumbs
             .iter()
@@ -1751,7 +1757,7 @@ impl App {
     /// Draws the icon at the start of the address bar.
     fn paint_crumbs_icon(&self, dc: HDC) {
         let mut place = self.address_box();
-        place.left += self.px(4.0) + self.px(6.0);
+        place.left += self.px(CRUMB_ICON_LEFT);
         place.right = place.left + self.icon_size();
         let glyph = match self.crumbs_icon.get() {
             CrumbsIcon::Home => w!("\u{E80F}"),
