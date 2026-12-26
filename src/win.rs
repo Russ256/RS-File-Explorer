@@ -394,6 +394,16 @@ struct HomeParts {
     recent: RECT,
 }
 
+/// The icon at the start of the address bar, as in Explorer.
+#[derive(Clone, Copy)]
+enum CrumbsIcon {
+    Home,
+    /// For This PC, Linux and all that is in them.
+    Computer,
+    /// That of the cloud the path starts at, in the system image list.
+    Cloud(i32),
+}
+
 /// One folder in the path shown in the address bar.
 struct Crumb {
     label: String,
@@ -526,8 +536,8 @@ struct App {
     /// Which items in the list are underlined (see `set_clicks`).
     underline: Cell<Underline>,
     crumbs: RefCell<Vec<Crumb>>,
-    /// The icon before them, in the system image list: that of the cloud they start at.
-    crumbs_icon: Cell<Option<i32>>,
+    /// The icon before them.
+    crumbs_icon: Cell<CrumbsIcon>,
     crumb_boxes: RefCell<Vec<CrumbBox>>,
     /// How many of the first crumbs didn't fit and are behind "«".
     crumbs_hidden: Cell<usize>,
@@ -1653,7 +1663,8 @@ impl App {
     }
 
     /// Gives the address bar its parts for the folder being shown. In OneDrive or the like they
-    /// start there, with its icon, as in Explorer, and not at the drive.
+    /// start there, with its icon, as in Explorer, and not at the drive. Home has a house before
+    /// it, and everything else a computer.
     fn set_crumbs(&self) {
         let current = self.current.borrow();
         let clouds = self.clouds.borrow();
@@ -1662,8 +1673,11 @@ impl App {
             .filter_map(|cloud| Some((cloud, fs_model::names_under(&current, &cloud.path)?)))
             // In case one is in another.
             .min_by_key(|(_, names)| names.len());
-        self.crumbs_icon
-            .set(holding.as_ref().map(|(cloud, _)| cloud.icon));
+        self.crumbs_icon.set(match &holding {
+            Some((cloud, _)) => CrumbsIcon::Cloud(cloud.icon),
+            None if fs_model::is_home(&current) => CrumbsIcon::Home,
+            None => CrumbsIcon::Computer,
+        });
         *self.crumbs.borrow_mut() = match holding {
             Some((cloud, names)) => fs_model::cloud_crumbs(&cloud.name, &cloud.path, names)
                 .into_iter()
@@ -1681,7 +1695,7 @@ impl App {
         let bar = self.address_box();
         let (top, bottom) = (bar.top + 2, bar.bottom - 2);
         let pad = self.px(6.0);
-        let icon_w = self.crumbs_icon.get().map_or(0, |_| self.icon_size() + pad);
+        let icon_w = self.icon_size() + pad;
         let (left, right) = (bar.left + self.px(4.0) + icon_w, bar.right - self.px(4.0));
         let arrow_w = self.px(18.0);
         let crumbs = self.crumbs.borrow();
@@ -1731,20 +1745,41 @@ impl App {
         boxes
     }
 
+    /// Draws the icon at the start of the address bar.
+    fn paint_crumbs_icon(&self, dc: HDC) {
+        let mut place = self.address_box();
+        place.left += self.px(4.0) + self.px(6.0);
+        place.right = place.left + self.icon_size();
+        let glyph = match self.crumbs_icon.get() {
+            CrumbsIcon::Home => w!("\u{E80F}"),
+            CrumbsIcon::Computer => w!("\u{E7F4}"),
+            CrumbsIcon::Cloud(icon) => {
+                let icons = self.row_icons.get();
+                let (mut w, mut h) = (0, 0);
+                unsafe {
+                    ImageList_GetIconSize(icons, &mut w, &mut h);
+                    let y = (place.top + place.bottom - h) / 2;
+                    let icon = self.row_icon(icon);
+                    ImageList_Draw(icons, icon, dc, place.left, y, ILD_TRANSPARENT);
+                }
+                return;
+            }
+        };
+        unsafe {
+            SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            let old_font = SelectObject(dc, self.fonts.get().icon);
+            let format = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP;
+            DrawTextW(dc, glyph, 1, &mut place, format);
+            SelectObject(dc, old_font);
+        }
+    }
+
     fn paint_crumbs(&self, dc: HDC) {
         unsafe {
             let old_font = SelectObject(dc, self.fonts.get().text);
             SetBkMode(dc, TRANSPARENT as i32);
             let boxes = self.layout_crumbs(dc);
-            if let Some(icon) = self.crumbs_icon.get() {
-                let icons = self.row_icons.get();
-                let (mut w, mut h) = (0, 0);
-                ImageList_GetIconSize(icons, &mut w, &mut h);
-                let bar = self.address_box();
-                let x = bar.left + self.px(4.0) + self.px(6.0);
-                let y = (bar.top + bar.bottom - h) / 2;
-                ImageList_Draw(icons, self.row_icon(icon), dc, x, y, ILD_TRANSPARENT);
-            }
+            self.paint_crumbs_icon(dc);
             let hover_brush = CreateSolidBrush(0x00FF_F3E5); // light blue, as in Explorer
             let pressed_brush = CreateSolidBrush(0x00FF_E8CC);
             let crumbs = self.crumbs.borrow();
@@ -10446,7 +10481,7 @@ pub fn run() {
             fonts: Cell::new(fonts),
             underline: Cell::new(Underline::No),
             crumbs: RefCell::new(Vec::new()),
-            crumbs_icon: Cell::new(None),
+            crumbs_icon: Cell::new(CrumbsIcon::Computer),
             crumb_boxes: RefCell::new(Vec::new()),
             crumbs_hidden: Cell::new(0),
             crumb_hover: Cell::new(None),

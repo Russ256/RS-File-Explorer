@@ -6,9 +6,15 @@ foreach ($name in 'gone.txt', 'picture.png', 'one.txt') {
     Start-Sleep 1
 }
 Remove-Item "$folder\gone.txt"
+$computer = Get-AddressIcon
+Check 'the address bar starts with a computer in a folder' { $computer }
 $x, $y = [Native]::RootRow($app.MainWindowHandle, 'Home')
 Click-At $x $y
 Check 'Home is in the navigation pane' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }
+Check 'the address bar starts with a house there' {
+    $icon = Get-AddressIcon
+    $icon -and $icon -ne $computer
+}
 # The first link is under the line, which can't be picked.
 Click-At $x ($y + 32)
 Check 'a click on the line under Home does nothing' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }

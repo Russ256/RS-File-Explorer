@@ -371,7 +371,14 @@ public static class Native {
     public static int[] DriveArrow(IntPtr main) {
         RECT rect;
         GetWindowRect(main, out rect);
-        return new int[] { rect.Left + 246, rect.Top + 51 };
+        return new int[] { rect.Left + 268, rect.Top + 51 };
+    }
+
+    // The top left corner of the icon at the start of the address bar, at 100% scaling.
+    public static int[] AddressIcon(IntPtr main) {
+        RECT rect;
+        GetWindowRect(main, out rect);
+        return new int[] { rect.Left + 165, rect.Top + 43 };
     }
 
     // How many trees the window has: the navigation pane is one, so that it scrolls as one.
@@ -723,6 +730,20 @@ function Drag-Item([string] $name, [string] $onto) {
     Save-Screen '13-dragging-results'
     [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     Wait-Quiet
+}
+
+# What the icon at the start of the address bar looks like, at 100% scaling: empty if there is none.
+function Get-AddressIcon {
+    $x, $y = [Native]::AddressIcon($app.MainWindowHandle)
+    $icon = New-Object System.Drawing.Bitmap 16, 16
+    $canvas = [System.Drawing.Graphics]::FromImage($icon)
+    $canvas.CopyFromScreen($x, $y, 0, 0, $icon.Size)
+    $dark = foreach ($i in 0..255) {
+        if ($icon.GetPixel($i % 16, [Math]::Floor($i / 16)).GetBrightness() -lt 0.6) { $i }
+    }
+    $canvas.Dispose()
+    $icon.Dispose()
+    "$dark"
 }
 
 # The app draws the words on these buttons itself, so they are found by their place.
