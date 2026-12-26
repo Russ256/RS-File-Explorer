@@ -371,20 +371,20 @@ public static class Native {
     public static int[] DriveArrow(IntPtr main) {
         RECT rect;
         GetWindowRect(main, out rect);
-        return new int[] { rect.Left + 315, rect.Top + 51 };
+        return new int[] { rect.Left + 294, rect.Top + 51 };
     }
 
     // The arrow between the icon at the start of the address bar and the path.
     public static int[] StartArrow(IntPtr main) {
         int[] icon = AddressIcon(main);
-        return new int[] { icon[0] + 39, icon[1] + 8 };
+        return new int[] { icon[0] + 33, icon[1] + 8 };
     }
 
     // The top left corner of the icon at the start of the address bar, at 100% scaling.
     public static int[] AddressIcon(IntPtr main) {
         RECT rect;
         GetWindowRect(main, out rect);
-        return new int[] { rect.Left + 168, rect.Top + 43 };
+        return new int[] { rect.Left + 165, rect.Top + 43 };
     }
 
     // How many trees the window has: the navigation pane is one, so that it scrolls as one.

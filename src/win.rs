@@ -126,12 +126,13 @@ const LIST_ROW: f32 = 28.0;
 const LIST_ROW_COMPACT: f32 = 21.0;
 /// Width of the draggable gap between the two panes, at 100% scaling.
 const SPLITTER_WIDTH: f32 = 7.0;
-/// The spacing of the address bar, as in Explorer: before and after its icon, on both sides of
-/// each folder's name, the width of an arrow's button, and the size of the arrow in it.
-const CRUMB_ICON_LEFT: f32 = 13.0;
-const CRUMB_ICON_GAP: f32 = 10.0;
-const CRUMB_PAD: f32 = 8.0;
-const CRUMB_ARROW: f32 = 26.0;
+/// The spacing of the address bar: before and after its icon, on both sides of
+/// each folder's name, the width of an arrow's button, and the size of the arrow in it, which is
+/// Explorer's. The icon is as far from its arrow as the names are from theirs.
+const CRUMB_ICON_LEFT: f32 = 10.0;
+const CRUMB_ICON_GAP: f32 = 8.0;
+const CRUMB_PAD: f32 = 6.0;
+const CRUMB_ARROW: f32 = 18.0;
 const CRUMB_GLYPH: f32 = 12.0;
 /// Size of the pins of Quick access links, and of the space at the end of a row that is
 /// kept for one, at 100% scaling.
