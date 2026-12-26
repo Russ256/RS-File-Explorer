@@ -158,6 +158,36 @@ Check 'a search on Home is of This PC' {
 Send-Keys '%{LEFT}'
 Check 'and Back returns from it' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }
 
+# In a low window it doesn't fit, and scrolls as one.
+$window = $app.MainWindowHandle
+$height = [Native]::SetHeight($window, 420)
+foreach ($view in 'tiles', 'content') {
+    if ($view -eq 'content') { Send-Keys '^+6' }
+    Check "Home in $view has one scroll bar" { [Native]::ScrollBars($window) -eq 'page' }
+    Click-Tile 'Documents'
+    Leave-Tile
+    Send-Keys '{HOME}'
+    Check "$view start at the top" { [Native]::Scrolled($window) -eq 0 }
+    Wait-Quiet 250
+    Save-Screen "23-home-$view-top"
+    $before = [Native]::Tiles($window)[0].Top
+    $tile = [Native]::Tiles($window)[0]
+    [Native]::SetCursorPos($tile.Left + 60, $tile.Top + 10) | Out-Null
+    [Native]::mouse_event(0x800, 0, 0, [uint32]::MaxValue - 119, [UIntPtr]::Zero)
+    Check "the wheel over the folders scrolls all of it in $view" {
+        $by = [Native]::Scrolled($window)
+        $by -gt 0 -and [Native]::Tiles($window)[0].Top -eq $before - $by
+    }
+    Leave-Tile
+    Wait-Quiet 250
+    Save-Screen "23-home-$view-scrolled"
+    Send-Keys '{HOME}'
+    Check "the keyboard brings $view back" { [Native]::Scrolled($window) -eq 0 }
+}
+Send-Keys '^+7'
+[Native]::SetHeight($window, $height) | Out-Null
+Check 'the lists have no scroll bars of their own' { [Native]::ScrollBars($window) -in '', 'page' }
+
 # Privacy, which isn't shared with File Explorer.
 function Get-Recent { @([Native]::Rows($app.MainWindowHandle).Name) }
 function Get-Shown { "$((Get-ItemProperty $explorerKey).ShowRecent) $((Get-ItemProperty $explorerKey).ShowFrequent)" }

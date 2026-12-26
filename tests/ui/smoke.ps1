@@ -135,7 +135,7 @@ public static class Native {
         info.Size = Marshal.SizeOf(info);
         return GetGUIThreadInfo(GetWindowThreadProcessId(main, IntPtr.Zero), ref info) && IsWindowEnabled(main)
             && GetForegroundWindow() == main
-            && (info.Focus == main || (GetParent(info.Focus) == main && Class(info.Focus) != "Edit"));
+            && (info.Focus == main || ((GetParent(info.Focus) == main || GetParent(info.Focus) == Page(main)) && Class(info.Focus) != "Edit"));
     }
 
     // Whether a name was typed in the list or the tree and the renaming hasn't finished. The
@@ -192,8 +192,13 @@ public static class Native {
         } catch (Exception) { }
     }
 
+    // The contents pane, which holds the lists.
+    static IntPtr Page(IntPtr main) {
+        return FindWindowExW(main, IntPtr.Zero, "RsFileExplorerPage", null);
+    }
+
     static IntPtr List(IntPtr main) {
-        return FindWindowExW(main, IntPtr.Zero, "SysListView32", null);
+        return FindWindowExW(Page(main), IntPtr.Zero, "SysListView32", null);
     }
 
     public static Part[] Rows(IntPtr main) {
@@ -204,7 +209,7 @@ public static class Native {
 
     // The Quick access folders on the Home page, which are in a list of their own. None elsewhere.
     static IntPtr TileList(IntPtr main) {
-        return FindWindowExW(main, IntPtr.Zero, "SysListView32", "Quick access");
+        return FindWindowExW(Page(main), IntPtr.Zero, "SysListView32", "Quick access");
     }
 
     public static Part[] Tiles(IntPtr main) {
@@ -215,6 +220,33 @@ public static class Native {
 
     public static bool HasList(IntPtr main) {
         return IsWindowVisible(List(main));
+    }
+
+    [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr window, int index);
+    [DllImport("user32.dll")] static extern int GetScrollPos(IntPtr window, int bar);
+    [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr window, int x, int y, int w, int h, bool draw);
+
+    // Which of the contents pane and its lists have a scroll bar, up and down or across.
+    public static string ScrollBars(IntPtr main) {
+        List<string> having = new List<string>();
+        string[] names = { "page", "list", "tiles" };
+        IntPtr[] windows = { Page(main), List(main), TileList(main) };
+        for (int i = 0; i < windows.Length; i++)
+            if (IsWindowVisible(windows[i]) && (GetWindowLongW(windows[i], -16) & 0x300000) != 0) having.Add(names[i]);
+        return String.Join(" ", having.ToArray());
+    }
+
+    // How far down the Home page is scrolled.
+    public static int Scrolled(IntPtr main) {
+        return GetScrollPos(Page(main), 1);
+    }
+
+    // Makes the window this tall, and returns how tall it was.
+    public static int SetHeight(IntPtr main, int height) {
+        RECT rect;
+        GetWindowRect(main, out rect);
+        MoveWindow(main, rect.Left, rect.Top, rect.Right - rect.Left, height, true);
+        return rect.Bottom - rect.Top;
     }
 
     // A place on one of the two headings of the Home page, which are above the lists.

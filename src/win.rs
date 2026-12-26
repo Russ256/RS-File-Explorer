@@ -42,7 +42,8 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -385,13 +386,15 @@ const OWN_ICON_EXTENSIONS: &[&str] = &[
     "appref-ms",
 ];
 
-/// Where the parts of the Home page are, in the main window.
+/// Where the parts of the Home page are, in `App::page`, before it is scrolled.
 struct HomeParts {
     /// The headings of Quick access and Recent.
     headings: [RECT; 2],
     /// What is under each. Empty if it is closed.
     tiles: RECT,
     recent: RECT,
+    /// How tall they are together.
+    height: i32,
 }
 
 /// One folder in the path shown in the address bar.
@@ -543,6 +546,13 @@ struct App {
     /// Set while the app itself is moving the selection in the tree.
     selecting: Cell<bool>,
     tree: HWND,
+    /// The contents pane, which holds `list` and `tiles`. It has the scroll bar of the Home page,
+    /// where both are as tall as what is in them. Elsewhere `list` fills it, and scrolls itself.
+    page: HWND,
+    /// How far down the Home page is scrolled.
+    home_scroll: Cell<i32>,
+    /// What is left of turns of the mouse wheel that were too small to scroll it.
+    home_wheel: Cell<i32>,
     list: HWND,
     /// The folders in Quick access: the pinned ones, and then those used
     /// often. They are in the tree, above This PC, and on the Home page.
@@ -966,11 +976,10 @@ impl App {
     }
 
     /// How far apart the tiles of the Home page are, across and down. In the content view they
-    /// are rows, as wide as there is room for, also when there is a scroll bar.
+    /// are rows, as wide as there is room for.
     fn tile_spacing(&self, width: i32) -> (i32, i32) {
         if self.home_content.get() {
-            let scroll_bar = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi(self.scale.get())) };
-            ((width - scroll_bar).max(self.px(100.0)), self.list_row())
+            (width.max(self.px(100.0)), self.list_row())
         } else {
             (self.px(HOME_TILE.0), self.px(HOME_TILE.1))
         }
@@ -1009,6 +1018,8 @@ impl App {
         let old_scale = self.scale.replace(scale);
         let split = self.split_x.get() as f32 * scale / old_scale;
         self.split_x.set(split.round() as i32);
+        let scrolled = self.home_scroll.get() as f32 * scale / old_scale;
+        self.home_scroll.set(scrolled.round() as i32);
         // They are made at the size they are shown at.
         self.pictures.clear();
 
@@ -1128,32 +1139,10 @@ impl App {
                     (list_w - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi(self.scale.get()))).max(0);
                 send(self.list, LVM_SETCOLUMNWIDTH, 0, row_w.min(fits) as isize);
             }
-            let home = self.home_parts();
-            let (tiles, list) = match &home {
-                Some(home) => (home.tiles, home.recent),
-                None => (
-                    RECT::default(),
-                    RECT {
-                        left: list_x,
-                        top,
-                        right: list_x + list_w,
-                        bottom: bottom.max(top),
-                    },
-                ),
-            };
+            let height = (bottom - top).max(0);
+            MoveWindow(self.page, list_x, top, list_w, height, 1);
             self.size_tiles();
-            for (pane, place) in [(self.tiles, tiles), (self.list, list)] {
-                let shown = place.bottom > place.top || home.is_none() && pane == self.list;
-                if !shown && GetFocus() == pane {
-                    // Don't leave the keyboard in something that is about to be hidden.
-                    SetFocus(if home.is_some() { self.tree } else { self.list });
-                }
-                let (w, h) = (place.right - place.left, place.bottom - place.top);
-                if shown {
-                    MoveWindow(pane, place.left, place.top, w, h, 1);
-                }
-                ShowWindow(pane, if shown { SW_SHOWNA } else { SW_HIDE });
-            }
+            self.fill_page();
             // Two parts, as in Explorer: the item count, then the selection.
             let parts = [self.px(170.0), -1];
             SendMessageW(
@@ -1164,6 +1153,60 @@ impl App {
             );
             InvalidateRect(self.main, null(), 1);
         }
+    }
+
+    /// Puts the lists where they go in the contents pane, and gives it a scroll bar if it is
+    /// showing the Home page and that doesn't fit.
+    fn fill_page(&self) {
+        let home = self.home_parts();
+        let (width, height) = self.page_size();
+        let most = home.as_ref().map_or(0, |home| home.height - height);
+        let scrolled = self.home_scroll.get().min(most).max(0);
+        self.home_scroll.set(scrolled);
+        let bar = SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            nMin: 0,
+            nMax: home.as_ref().map_or(0, |home| home.height - 1),
+            nPage: height.max(1) as u32,
+            nPos: scrolled,
+            nTrackPos: 0,
+        };
+        unsafe { SetScrollInfo(self.page, SB_VERT, &bar, 1) };
+        let (tiles, list) = match &home {
+            Some(home) => (home.tiles, home.recent),
+            None => (
+                RECT::default(),
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                },
+            ),
+        };
+        for (pane, place) in [(self.tiles, tiles), (self.list, list)] {
+            let shown = place.bottom > place.top || home.is_none() && pane == self.list;
+            unsafe {
+                if !shown && GetFocus() == pane {
+                    // Don't leave the keyboard in something that is about to be hidden.
+                    SetFocus(if home.is_some() { self.tree } else { self.list });
+                }
+                let (w, h) = (place.right - place.left, place.bottom - place.top);
+                if shown {
+                    MoveWindow(pane, place.left, place.top - scrolled, w, h, 1);
+                }
+                ShowWindow(pane, if shown { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+        unsafe { InvalidateRect(self.page, null(), 1) };
+    }
+
+    /// How big the contents pane is, with the scroll bar that the Home page can have.
+    fn page_size(&self) -> (i32, i32) {
+        let mut place: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetWindowRect(self.page, &mut place) };
+        (place.right - place.left, place.bottom - place.top)
     }
 
     /// Makes the toolbar as wide as its buttons.
@@ -1292,7 +1335,6 @@ impl App {
                 };
                 FillRect(dc, &inner, GetSysColorBrush(COLOR_WINDOW));
             }
-            self.paint_home_headings(dc);
             self.paint_search_button(dc);
             if !self.editing_address.get() {
                 self.paint_crumbs(dc);
@@ -3526,6 +3568,9 @@ impl App {
         self.groups.show(runs, keep_collapsed);
         self.groups.set_count(count, 0);
         self.arrange_columns(true);
+        if self.at_home() {
+            self.fill_page();
+        }
         self.scroll_to_top();
         send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
         unsafe { InvalidateRect(self.list, null(), 1) };
@@ -3881,6 +3926,10 @@ impl App {
         self.groups
             .set_count(count, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
         self.arrange_columns(true);
+        if self.at_home() {
+            // The list is as tall as what is in it.
+            self.fill_page();
+        }
 
         // The list keeps its selection by position, so it is only wrong if items moved.
         let states = selected
@@ -4568,6 +4617,7 @@ impl App {
         // Emptied in the old view. A list that is scrolled down in a view with icons can stay so
         // when it turns to details, with too few items to ever scroll back to them.
         self.scroll_to_top();
+        self.home_scroll.set(0);
         self.show_entries(Vec::new(), false);
         self.view.set(if home {
             self.folder_view.replace(self.view.get());
@@ -4617,61 +4667,209 @@ impl App {
         rect
     }
 
-    /// Lays out the Home page, if it is shown. The tiles get up to half of the height, and scroll
-    /// if they need more. The recent files get the rest.
+    /// Lays out the Home page, if it is shown. Both lists are as tall as what is in them, and the
+    /// contents pane scrolls them together if they need more height than it has.
     fn home_parts(&self) -> Option<HomeParts> {
         if !self.at_home() {
             return None;
         }
-        let mut client: RECT = unsafe { std::mem::zeroed() };
-        unsafe { GetClientRect(self.main, &mut client) };
-        let left = if self.options.get().navigation_pane {
-            self.split() + self.px(SPLITTER_WIDTH)
-        } else {
-            0
-        };
-        let (top, end) = (self.panes_top(), self.panes_bottom());
-        let part = |left, top: i32, height: i32| RECT {
+        let (width, height) = self.page_size();
+        let parts = self.home_parts_in(width, height);
+        if parts.height <= height {
+            return Some(parts);
+        }
+        let bar = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi(self.scale.get())) };
+        Some(self.home_parts_in(width - bar, height))
+    }
+
+    /// `home_parts` for a page of this width, in a pane of this height.
+    fn home_parts_in(&self, width: i32, pane_height: i32) -> HomeParts {
+        let part = |left: i32, top: i32, height: i32| RECT {
             left,
             top,
-            right: client.right.max(left),
-            bottom: (top + height).min(end.max(top)),
+            right: width.max(left),
+            bottom: top + height,
         };
-        let inner = left + self.px(HOME_INDENT);
-        let (tile, row) = self.tile_spacing(client.right - inner);
-        let tiles_closed = self.home_closed.get()[0];
-        let recent_closed = self.recent_closed();
-        let rows = match self.quick_links.borrow().len() {
-            _ if tiles_closed => 0,
-            count => fs_model::tile_rows(count, tile, client.right - inner),
-        };
-        let most = if recent_closed {
-            end - top - 2 * self.px(HOME_HEADING)
+        let inner = self.px(HOME_INDENT);
+        let (tile, row) = self.tile_spacing(width - inner);
+        let rows = if self.home_closed.get()[0] {
+            0
         } else {
-            (end - top) / 2
+            fs_model::tile_rows(self.quick_links.borrow().len(), tile, width - inner)
         };
         // The list starts them a little way down.
-        let height = match rows.min((most / row).max(1)) * row {
+        let height = match rows * row {
             0 => 0,
             height => height + self.px(4.0),
         };
-        let heading = part(left, top, self.px(HOME_HEADING));
+        let heading = part(0, 0, self.px(HOME_HEADING));
         let tiles = part(inner, heading.bottom, height);
         let second = if self.options.get().privacy.recent {
-            part(left, tiles.bottom, self.px(HOME_HEADING))
+            part(0, tiles.bottom, self.px(HOME_HEADING))
         } else {
             RECT::default()
         };
-        let rest = if recent_closed {
-            0
+        let recent = if self.recent_closed() {
+            RECT::default()
         } else {
-            end - second.bottom
+            let count = self.entries.borrow().len() as i32;
+            let rows = match count * self.list_row() {
+                // For the text that says there are none.
+                0 => self.px(60.0),
+                rows => rows + self.px(4.0),
+            };
+            let height = self.recent_heading() + rows;
+            // Down to the end of the pane, as a click on empty space there unselects.
+            part(
+                inner,
+                second.bottom,
+                height.max(pane_height - second.bottom),
+            )
         };
-        Some(HomeParts {
-            recent: part(inner, second.bottom, rest),
+        HomeParts {
             headings: [heading, second],
+            height: tiles.bottom.max(second.bottom).max(recent.bottom),
             tiles,
-        })
+            recent,
+        }
+    }
+
+    /// How tall the column headings of the recent files are, also while the list is hidden.
+    fn recent_heading(&self) -> i32 {
+        let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
+        let mut space = RECT {
+            left: 0,
+            top: 0,
+            right: self.px(100.0),
+            bottom: self.px(1000.0),
+        };
+        let mut place: WINDOWPOS = unsafe { std::mem::zeroed() };
+        let mut layout = HDLAYOUT {
+            prc: &mut space,
+            pwpos: &mut place,
+        };
+        send(header, HDM_LAYOUT, 0, &mut layout as *mut _ as isize);
+        place.cy
+    }
+
+    /// Scrolls the Home page to this far down, or as far as it goes.
+    fn scroll_home(&self, to: i32) {
+        let Some(parts) = self.home_parts() else {
+            return;
+        };
+        let to = to.min(parts.height - self.page_size().1).max(0);
+        let from = self.home_scroll.replace(to);
+        if to == from {
+            return;
+        }
+        let bar = SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_POS,
+            nPos: to,
+            ..Default::default()
+        };
+        let moved = SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE;
+        let everything = RDW_UPDATENOW | RDW_ALLCHILDREN;
+        unsafe {
+            SetScrollInfo(self.page, SB_VERT, &bar, 1);
+            ScrollWindowEx(
+                self.page,
+                0,
+                from - to,
+                null(),
+                null(),
+                null_mut(),
+                null_mut(),
+                moved,
+            );
+            RedrawWindow(self.page, null(), null_mut(), everything);
+        }
+    }
+
+    /// The scroll bar of the Home page was used.
+    fn home_scroll_bar(&self, request: i32) {
+        let row = self.list_row();
+        let height = self.page_size().1;
+        let now = self.home_scroll.get();
+        self.scroll_home(match request {
+            SB_LINEUP => now - row,
+            SB_LINEDOWN => now + row,
+            SB_PAGEUP => now - (height - row).max(row),
+            SB_PAGEDOWN => now + (height - row).max(row),
+            SB_TOP => 0,
+            SB_BOTTOM => i32::MAX,
+            SB_THUMBTRACK | SB_THUMBPOSITION => {
+                // The message only has 16 bits of it.
+                let mut bar = SCROLLINFO {
+                    cbSize: size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_TRACKPOS,
+                    ..Default::default()
+                };
+                unsafe { GetScrollInfo(self.page, SB_VERT, &mut bar) };
+                bar.nTrackPos
+            }
+            _ => return,
+        });
+    }
+
+    /// The mouse wheel was turned over the Home page. 120 is one notch.
+    fn home_wheel(&self, turn: i32) {
+        let mut lines = 3u32;
+        let get = SPI_GETWHEELSCROLLLINES;
+        unsafe { SystemParametersInfoW(get, 0, &mut lines as *mut _ as *mut _, 0) };
+        let step = fs_model::wheel_step(lines, self.list_row(), self.page_size().1);
+        let turned = self.home_wheel.get() + turn * step;
+        self.home_wheel.set(turned % 120);
+        self.scroll_home(self.home_scroll.get() - turned / 120);
+    }
+
+    /// Scrolls the Home page, if it is shown, so that an item of one of its lists can be seen. The
+    /// heading above the first ones is then too.
+    fn show_on_page(&self, pane: HWND, index: usize) {
+        let Some(parts) = self.home_parts() else {
+            return;
+        };
+        let tiles = pane == self.tiles;
+        let (item, place, heading) = if tiles {
+            (self.tile_rect(index), parts.tiles, parts.headings[0])
+        } else {
+            let item = self.item_rect(index as i32, LVIR_BOUNDS);
+            (item, parts.recent, parts.headings[1])
+        };
+        let first = if tiles {
+            item.top < self.tile_box.get().1
+        } else {
+            index == 0
+        };
+        let top = if first {
+            heading.top
+        } else {
+            place.top + item.top
+        };
+        let (now, height) = (self.home_scroll.get(), self.page_size().1);
+        self.scroll_home(fs_model::scroll_to_show(
+            now,
+            height,
+            top,
+            place.top + item.bottom,
+        ));
+    }
+
+    /// The item with the keyboard in one of the lists.
+    fn focused_in(&self, pane: HWND) -> Option<usize> {
+        let index = send(pane, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+        usize::try_from(index).ok()
+    }
+
+    /// How many rows of one of the Home page's lists Page Up and Page Down go over. The lists
+    /// themselves would go to their ends, as they are as tall as what is in them.
+    fn home_page_rows(&self, pane: HWND) -> i32 {
+        let row = if pane == self.tiles {
+            self.tile_box.get().1
+        } else {
+            self.list_row()
+        };
+        (self.page_size().1 / row.max(1) - 1).max(1)
     }
 
     /// Whether the recent files on the Home page can't be seen: they are closed, or the options
@@ -4682,6 +4880,7 @@ impl App {
 
     /// Draws the headings of the Home page, with the arrows that close and open its parts.
     fn paint_home_headings(&self, dc: HDC) {
+        let scrolled = self.home_scroll.get();
         let Some(parts) = self.home_parts() else {
             return;
         };
@@ -4696,6 +4895,8 @@ impl App {
             if place.bottom <= place.top {
                 continue;
             }
+            place.top -= scrolled;
+            place.bottom -= scrolled;
             let arrow = if closed {
                 w!("\u{E76C}")
             } else {
@@ -4719,9 +4920,10 @@ impl App {
         }
     }
 
-    /// A click in the main window: on a heading of the Home page, closes or opens what is
-    /// under it.
+    /// A click in the contents pane beside the lists: on a heading of the Home page, closes or
+    /// opens what is under it.
     fn home_click(&self, x: i32, y: i32) {
+        let y = y + self.home_scroll.get();
         let point = POINT { x, y };
         let on = |place: &RECT| unsafe { PtInRect(place, point) } != 0;
         let parts = self.home_parts();
@@ -5757,6 +5959,7 @@ impl App {
 
     /// Scrolls the list all the way up, to the first group's heading if it has groups.
     fn scroll_to_top(&self) {
+        self.scroll_home(0);
         if self.entries.borrow().is_empty() {
             return;
         }
@@ -7039,6 +7242,7 @@ impl App {
             },
             Target::Item(index) => unsafe {
                 SetFocus(self.list);
+                self.show_on_page(self.list, index as usize);
                 SendMessageW(self.list, LVM_EDITLABELW, index as usize, 0);
             },
             Target::Quick(_) | Target::Cloud(_) | Target::CurrentFolder | Target::Home => {}
@@ -7194,6 +7398,7 @@ impl App {
             self.groups.toggle_for(index);
         }
         self.groups.ensure_visible(index);
+        self.show_on_page(self.list, index);
         Some(index)
     }
 
@@ -8137,6 +8342,12 @@ impl App {
     /// While dragging near an edge a pane can scroll past, scrolls it; while resting on a
     /// closed folder in the tree for a moment, opens it.
     fn drag_assist(&self, pane: HWND, point: POINT, highlight: (HWND, isize)) {
+        // The Home page scrolls its lists.
+        let pane = if pane == self.list && self.at_home() {
+            self.page
+        } else {
+            pane
+        };
         let now = Instant::now();
         let mut client = point;
         let mut rect: RECT = unsafe { std::mem::zeroed() };
@@ -8144,10 +8355,10 @@ impl App {
             ScreenToClient(pane, &mut client);
             GetClientRect(pane, &mut rect);
         }
-        let edge = if pane == self.list {
-            self.list_row()
-        } else {
+        let edge = if pane == self.tree {
             self.tree_row()
+        } else {
+            self.list_row()
         };
         // The list view scrolls sideways.
         let sideways = pane == self.list && self.view.get() == View::List;
@@ -8930,9 +9141,6 @@ impl App {
             WM_LBUTTONDOWN if self.in_search_frame(x, ((lparam >> 16) & 0xFFFF) as i16 as i32) => {
                 self.search_click(x);
             }
-            WM_LBUTTONDOWN => {
-                self.home_click(x, ((lparam >> 16) & 0xFFFF) as i16 as i32);
-            }
             WM_LBUTTONUP | WM_CAPTURECHANGED if self.dragging.get() => {
                 self.dragging.set(false);
                 if msg == WM_LBUTTONUP {
@@ -8993,6 +9201,85 @@ impl App {
         }
         Some(0)
     }
+}
+
+/// The contents pane, which holds the lists: scrolls the Home page and draws its headings, and
+/// passes on what the lists tell their parent.
+unsafe extern "system" fn page_proc(
+    page: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let with = |act: &dyn Fn(&App)| {
+        APP.with(|cell| cell.get().map(act));
+        0
+    };
+    unsafe {
+        match msg {
+            WM_NOTIFY | WM_COMMAND | WM_CONTEXTMENU => {
+                SendMessageW(GetParent(page), msg, wparam, lparam)
+            }
+            WM_VSCROLL => with(&|app| app.home_scroll_bar((wparam & 0xFFFF) as i32)),
+            WM_MOUSEWHEEL => with(&|app| app.home_wheel((wparam >> 16) as i16 as i32)),
+            WM_LBUTTONDOWN => {
+                with(&|app| app.home_click(lparam as i16 as i32, (lparam >> 16) as i16 as i32))
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(page, &mut ps);
+                with(&|app| app.paint_home_headings(dc));
+                EndPaint(page, &ps);
+                0
+            }
+            _ => DefWindowProcW(page, msg, wparam, lparam),
+        }
+    }
+}
+
+/// Used on both lists: while they are on the Home page, which scrolls as one, they leave the mouse
+/// wheel to it, and it follows the keyboard.
+unsafe extern "system" fn on_page_proc(
+    list: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    page: usize,
+) -> LRESULT {
+    let pass = |wparam| unsafe { DefSubclassProc(list, msg, wparam, lparam) };
+    let at_home = || APP.with(|cell| cell.get().is_some_and(App::at_home));
+    if !matches!(msg, WM_MOUSEWHEEL | WM_KEYDOWN | WM_CHAR) || !at_home() {
+        return pass(wparam);
+    }
+    if msg == WM_MOUSEWHEEL {
+        return send(page as HWND, msg, wparam, lparam);
+    }
+    let focused = || APP.with(|cell| cell.get().and_then(|app| app.focused_in(list)));
+    let before = focused();
+    let key = if msg == WM_KEYDOWN { wparam as u16 } else { 0 };
+    let result = match key {
+        VK_PRIOR | VK_NEXT => {
+            let arrow = if key == VK_PRIOR { VK_UP } else { VK_DOWN };
+            let rows = APP.with(|cell| cell.get().map_or(1, |app| app.home_page_rows(list)));
+            for _ in 0..rows {
+                pass(arrow as usize);
+            }
+            0
+        }
+        _ => pass(wparam),
+    };
+    let after = focused();
+    let moves = matches!(
+        key,
+        VK_PRIOR | VK_NEXT | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END
+    );
+    if let Some(index) = after
+        && (moves || after != before)
+    {
+        APP.with(|cell| cell.get().map(|app| app.show_on_page(list, index)));
+    }
+    result
 }
 
 /// Watches what the list's headings tell the list, which it doesn't all pass on to us.
@@ -10373,8 +10660,16 @@ pub fn run() {
             ID_TREE,
             font,
         );
+        let page_class = w!("RsFileExplorerPage");
+        let class = WNDCLASSEXW {
+            lpfnWndProc: Some(page_proc),
+            lpszClassName: page_class,
+            ..class
+        };
+        RegisterClassExW(&class);
+        let page = create_child(main, page_class, WS_CLIPCHILDREN, 0, 0, font);
         let list = create_child(
-            main,
+            page,
             WC_LISTVIEWW,
             LVS_REPORT | LVS_OWNERDATA | LVS_SHAREIMAGELISTS | LVS_SHOWSELALWAYS | LVS_EDITLABELS,
             0,
@@ -10383,7 +10678,7 @@ pub fn run() {
         );
 
         let tiles = create_child(
-            main,
+            page,
             WC_LISTVIEWW,
             LVS_ICON
                 | LVS_OWNERDATA
@@ -10399,6 +10694,7 @@ pub fn run() {
 
         // The modern Explorer look for both panes.
         SetWindowTheme(list, w!("Explorer"), null());
+        SetWindowTheme(page, w!("Explorer"), null());
         SetWindowTheme(tiles, w!("Explorer"), null());
         let tiles_ex = (LVS_EX_DOUBLEBUFFER | LVS_EX_HIDELABELS | LVS_EX_INFOTIP) as usize;
         let set_ex = LVM_SETEXTENDEDLISTVIEWSTYLE;
@@ -10437,6 +10733,9 @@ pub fn run() {
         }
         set_column_order(list, columns);
         SetWindowSubclass(list, Some(list_proc), 1, main as usize);
+        for list in [list, tiles] {
+            SetWindowSubclass(list, Some(on_page_proc), 2, page as usize);
+        }
 
         let app = App {
             main,
@@ -10457,6 +10756,9 @@ pub fn run() {
             marked_item: Cell::new(0),
             selecting: Cell::new(false),
             tree,
+            page,
+            home_scroll: Cell::new(0),
+            home_wheel: Cell::new(0),
             list,
             quick_links: RefCell::new(Vec::new()),
             tiles,

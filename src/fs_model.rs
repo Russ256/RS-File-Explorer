@@ -2145,9 +2145,42 @@ pub fn tile_rows(count: usize, tile: i32, space: i32) -> i32 {
     (count as i32 + across - 1) / across
 }
 
+/// How far down to scroll a page that is scrolled to `now`, in a pane of this height, so that what
+/// is between `top` and `bottom` on it can be seen. As little as is needed, and if it doesn't fit,
+/// its top is what shows.
+pub fn scroll_to_show(now: i32, height: i32, top: i32, bottom: i32) -> i32 {
+    now.max(bottom - height).min(top)
+}
+
+/// How far one notch of the mouse wheel scrolls. `lines` is Windows' setting, whose largest number
+/// stands for a whole pane.
+pub fn wheel_step(lines: u32, row: i32, height: i32) -> i32 {
+    let page = (height - row).max(row);
+    i32::try_from(lines).map_or(page, |lines| lines.saturating_mul(row).min(page))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolls_only_as_far_as_needed() {
+        // In sight already.
+        assert_eq!(scroll_to_show(100, 300, 150, 180), 100);
+        // Above and below what is in sight.
+        assert_eq!(scroll_to_show(100, 300, 40, 70), 40);
+        assert_eq!(scroll_to_show(100, 300, 390, 420), 120);
+        // Too tall to fit.
+        assert_eq!(scroll_to_show(0, 300, 200, 900), 200);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_by_lines_or_a_pane() {
+        assert_eq!(wheel_step(3, 24, 500), 72);
+        assert_eq!(wheel_step(0, 24, 500), 0);
+        assert_eq!(wheel_step(100, 24, 500), 476);
+        assert_eq!(wheel_step(u32::MAX, 24, 500), 476);
+    }
 
     #[test]
     fn names_compare_without_case() {
