@@ -6,9 +6,29 @@ foreach ($name in 'gone.txt', 'picture.png', 'one.txt') {
     Start-Sleep 1
 }
 Remove-Item "$folder\gone.txt"
+$computer = Get-AddressIcon
+Check 'the address bar starts with a computer in a folder' { $computer }
 $x, $y = [Native]::RootRow($app.MainWindowHandle, 'Home')
 Click-At $x $y
 Check 'Home is in the navigation pane' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }
+Check 'the address bar starts with a house there' {
+    $icon = Get-AddressIcon
+    $icon -and $icon -ne $computer
+}
+Check 'the arrow after the icon is in the middle of the bar' {
+    $rows = (Get-AddressIcon 25) -split ' ' | ForEach-Object { [Math]::Floor([int]$_ / 16) } | Measure-Object -Minimum -Maximum
+    Write-Host "      rows $($rows.Minimum) to $($rows.Maximum) of 0 to 15"
+    $rows.Maximum - $rows.Minimum -ge 6 -and [Math]::Abs($rows.Maximum + $rows.Minimum - 15) -le 2
+}
+$startX, $startY = [Native]::StartArrow($app.MainWindowHandle)
+Click-At $startX $startY
+Check 'the arrow after the icon lists the places to start at' { (Find-MenuItem 'Home') -and (Find-MenuItem 'This PC') }
+Save-Screen '20-address-start-menu'
+Click-Menu 'This PC'
+Check 'This PC opens from there' { $app.Refresh(); $app.MainWindowTitle -like 'This PC - *' }
+Click-At $startX $startY
+Click-Menu 'Home'
+Check 'and so does Home' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }
 # The first link is under the line, which can't be picked.
 Click-At $x ($y + 32)
 Check 'a click on the line under Home does nothing' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }

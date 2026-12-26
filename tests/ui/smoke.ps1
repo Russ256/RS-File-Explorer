@@ -399,11 +399,34 @@ public static class Native {
         return new int[] { rect.Left + 60, rect.Top + 12 };
     }
 
+    // "This PC" in the address bar, for a folder on a drive, and the arrow after it.
+    public static int[] ThisPC(IntPtr main) {
+        int[] start = StartArrow(main);
+        return new int[] { start[0] + 35, start[1] };
+    }
+    public static int[] ThisPCArrow(IntPtr main) {
+        int[] start = StartArrow(main);
+        return new int[] { start[0] + 70, start[1] };
+    }
+
     // The arrow after the drive in the address bar, for a folder in it at 100% scaling.
     public static int[] DriveArrow(IntPtr main) {
         RECT rect;
         GetWindowRect(main, out rect);
-        return new int[] { rect.Left + 246, rect.Top + 51 };
+        return new int[] { rect.Left + 364, rect.Top + 51 };
+    }
+
+    // The arrow between the icon at the start of the address bar and the path.
+    public static int[] StartArrow(IntPtr main) {
+        int[] icon = AddressIcon(main);
+        return new int[] { icon[0] + 33, icon[1] + 8 };
+    }
+
+    // The top left corner of the icon at the start of the address bar, at 100% scaling.
+    public static int[] AddressIcon(IntPtr main) {
+        RECT rect;
+        GetWindowRect(main, out rect);
+        return new int[] { rect.Left + 165, rect.Top + 43 };
     }
 
     // How many trees the window has: the navigation pane is one, so that it scrolls as one.
@@ -755,6 +778,21 @@ function Drag-Item([string] $name, [string] $onto) {
     Save-Screen '13-dragging-results'
     [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     Wait-Quiet
+}
+
+# What the icon at the start of the address bar looks like, or what is $right pixels after it, at
+# 100% scaling: the numbers of the dark ones of its 16 by 16 pixels. Empty if there is none.
+function Get-AddressIcon([int] $right = 0) {
+    $x, $y = [Native]::AddressIcon($app.MainWindowHandle)
+    $icon = New-Object System.Drawing.Bitmap 16, 16
+    $canvas = [System.Drawing.Graphics]::FromImage($icon)
+    $canvas.CopyFromScreen($x + $right, $y, 0, 0, $icon.Size)
+    $dark = foreach ($i in 0..255) {
+        if ($icon.GetPixel($i % 16, [Math]::Floor($i / 16)).GetBrightness() -lt 0.6) { $i }
+    }
+    $canvas.Dispose()
+    $icon.Dispose()
+    "$dark"
 }
 
 # The app draws the words on these buttons itself, so they are found by their place.

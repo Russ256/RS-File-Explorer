@@ -163,6 +163,8 @@ Send-Keys '{ESC}'
 Send-Keys '%{UP}'
 Send-Keys '%{UP}'
 Check 'up to This PC' { $app.Refresh(); $app.MainWindowTitle -like 'This PC*' }
+Check 'the address bar starts with an icon there' { Get-AddressIcon }
+Save-Screen '10-this-pc'
 Click-Item ([Native]::Rows($app.MainWindowHandle)[0].Name) -Right
 Check-MenuIcons 'a drive'
 Send-Keys '{ESC}'

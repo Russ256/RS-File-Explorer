@@ -127,6 +127,14 @@ const LIST_ROW: f32 = 28.0;
 const LIST_ROW_COMPACT: f32 = 21.0;
 /// Width of the draggable gap between the two panes, at 100% scaling.
 const SPLITTER_WIDTH: f32 = 7.0;
+/// The spacing of the address bar: before and after its icon, on both sides of
+/// each folder's name, the width of an arrow's button, and the size of the arrow in it, which is
+/// Explorer's. The icon is as far from its arrow as the names are from theirs.
+const CRUMB_ICON_LEFT: f32 = 10.0;
+const CRUMB_ICON_GAP: f32 = 8.0;
+const CRUMB_PAD: f32 = 6.0;
+const CRUMB_ARROW: f32 = 18.0;
+const CRUMB_GLYPH: f32 = 12.0;
 /// Size of the pins of Quick access links, and of the space at the end of a row that is
 /// kept for one, at 100% scaling.
 const PIN_SIZE: f32 = 10.0;
@@ -397,6 +405,16 @@ struct HomeParts {
     height: i32,
 }
 
+/// The icon at the start of the address bar, as in Explorer.
+#[derive(Clone, Copy)]
+enum CrumbsIcon {
+    Home,
+    /// For This PC, Linux and all that is in them.
+    Computer,
+    /// That of the cloud the path starts at, in the system image list.
+    Cloud(i32),
+}
+
 /// One folder in the path shown in the address bar.
 struct Crumb {
     label: String,
@@ -406,6 +424,8 @@ struct Crumb {
 /// The parts of the address bar that can be clicked.
 #[derive(Clone, Copy, PartialEq)]
 enum CrumbPart {
+    /// The arrow after the icon: a menu of the places a path can start at.
+    Start,
     /// A folder in the path: goes there.
     Folder(usize),
     /// The arrow after a folder: a menu of its subfolders.
@@ -455,8 +475,9 @@ struct Fonts {
     pin: HFONT,
     /// For the statuses on the tree's icons.
     badge: HFONT,
-    /// And at that of the arrows before the groups.
+    /// And at those of the arrows before the groups and in the address bar.
     group_arrow: HFONT,
+    crumb_arrow: HFONT,
 }
 
 impl Fonts {
@@ -495,6 +516,7 @@ impl Fonts {
                 pin: create_icon_font(PIN_SIZE * scale, FW_BOLD, ANTIALIASED_QUALITY),
                 badge: create_icon_font(BADGE_SIZE * scale, FW_NORMAL, ANTIALIASED_QUALITY),
                 group_arrow: create_icon_font(GROUP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
+                crumb_arrow: create_icon_font(CRUMB_GLYPH * scale, FW_NORMAL, CLEARTYPE_QUALITY),
             }
         }
     }
@@ -510,6 +532,7 @@ impl Fonts {
             self.pin,
             self.badge,
             self.group_arrow,
+            self.crumb_arrow,
         ] {
             unsafe { DeleteObject(font) };
         }
@@ -529,8 +552,8 @@ struct App {
     /// Which items in the list are underlined (see `set_clicks`).
     underline: Cell<Underline>,
     crumbs: RefCell<Vec<Crumb>>,
-    /// The icon before them, in the system image list: that of the cloud they start at.
-    crumbs_icon: Cell<Option<i32>>,
+    /// The icon before them.
+    crumbs_icon: Cell<CrumbsIcon>,
     crumb_boxes: RefCell<Vec<CrumbBox>>,
     /// How many of the first crumbs didn't fit and are behind "«".
     crumbs_hidden: Cell<usize>,
@@ -1702,7 +1725,8 @@ impl App {
     }
 
     /// Gives the address bar its parts for the folder being shown. In OneDrive or the like they
-    /// start there, with its icon, as in Explorer, and not at the drive.
+    /// start there, with its icon, as in Explorer, and not at the drive. Home has a house before
+    /// it, and everything else a computer.
     fn set_crumbs(&self) {
         let current = self.current.borrow();
         let clouds = self.clouds.borrow();
@@ -1711,8 +1735,11 @@ impl App {
             .filter_map(|cloud| Some((cloud, fs_model::names_under(&current, &cloud.path)?)))
             // In case one is in another.
             .min_by_key(|(_, names)| names.len());
-        self.crumbs_icon
-            .set(holding.as_ref().map(|(cloud, _)| cloud.icon));
+        self.crumbs_icon.set(match &holding {
+            Some((cloud, _)) => CrumbsIcon::Cloud(cloud.icon),
+            None if fs_model::is_home(&current) => CrumbsIcon::Home,
+            None => CrumbsIcon::Computer,
+        });
         *self.crumbs.borrow_mut() = match holding {
             Some((cloud, names)) => fs_model::cloud_crumbs(&cloud.name, &cloud.path, names)
                 .into_iter()
@@ -1729,10 +1756,10 @@ impl App {
     fn layout_crumbs(&self, dc: HDC) -> Vec<CrumbBox> {
         let bar = self.address_box();
         let (top, bottom) = (bar.top + 2, bar.bottom - 2);
-        let pad = self.px(6.0);
-        let icon_w = self.crumbs_icon.get().map_or(0, |_| self.icon_size() + pad);
-        let (left, right) = (bar.left + self.px(4.0) + icon_w, bar.right - self.px(4.0));
-        let arrow_w = self.px(18.0);
+        let pad = self.px(CRUMB_PAD);
+        let icon_end = bar.left + self.px(CRUMB_ICON_LEFT) + self.icon_size();
+        let (left, right) = (icon_end + self.px(CRUMB_ICON_GAP), bar.right - self.px(4.0));
+        let arrow_w = self.px(CRUMB_ARROW);
         let crumbs = self.crumbs.borrow();
         let widths: Vec<i32> = crumbs
             .iter()
@@ -1748,7 +1775,7 @@ impl App {
         let mut hidden = 0;
         while hidden + 1 < crumbs.len()
             && widths[hidden..].iter().sum::<i32>() + if hidden > 0 { arrow_w } else { 0 }
-                > right - left
+                > right - left - arrow_w
         {
             hidden += 1;
         }
@@ -1767,17 +1794,47 @@ impl App {
                 boxes.push(CrumbBox { rect, part });
             }
         };
+        push(&mut x, arrow_w, CrumbPart::Start);
         if hidden > 0 {
             push(&mut x, arrow_w, CrumbPart::Overflow);
         }
         for (i, width) in widths.iter().enumerate().skip(hidden) {
             push(&mut x, width - arrow_w, CrumbPart::Folder(i));
-            // "This PC" and Home have no subfolders to list.
-            if !crumbs[i].path.as_os_str().is_empty() {
+            // Home has no subfolders to list.
+            if !fs_model::is_home(&crumbs[i].path) {
                 push(&mut x, arrow_w, CrumbPart::Arrow(i));
             }
         }
         boxes
+    }
+
+    /// Draws the icon at the start of the address bar.
+    fn paint_crumbs_icon(&self, dc: HDC) {
+        let mut place = self.address_box();
+        place.left += self.px(CRUMB_ICON_LEFT);
+        place.right = place.left + self.icon_size();
+        let glyph = match self.crumbs_icon.get() {
+            CrumbsIcon::Home => w!("\u{E80F}"),
+            CrumbsIcon::Computer => w!("\u{E7F4}"),
+            CrumbsIcon::Cloud(icon) => {
+                let icons = self.row_icons.get();
+                let (mut w, mut h) = (0, 0);
+                unsafe {
+                    ImageList_GetIconSize(icons, &mut w, &mut h);
+                    let y = (place.top + place.bottom - h) / 2;
+                    let icon = self.row_icon(icon);
+                    ImageList_Draw(icons, icon, dc, place.left, y, ILD_TRANSPARENT);
+                }
+                return;
+            }
+        };
+        unsafe {
+            SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
+            let old_font = SelectObject(dc, self.fonts.get().icon);
+            let format = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP;
+            DrawTextW(dc, glyph, 1, &mut place, format);
+            SelectObject(dc, old_font);
+        }
     }
 
     fn paint_crumbs(&self, dc: HDC) {
@@ -1785,15 +1842,7 @@ impl App {
             let old_font = SelectObject(dc, self.fonts.get().text);
             SetBkMode(dc, TRANSPARENT as i32);
             let boxes = self.layout_crumbs(dc);
-            if let Some(icon) = self.crumbs_icon.get() {
-                let icons = self.row_icons.get();
-                let (mut w, mut h) = (0, 0);
-                ImageList_GetIconSize(icons, &mut w, &mut h);
-                let bar = self.address_box();
-                let x = bar.left + self.px(4.0) + self.px(6.0);
-                let y = (bar.top + bar.bottom - h) / 2;
-                ImageList_Draw(icons, self.row_icon(icon), dc, x, y, ILD_TRANSPARENT);
-            }
+            self.paint_crumbs_icon(dc);
             let hover_brush = CreateSolidBrush(0x00FF_F3E5); // light blue, as in Explorer
             let pressed_brush = CreateSolidBrush(0x00FF_E8CC);
             let crumbs = self.crumbs.borrow();
@@ -1804,12 +1853,15 @@ impl App {
                 } else if self.crumb_hover.get() == part {
                     FillRect(dc, &b.rect, hover_brush);
                 }
-                let (text, color) = match b.part {
-                    CrumbPart::Folder(i) => (crumbs[i].label.as_str(), COLOR_WINDOWTEXT),
-                    CrumbPart::Arrow(_) => ("\u{203A}", COLOR_GRAYTEXT),
-                    CrumbPart::Overflow => ("\u{00AB}", COLOR_GRAYTEXT),
+                let fonts = self.fonts.get();
+                let (text, font) = match b.part {
+                    CrumbPart::Folder(i) => (crumbs[i].label.as_str(), fonts.text),
+                    // From the icon font, as the text font's "›" is small and sits low.
+                    CrumbPart::Start | CrumbPart::Arrow(_) => ("\u{E76C}", fonts.crumb_arrow),
+                    CrumbPart::Overflow => ("\u{00AB}", fonts.text),
                 };
-                SetTextColor(dc, GetSysColor(color));
+                SelectObject(dc, font);
+                SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
                 let mut rect = b.rect;
                 let mut text = wide(text);
                 DrawTextW(
@@ -1820,6 +1872,7 @@ impl App {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
             }
+            SelectObject(dc, self.fonts.get().text);
             // Why the folder couldn't be read, after the path.
             let error = self.address_error.borrow();
             if !error.is_empty() {
@@ -1889,11 +1942,10 @@ impl App {
             return;
         }
         match self.crumb_at(x, y) {
+            Some(CrumbPart::Start) => self.start_menu(),
             Some(CrumbPart::Folder(i)) => {
                 let path = self.crumbs.borrow()[i].path.clone();
-                if !path.as_os_str().is_empty() {
-                    self.go_to(&path);
-                }
+                self.go_to(&path);
             }
             Some(part @ CrumbPart::Arrow(i)) => {
                 let (folder, next) = {
@@ -1910,7 +1962,12 @@ impl App {
                     self.read_folder(&folder, true)
                         .unwrap_or_default()
                         .into_iter()
-                        .map(|e| (e.name.clone(), folder.join(&e.name)))
+                        .map(|e| {
+                            let path = folder.join(&e.name);
+                            // "Local Disk (C:)", not "C:\".
+                            let is_drive = fs_model::is_drive_root(&e.name);
+                            (if is_drive { self.label(&e) } else { e.name }, path)
+                        })
                         .collect()
                 };
                 self.crumb_menu(part, choices, next);
@@ -1921,7 +1978,6 @@ impl App {
                     crumbs[..self.crumbs_hidden.get()]
                         .iter()
                         .rev()
-                        .filter(|c| !c.path.as_os_str().is_empty())
                         .map(|c| (c.label.clone(), c.path.clone()))
                         .collect()
                 };
@@ -1929,6 +1985,31 @@ impl App {
             }
             None => self.begin_address_edit(),
         }
+    }
+
+    /// The menu of the arrow after the icon: the outermost places in the navigation pane, with
+    /// the one that holds the folder being shown in bold.
+    fn start_menu(&self) {
+        let mut choices = vec![("Home".to_owned(), PathBuf::from(fs_model::HOME))];
+        for cloud in self.clouds.borrow().iter() {
+            choices.push((cloud.name.clone(), cloud.path.clone()));
+        }
+        choices.push(("This PC".to_owned(), PathBuf::new()));
+        if self.linux() != 0 {
+            choices.push(("Linux".to_owned(), PathBuf::from(linux::root())));
+        }
+        let holding = {
+            let current = self.current.borrow();
+            match self.crumbs_icon.get() {
+                CrumbsIcon::Home => PathBuf::from(fs_model::HOME),
+                CrumbsIcon::Cloud(_) => self.crumbs.borrow()[0].path.clone(),
+                CrumbsIcon::Computer if fs_model::linux_path(&current).is_some() => {
+                    PathBuf::from(linux::root())
+                }
+                CrumbsIcon::Computer => PathBuf::new(),
+            }
+        };
+        self.crumb_menu(CrumbPart::Start, choices, Some(holding));
     }
 
     /// Shows a menu of folders under a part of the address bar, and goes to the one picked.
@@ -9587,16 +9668,15 @@ fn filetime_now() -> u64 {
     (since_unix.as_nanos() / 100) as u64 + 116_444_736_000_000_000
 }
 
-/// The address bar's parts for a folder: its drive (by its shell name, "Local Disk (C:)")
-/// or network share, or Linux and its distribution, then each folder down to it. Home and "This
-/// PC", for an empty path, are one part without a path.
+/// The address bar's parts for a folder: "This PC", whose path is empty, and its drive (by its
+/// shell name, "Local Disk (C:)"), or its network share, or Linux and its distribution, then each
+/// folder down to it. Home is one part.
 fn build_crumbs(path: &Path) -> Vec<Crumb> {
     use std::path::Component;
-    let home = fs_model::is_home(path);
-    if home || path.as_os_str().is_empty() {
+    if fs_model::is_home(path) {
         return vec![Crumb {
-            label: if home { "Home" } else { "This PC" }.into(),
-            path: PathBuf::new(),
+            label: "Home".into(),
+            path: path.to_path_buf(),
         }];
     }
     let mut crumbs = Vec::new();
@@ -9615,6 +9695,12 @@ fn build_crumbs(path: &Path) -> Vec<Crumb> {
         return crumbs;
     }
     let mut so_far = PathBuf::new();
+    if !path.to_string_lossy().starts_with("\\\\") {
+        crumbs.push(Crumb {
+            label: "This PC".into(),
+            path: so_far.clone(),
+        });
+    }
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => so_far.push(prefix.as_os_str()),
@@ -10763,7 +10849,7 @@ pub fn run() {
             fonts: Cell::new(fonts),
             underline: Cell::new(Underline::No),
             crumbs: RefCell::new(Vec::new()),
-            crumbs_icon: Cell::new(None),
+            crumbs_icon: Cell::new(CrumbsIcon::Computer),
             crumb_boxes: RefCell::new(Vec::new()),
             crumbs_hidden: Cell::new(0),
             crumb_hover: Cell::new(None),
