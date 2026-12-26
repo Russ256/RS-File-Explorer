@@ -367,11 +367,21 @@ public static class Native {
         return new int[] { rect.Left + 60, rect.Top + 12 };
     }
 
+    // "This PC" in the address bar, for a folder on a drive, and the arrow after it.
+    public static int[] ThisPC(IntPtr main) {
+        int[] start = StartArrow(main);
+        return new int[] { start[0] + 35, start[1] };
+    }
+    public static int[] ThisPCArrow(IntPtr main) {
+        int[] start = StartArrow(main);
+        return new int[] { start[0] + 70, start[1] };
+    }
+
     // The arrow after the drive in the address bar, for a folder in it at 100% scaling.
     public static int[] DriveArrow(IntPtr main) {
         RECT rect;
         GetWindowRect(main, out rect);
-        return new int[] { rect.Left + 294, rect.Top + 51 };
+        return new int[] { rect.Left + 364, rect.Top + 51 };
     }
 
     // The arrow between the icon at the start of the address bar and the path.

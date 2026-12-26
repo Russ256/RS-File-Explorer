@@ -1751,8 +1751,8 @@ impl App {
         }
         for (i, width) in widths.iter().enumerate().skip(hidden) {
             push(&mut x, width - arrow_w, CrumbPart::Folder(i));
-            // "This PC" and Home have no subfolders to list.
-            if !crumbs[i].path.as_os_str().is_empty() {
+            // Home has no subfolders to list.
+            if !fs_model::is_home(&crumbs[i].path) {
                 push(&mut x, arrow_w, CrumbPart::Arrow(i));
             }
         }
@@ -1896,9 +1896,7 @@ impl App {
             Some(CrumbPart::Start) => self.start_menu(),
             Some(CrumbPart::Folder(i)) => {
                 let path = self.crumbs.borrow()[i].path.clone();
-                if !path.as_os_str().is_empty() {
-                    self.go_to(&path);
-                }
+                self.go_to(&path);
             }
             Some(part @ CrumbPart::Arrow(i)) => {
                 let (folder, next) = {
@@ -1915,7 +1913,12 @@ impl App {
                     self.read_folder(&folder, true)
                         .unwrap_or_default()
                         .into_iter()
-                        .map(|e| (e.name.clone(), folder.join(&e.name)))
+                        .map(|e| {
+                            let path = folder.join(&e.name);
+                            // "Local Disk (C:)", not "C:\".
+                            let is_drive = fs_model::is_drive_root(&e.name);
+                            (if is_drive { self.label(&e) } else { e.name }, path)
+                        })
                         .collect()
                 };
                 self.crumb_menu(part, choices, next);
@@ -1926,7 +1929,6 @@ impl App {
                     crumbs[..self.crumbs_hidden.get()]
                         .iter()
                         .rev()
-                        .filter(|c| !c.path.as_os_str().is_empty())
                         .map(|c| (c.label.clone(), c.path.clone()))
                         .collect()
                 };
@@ -9361,16 +9363,15 @@ fn filetime_now() -> u64 {
     (since_unix.as_nanos() / 100) as u64 + 116_444_736_000_000_000
 }
 
-/// The address bar's parts for a folder: its drive (by its shell name, "Local Disk (C:)")
-/// or network share, or Linux and its distribution, then each folder down to it. Home and "This
-/// PC", for an empty path, are one part without a path.
+/// The address bar's parts for a folder: "This PC", whose path is empty, and its drive (by its
+/// shell name, "Local Disk (C:)"), or its network share, or Linux and its distribution, then each
+/// folder down to it. Home is one part.
 fn build_crumbs(path: &Path) -> Vec<Crumb> {
     use std::path::Component;
-    let home = fs_model::is_home(path);
-    if home || path.as_os_str().is_empty() {
+    if fs_model::is_home(path) {
         return vec![Crumb {
-            label: if home { "Home" } else { "This PC" }.into(),
-            path: PathBuf::new(),
+            label: "Home".into(),
+            path: path.to_path_buf(),
         }];
     }
     let mut crumbs = Vec::new();
@@ -9389,6 +9390,12 @@ fn build_crumbs(path: &Path) -> Vec<Crumb> {
         return crumbs;
     }
     let mut so_far = PathBuf::new();
+    if !path.to_string_lossy().starts_with("\\\\") {
+        crumbs.push(Crumb {
+            label: "This PC".into(),
+            path: so_far.clone(),
+        });
+    }
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => so_far.push(prefix.as_os_str()),

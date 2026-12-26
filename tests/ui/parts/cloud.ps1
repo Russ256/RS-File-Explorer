@@ -112,8 +112,8 @@ Check 'it is shown under the cloud, not under This PC' {
 Save-Screen '22-cloud-folder'
 # The address bar starts with OneDrive, the cloud's name and then its folders.
 [Native]::ShowRow($app.MainWindowHandle, 'Pretend Cloud')
-$x, $y = [Native]::DriveArrow($app.MainWindowHandle)
-Click-At ($x - 62) $y # after the icon
+$x, $y = [Native]::StartArrow($app.MainWindowHandle)
+Click-At ($x + 35) $y # what comes after it
 Check 'the address bar starts at the cloud' {
     $app.Refresh()
     $app.MainWindowTitle -like 'OneDrive - rsfe-*' -and (Find-Item 'online.txt')

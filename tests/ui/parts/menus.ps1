@@ -46,6 +46,16 @@ $x, $y = [Native]::DriveArrow($app.MainWindowHandle)
 Click-At $x $y
 Check-MenuSpacing 'the address bar'
 Send-Keys '{ESC}'
+$x, $y = [Native]::ThisPCArrow($app.MainWindowHandle)
+Click-At $x $y
+Check 'the arrow after This PC lists the drives by name' { [Native]::MenuItems() | Where-Object Name -like '* (C:)' }
+Save-Screen '16-address-drives'
+Send-Keys '{ESC}'
+$x, $y = [Native]::ThisPC($app.MainWindowHandle)
+Click-At $x $y
+Check 'a click on This PC before the drive opens it' { $app.Refresh(); $app.MainWindowTitle -like 'This PC - *' }
+Send-Keys '%{LEFT}'
+Check 'and Back returns to the folder' { Find-Item 'one.txt' }
 
 # Group by. The types are folder, program, picture and text document, which .log files are too.
 Group-By 'Type'
