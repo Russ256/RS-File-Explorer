@@ -1755,7 +1755,7 @@ impl App {
         place.right = place.left + self.icon_size();
         let glyph = match self.crumbs_icon.get() {
             CrumbsIcon::Home => w!("\u{E80F}"),
-            CrumbsIcon::Computer => w!("\u{E977}"),
+            CrumbsIcon::Computer => w!("\u{E7F4}"),
             CrumbsIcon::Cloud(icon) => {
                 let icons = self.row_icons.get();
                 let (mut w, mut h) = (0, 0);
