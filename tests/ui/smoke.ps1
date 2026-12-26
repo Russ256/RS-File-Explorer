@@ -371,7 +371,13 @@ public static class Native {
     public static int[] DriveArrow(IntPtr main) {
         RECT rect;
         GetWindowRect(main, out rect);
-        return new int[] { rect.Left + 268, rect.Top + 51 };
+        return new int[] { rect.Left + 286, rect.Top + 51 };
+    }
+
+    // The arrow between the icon at the start of the address bar and the path.
+    public static int[] StartArrow(IntPtr main) {
+        int[] icon = AddressIcon(main);
+        return new int[] { icon[0] + 31, icon[1] + 8 };
     }
 
     // The top left corner of the icon at the start of the address bar, at 100% scaling.

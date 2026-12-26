@@ -413,6 +413,8 @@ struct Crumb {
 /// The parts of the address bar that can be clicked.
 #[derive(Clone, Copy, PartialEq)]
 enum CrumbPart {
+    /// The arrow after the icon: a menu of the places a path can start at.
+    Start,
     /// A folder in the path: goes there.
     Folder(usize),
     /// The arrow after a folder: a menu of its subfolders.
@@ -1713,7 +1715,7 @@ impl App {
         let mut hidden = 0;
         while hidden + 1 < crumbs.len()
             && widths[hidden..].iter().sum::<i32>() + if hidden > 0 { arrow_w } else { 0 }
-                > right - left
+                > right - left - arrow_w
         {
             hidden += 1;
         }
@@ -1732,6 +1734,7 @@ impl App {
                 boxes.push(CrumbBox { rect, part });
             }
         };
+        push(&mut x, arrow_w, CrumbPart::Start);
         if hidden > 0 {
             push(&mut x, arrow_w, CrumbPart::Overflow);
         }
@@ -1752,7 +1755,7 @@ impl App {
         place.right = place.left + self.icon_size();
         let glyph = match self.crumbs_icon.get() {
             CrumbsIcon::Home => w!("\u{E80F}"),
-            CrumbsIcon::Computer => w!("\u{E7F4}"),
+            CrumbsIcon::Computer => w!("\u{E977}"),
             CrumbsIcon::Cloud(icon) => {
                 let icons = self.row_icons.get();
                 let (mut w, mut h) = (0, 0);
@@ -1792,7 +1795,7 @@ impl App {
                 }
                 let (text, color) = match b.part {
                     CrumbPart::Folder(i) => (crumbs[i].label.as_str(), COLOR_WINDOWTEXT),
-                    CrumbPart::Arrow(_) => ("\u{203A}", COLOR_GRAYTEXT),
+                    CrumbPart::Start | CrumbPart::Arrow(_) => ("\u{203A}", COLOR_GRAYTEXT),
                     CrumbPart::Overflow => ("\u{00AB}", COLOR_GRAYTEXT),
                 };
                 SetTextColor(dc, GetSysColor(color));
@@ -1875,6 +1878,7 @@ impl App {
             return;
         }
         match self.crumb_at(x, y) {
+            Some(CrumbPart::Start) => self.start_menu(),
             Some(CrumbPart::Folder(i)) => {
                 let path = self.crumbs.borrow()[i].path.clone();
                 if !path.as_os_str().is_empty() {
@@ -1915,6 +1919,31 @@ impl App {
             }
             None => self.begin_address_edit(),
         }
+    }
+
+    /// The menu of the arrow after the icon: the outermost places in the navigation pane, with
+    /// the one that holds the folder being shown in bold.
+    fn start_menu(&self) {
+        let mut choices = vec![("Home".to_owned(), PathBuf::from(fs_model::HOME))];
+        for cloud in self.clouds.borrow().iter() {
+            choices.push((cloud.name.clone(), cloud.path.clone()));
+        }
+        choices.push(("This PC".to_owned(), PathBuf::new()));
+        if self.linux() != 0 {
+            choices.push(("Linux".to_owned(), PathBuf::from(linux::root())));
+        }
+        let holding = {
+            let current = self.current.borrow();
+            match self.crumbs_icon.get() {
+                CrumbsIcon::Home => PathBuf::from(fs_model::HOME),
+                CrumbsIcon::Cloud(_) => self.crumbs.borrow()[0].path.clone(),
+                CrumbsIcon::Computer if fs_model::linux_path(&current).is_some() => {
+                    PathBuf::from(linux::root())
+                }
+                CrumbsIcon::Computer => PathBuf::new(),
+            }
+        };
+        self.crumb_menu(CrumbPart::Start, choices, Some(holding));
     }
 
     /// Shows a menu of folders under a part of the address bar, and goes to the one picked.

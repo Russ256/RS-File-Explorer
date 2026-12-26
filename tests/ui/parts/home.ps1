@@ -15,6 +15,15 @@ Check 'the address bar starts with a house there' {
     $icon = Get-AddressIcon
     $icon -and $icon -ne $computer
 }
+$startX, $startY = [Native]::StartArrow($app.MainWindowHandle)
+Click-At $startX $startY
+Check 'the arrow after the icon lists the places to start at' { (Find-MenuItem 'Home') -and (Find-MenuItem 'This PC') }
+Save-Screen '20-address-start-menu'
+Click-Menu 'This PC'
+Check 'This PC opens from there' { $app.Refresh(); $app.MainWindowTitle -like 'This PC - *' }
+Click-At $startX $startY
+Click-Menu 'Home'
+Check 'and so does Home' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }
 # The first link is under the line, which can't be picked.
 Click-At $x ($y + 32)
 Check 'a click on the line under Home does nothing' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }
