@@ -127,11 +127,12 @@ const LIST_ROW_COMPACT: f32 = 21.0;
 /// Width of the draggable gap between the two panes, at 100% scaling.
 const SPLITTER_WIDTH: f32 = 7.0;
 /// The spacing of the address bar, as in Explorer: before and after its icon, on both sides of
-/// each folder's name, and the width of an arrow.
+/// each folder's name, the width of an arrow's button, and the size of the arrow in it.
 const CRUMB_ICON_LEFT: f32 = 13.0;
 const CRUMB_ICON_GAP: f32 = 10.0;
 const CRUMB_PAD: f32 = 8.0;
 const CRUMB_ARROW: f32 = 26.0;
+const CRUMB_GLYPH: f32 = 12.0;
 /// Size of the pins of Quick access links, and of the space at the end of a row that is
 /// kept for one, at 100% scaling.
 const PIN_SIZE: f32 = 10.0;
@@ -470,8 +471,9 @@ struct Fonts {
     pin: HFONT,
     /// For the statuses on the tree's icons.
     badge: HFONT,
-    /// And at that of the arrows before the groups and in the address bar.
+    /// And at those of the arrows before the groups and in the address bar.
     group_arrow: HFONT,
+    crumb_arrow: HFONT,
 }
 
 impl Fonts {
@@ -510,6 +512,7 @@ impl Fonts {
                 pin: create_icon_font(PIN_SIZE * scale, FW_BOLD, ANTIALIASED_QUALITY),
                 badge: create_icon_font(BADGE_SIZE * scale, FW_NORMAL, ANTIALIASED_QUALITY),
                 group_arrow: create_icon_font(GROUP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
+                crumb_arrow: create_icon_font(CRUMB_GLYPH * scale, FW_NORMAL, CLEARTYPE_QUALITY),
             }
         }
     }
@@ -525,6 +528,7 @@ impl Fonts {
             self.pin,
             self.badge,
             self.group_arrow,
+            self.crumb_arrow,
         ] {
             unsafe { DeleteObject(font) };
         }
@@ -1803,7 +1807,7 @@ impl App {
                 let (text, font) = match b.part {
                     CrumbPart::Folder(i) => (crumbs[i].label.as_str(), fonts.text),
                     // From the icon font, as the text font's "›" is small and sits low.
-                    CrumbPart::Start | CrumbPart::Arrow(_) => ("\u{E76C}", fonts.group_arrow),
+                    CrumbPart::Start | CrumbPart::Arrow(_) => ("\u{E76C}", fonts.crumb_arrow),
                     CrumbPart::Overflow => ("\u{00AB}", fonts.text),
                 };
                 SelectObject(dc, font);
