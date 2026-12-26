@@ -464,7 +464,7 @@ struct Fonts {
     pin: HFONT,
     /// For the statuses on the tree's icons.
     badge: HFONT,
-    /// And at that of the arrows before the groups.
+    /// And at that of the arrows before the groups and in the address bar.
     group_arrow: HFONT,
 }
 
@@ -1793,12 +1793,15 @@ impl App {
                 } else if self.crumb_hover.get() == part {
                     FillRect(dc, &b.rect, hover_brush);
                 }
-                let (text, color) = match b.part {
-                    CrumbPart::Folder(i) => (crumbs[i].label.as_str(), COLOR_WINDOWTEXT),
-                    CrumbPart::Start | CrumbPart::Arrow(_) => ("\u{203A}", COLOR_GRAYTEXT),
-                    CrumbPart::Overflow => ("\u{00AB}", COLOR_GRAYTEXT),
+                let fonts = self.fonts.get();
+                let (text, font) = match b.part {
+                    CrumbPart::Folder(i) => (crumbs[i].label.as_str(), fonts.text),
+                    // From the icon font, as the text font's "›" is small and sits low.
+                    CrumbPart::Start | CrumbPart::Arrow(_) => ("\u{E76C}", fonts.group_arrow),
+                    CrumbPart::Overflow => ("\u{00AB}", fonts.text),
                 };
-                SetTextColor(dc, GetSysColor(color));
+                SelectObject(dc, font);
+                SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
                 let mut rect = b.rect;
                 let mut text = wide(text);
                 DrawTextW(
@@ -1809,6 +1812,7 @@ impl App {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
             }
+            SelectObject(dc, self.fonts.get().text);
             // Why the folder couldn't be read, after the path.
             let error = self.address_error.borrow();
             if !error.is_empty() {

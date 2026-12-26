@@ -738,12 +738,13 @@ function Drag-Item([string] $name, [string] $onto) {
     Wait-Quiet
 }
 
-# What the icon at the start of the address bar looks like, at 100% scaling: empty if there is none.
-function Get-AddressIcon {
+# What the icon at the start of the address bar looks like, or what is $right pixels after it, at
+# 100% scaling: the numbers of the dark ones of its 16 by 16 pixels. Empty if there is none.
+function Get-AddressIcon([int] $right = 0) {
     $x, $y = [Native]::AddressIcon($app.MainWindowHandle)
     $icon = New-Object System.Drawing.Bitmap 16, 16
     $canvas = [System.Drawing.Graphics]::FromImage($icon)
-    $canvas.CopyFromScreen($x, $y, 0, 0, $icon.Size)
+    $canvas.CopyFromScreen($x + $right, $y, 0, 0, $icon.Size)
     $dark = foreach ($i in 0..255) {
         if ($icon.GetPixel($i % 16, [Math]::Floor($i / 16)).GetBrightness() -lt 0.6) { $i }
     }

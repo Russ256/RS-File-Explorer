@@ -15,6 +15,11 @@ Check 'the address bar starts with a house there' {
     $icon = Get-AddressIcon
     $icon -and $icon -ne $computer
 }
+Check 'the arrow after the icon is in the middle of the bar' {
+    $rows = (Get-AddressIcon 23) -split ' ' | ForEach-Object { [Math]::Floor([int]$_ / 16) } | Measure-Object -Minimum -Maximum
+    Write-Host "      rows $($rows.Minimum) to $($rows.Maximum) of 0 to 15"
+    $rows.Maximum - $rows.Minimum -ge 6 -and [Math]::Abs($rows.Maximum + $rows.Minimum - 15) -le 2
+}
 $startX, $startY = [Native]::StartArrow($app.MainWindowHandle)
 Click-At $startX $startY
 Check 'the arrow after the icon lists the places to start at' { (Find-MenuItem 'Home') -and (Find-MenuItem 'This PC') }
