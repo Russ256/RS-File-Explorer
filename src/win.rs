@@ -1185,6 +1185,13 @@ impl App {
                 },
             ),
         };
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.list, &mut client) };
+        if list.right - list.left < client.right {
+            // Before the list gets narrower, or it would add a scroll bar for the part of its
+            // columns that no longer fits.
+            self.fit_recent();
+        }
         for (pane, place) in [(self.tiles, tiles), (self.list, list)] {
             let shown = place.bottom > place.top || home.is_none() && pane == self.list;
             unsafe {
@@ -5045,15 +5052,14 @@ impl App {
 
     /// How wide the columns of the recent files are: the name, the date and where each is.
     fn recent_widths(&self) -> [i32; 3] {
-        // The list isn't resized while it is closed.
-        let closed = self.recent_closed();
-        let list = if closed { self.tiles } else { self.list };
-        let mut client: RECT = unsafe { std::mem::zeroed() };
-        unsafe { GetClientRect(list, &mut client) };
+        // Both lists are as wide, and this one is also right while it is closed.
+        let width = self
+            .home_parts()
+            .map_or(0, |parts| parts.tiles.right - parts.tiles.left);
         let least = self.px(100.0);
         let date = self.px(150.0);
-        let name = ((client.right - date) / 2).max(least);
-        [name, date, (client.right - date - name).max(least)]
+        let name = ((width - date) / 2).max(least);
+        [name, date, (width - date - name).max(least)]
     }
 
     /// Makes the columns of the recent files as wide as the list together.
@@ -9238,7 +9244,7 @@ unsafe extern "system" fn page_proc(
 }
 
 /// Used on both lists: while they are on the Home page, which scrolls as one, they leave the mouse
-/// wheel to it, and it follows the keyboard.
+/// wheel to it, it follows the keyboard, and they have no scroll bars of their own.
 unsafe extern "system" fn on_page_proc(
     list: HWND,
     msg: u32,
@@ -9249,7 +9255,19 @@ unsafe extern "system" fn on_page_proc(
 ) -> LRESULT {
     let pass = |wparam| unsafe { DefSubclassProc(list, msg, wparam, lparam) };
     let at_home = || APP.with(|cell| cell.get().is_some_and(App::at_home));
-    if !matches!(msg, WM_MOUSEWHEEL | WM_KEYDOWN | WM_CHAR) || !at_home() {
+    if !matches!(msg, WM_MOUSEWHEEL | WM_KEYDOWN | WM_CHAR | WM_NCCALCSIZE) || !at_home() {
+        return pass(wparam);
+    }
+    if msg == WM_NCCALCSIZE {
+        // All that is in them fits, but they may think otherwise for a moment while their size
+        // changes, and one scroll bar takes room that makes them want the other.
+        let bars = (WS_HSCROLL | WS_VSCROLL) as isize;
+        unsafe {
+            let style = GetWindowLongPtrW(list, GWL_STYLE);
+            if style & bars != 0 {
+                SetWindowLongPtrW(list, GWL_STYLE, style & !bars);
+            }
+        }
         return pass(wparam);
     }
     if msg == WM_MOUSEWHEEL {

@@ -162,7 +162,8 @@ Check 'and Back returns from it' { $app.Refresh(); $app.MainWindowTitle -like 'H
 $window = $app.MainWindowHandle
 $height = [Native]::SetHeight($window, 420)
 foreach ($view in 'tiles', 'content') {
-    if ($view -eq 'content') { Send-Keys '^+6' }
+    if ($view -eq 'content') { Send-Keys '^+8' }
+    Check "Home is in $view" { (Test-Rows) -eq ($view -eq 'content') }
     Check "Home in $view has one scroll bar" { [Native]::ScrollBars($window) -eq 'page' }
     Click-Tile 'Documents'
     Leave-Tile
@@ -184,9 +185,11 @@ foreach ($view in 'tiles', 'content') {
     Send-Keys '{HOME}'
     Check "the keyboard brings $view back" { [Native]::Scrolled($window) -eq 0 }
 }
-Send-Keys '^+7'
 [Native]::SetHeight($window, $height) | Out-Null
-Check 'the lists have no scroll bars of their own' { [Native]::ScrollBars($window) -in '', 'page' }
+Check 'in a higher one the lists have none either' { [Native]::ScrollBars($window) -in '', 'page' }
+Wait-Quiet 250
+Save-Screen '23-home-content-high-again'
+Send-Keys '^+7'
 
 # Privacy, which isn't shared with File Explorer.
 function Get-Recent { @([Native]::Rows($app.MainWindowHandle).Name) }
