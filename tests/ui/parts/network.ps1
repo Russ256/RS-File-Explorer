@@ -146,8 +146,11 @@ try {
     if (Find-Item $computer) {
         Check 'Network shows a computer that appears' { Find-Item $computer }
         Check 'and says what it is' { (Get-Status $computer) -match 'Category: Computer' -or [Native]::Groups($app.MainWindowHandle) -ge 1 }
-        # Click-InTree would go to the computer.
-        if (-not (Find-InTree $computer)) { Send-Keys '{RIGHT}' }
+        # In an open branch that key would go to the computer.
+        if (-not (Find-InTree $computer)) {
+            Click-InTree 'Network'
+            Send-Keys '{RIGHT}'
+        }
         Check 'and has it in the navigation pane' { Find-InTree $computer }
         Save-Screen '32-network-on'
         # The process that looks is stopped as if it had crashed.
