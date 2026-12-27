@@ -848,7 +848,7 @@ function Click-Menu([string] $name) {
     Click-At ($item.Left + $item.Width / 2) ($item.Top + $item.Height / 2)
 }
 
-# The buttons above the items of the right-click menu that is open. They are one item to Windows,
+# The buttons on the right-click menu that is open. They are one item to Windows,
 # whose name starts with a no-break space and has all of theirs.
 function Get-MenuButtons {
     $row = [Native]::MenuItems() | Where-Object { $_.Name[0] -eq [char] 0xA0 } | Select-Object -First 1
@@ -893,22 +893,22 @@ function Test-MenuButtons {
     $buttons.Count -gt 0
 }
 
-# The space above the first button's icon, from the edge of the menu, and under its label, to the
-# line under the row, in pixels at 100% scaling. Cut has no letter that goes under the line.
+# The space above the first button's icon and under its label, to the edge of the menu or the line
+# beside the row, in pixels at 100% scaling. Cut has no letter that goes under the line.
 function Get-MenuButtonSpace {
     $button = @(Get-MenuButtons)[0]
-    $edge = $button.Top - 3
-    $picture = New-Object System.Drawing.Bitmap 20, ($button.Height + 12)
+    $picture = New-Object System.Drawing.Bitmap 20, ($button.Height + 24)
     $canvas = [System.Drawing.Graphics]::FromImage($picture)
-    $canvas.CopyFromScreen($button.Left + $button.Width / 2 - 10, $edge, 0, 0, $picture.Size)
-    # Under the edge itself: how dark the darkest pixel is, from the top down.
-    $rows = foreach ($y in 1..($picture.Height - 1)) {
+    $canvas.CopyFromScreen($button.Left + $button.Width / 2 - 10, $button.Top - 12, 0, 0, $picture.Size)
+    # How dark the darkest pixel is, from the top down.
+    $rows = foreach ($y in 0..($picture.Height - 1)) {
         (0..19 | ForEach-Object { $picture.GetPixel($_, $y).GetBrightness() } | Measure-Object -Minimum).Minimum
     }
-    $drawn = @(0..($rows.Count - 1) | Where-Object { $rows[$_] -lt 0.6 })
-    $line = $drawn[-1] + 1
-    while ($line -lt $rows.Count -and $rows[$line] -gt 0.93) { $line++ }
-    $drawn[0], ($line - $drawn[-1] - 1)
+    $drawn = @(12..($rows.Count - 13) | Where-Object { $rows[$_] -lt 0.6 })
+    $above, $below = ($drawn[0] - 1), ($drawn[-1] + 1)
+    while ($above -gt 0 -and $rows[$above] -gt 0.93) { $above-- }
+    while ($below -lt $rows.Count -and $rows[$below] -gt 0.93) { $below++ }
+    ($drawn[0] - $above - 1), ($below - $drawn[-1] - 1)
 }
 
 # Whether there is an upright line between each two buttons: grey, and nothing beside it.

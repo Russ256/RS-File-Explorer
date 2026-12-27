@@ -238,6 +238,35 @@ foreach ($stop in $stops.Keys) {
 }
 Save-Screen '15-buttons-mouse-gone'
 Send-Keys '{ESC}'
+# Low on the screen, a menu opens upwards, and the buttons are at that end, by the mouse.
+$area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+$leaf = Split-Path $folder -Leaf
+Click-InTree $leaf -Right
+$mouse = [System.Windows.Forms.Cursor]::Position
+Check 'the menu opens upwards low on the screen, with the buttons at the bottom' {
+    $button = @(Get-MenuButtons)[0]
+    $button.Top -gt (Find-MenuItem 'Properties').Top -and [Math]::Abs($button.Top + $button.Height + 3 - $mouse.Y) -le 3
+}
+Write-Host "      mouse at $($mouse.Y) of $($area.Bottom), buttons at $(@(Get-MenuButtons)[0].Top)"
+Check 'the buttons at the bottom are drawn' { Test-MenuButtons }
+Check 'they are in the middle of their row too' {
+    $above, $below = Get-MenuButtonSpace
+    Write-Host "      $above above, $below below"
+    [Math]::Abs($above - $below) -le 2
+}
+Save-Screen '15-buttons-at-bottom'
+Send-Keys '{UP}{RIGHT}'
+Check 'the keyboard moves along them, and screen readers are told' { Find-MenuItem 'Copy' }
+Send-Keys '{ENTER}'
+Check 'a button at the bottom works' { [System.Windows.Forms.Clipboard]::GetFileDropList() -contains $folder }
+Click-InTree $leaf -Right
+Send-Keys 't'
+Check 'a letter picks one at the bottom' {
+    $effect = [System.Windows.Forms.Clipboard]::GetDataObject().GetData('Preferred DropEffect')
+    $effect -and $effect.ReadByte() -eq 2
+}
+Send-Keys '{ESC}'
+[System.Windows.Forms.Clipboard]::Clear()
 [Native]::MenuFade($fade) | Out-Null
 [Native]::Effects($effects) | Out-Null
 Send-Keys '%{UP}'

@@ -25,8 +25,9 @@ the right; with nothing selected, it is for the folder being shown.
 
 Folders that have been given an icon of their own show it, on both sides, as in Explorer.
 
-As in Windows 11's Explorer, the right-click menu starts with a row of buttons: Cut, Copy, Paste
-(on a folder or drive, or empty space, when there is something to paste), Rename and Delete.
+As in Windows 11's Explorer, the right-click menu has a row of buttons: Cut, Copy, Paste (on
+a folder or drive, or empty space, when there is something to paste), Rename and Delete. It is at
+the end nearest the mouse: the top, or the bottom when the menu opens upwards for lack of room.
 Click one, press its letter (T, C, P, M or D), or go to the row with the arrow keys, move along
 it with Left and Right and press Enter.
 The items of the right-click menus have icons and, on their right, the keys that do the same.
@@ -82,14 +83,14 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Stop a search | While it is still searching, click the ✕ in the search box, or press Esc in it. What was found so far stays in the list |
 | Close a search | Click the ✕ in the search box once it has finished or was stopped (or press Esc in the box), or Close search, which is on the toolbar while there are results, or the folder in the address bar or tree, or go back. Back also returns to the results after opening a folder from them, and to an earlier search after a new one |
 | Find where a search result is | Right-click it and pick Open file location: goes to its folder and selects it there |
-| Delete | Right-click and click Delete at the top of the menu, or press the Delete key. Items go to the Recycle Bin |
+| Delete | Right-click and click Delete in its row of buttons, or press the Delete key. Items go to the Recycle Bin |
 | Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options. The Folder Options box has General, View and Search tabs, as in File Explorer. OK applies what was changed and closes the box, Apply leaves it open. Most of them are [shared with File Explorer](#settings-shared-with-file-explorer) |
 | See the app's version | Click ⋯ at the end of the toolbar and pick About |
 | Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
-| Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the buttons at the top of the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut |
+| Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the buttons on the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut |
 | Copy as path | Right-click and pick Copy as path, click ⋯ on the toolbar and pick Copy path, or press Ctrl+Shift+C: puts the full path in quotes on the clipboard, one line per item, as Explorer does |
 | Drag and drop | Drag files and folders onto a folder in the tree or list, onto OneDrive or a Quick access link, into the folder being shown, or to and from Explorer and other apps. As in Explorer, it moves within a drive and copies between drives; hold Ctrl to copy or Shift to move. The drag shows large icons with "Move to" or "Copy to" and the folder name under them. Hovering on a closed tree folder opens it, and dragging near the top or bottom edge scrolls. Undo reverses a drop made here |
-| Rename | F2, Rename at the top of the right-click menu, or click the name of a selected item; type the new name and press Enter (Esc cancels) |
+| Rename | F2, the Rename button on the right-click menu, or click the name of a selected item; type the new name and press Enter (Esc cancels) |
 | Undo | Ctrl+Z, or Undo in the right-click menu or under ⋯ on the toolbar: reverses the last delete, copy, move, rename or new item, one at a time |
 | Redo | Ctrl+Y, or Redo under ⋯ on the toolbar: does again what was last undone, one at a time, until something new is done |
 | See Properties | Right-click a file, folder or drive and pick Properties (or press Alt+Enter). Properties is also under ⋯ on the toolbar |

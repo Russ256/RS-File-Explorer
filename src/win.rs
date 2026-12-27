@@ -8119,6 +8119,7 @@ impl App {
                 scale: self.scale.get(),
                 icon_font: fonts.icon,
                 icon_size: self.icon_size(),
+                item_height: self.menu_picture_height(),
                 icon_color: MenuIcons::colors().0,
                 text_font: fonts.text,
                 text_height: fonts.text_h,
@@ -8179,7 +8180,7 @@ impl App {
         }
     }
 
-    /// The buttons above the items of the right-click menu, in Explorer's order. As there, Paste
+    /// The buttons at the top or bottom of the right-click menu, in Explorer's order. As there, Paste
     /// is only among them when there is something to paste.
     fn menu_buttons(&self, target: Target) -> Vec<menu_row::Button> {
         let button = |command, glyph, label, key| menu_row::Button {

@@ -1,5 +1,5 @@
-//! The row of buttons at the top of the right-click menu (Cut, Copy, Paste, Rename and Delete),
-//! as Windows 11's Explorer has.
+//! The row of buttons on the right-click menu (Cut, Copy, Paste, Rename and Delete), as Windows
+//! 11's Explorer has: at the end of the menu that is nearer to the mouse.
 //!
 //! Windows' menus have no such thing, so the row is one tall item, which this draws over with
 //! the buttons. It isn't owner-drawn, as Windows then draws the whole menu in its old style.
@@ -23,9 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, HRESULT, PCWSTR, w};
 
 use crate::com::{self, from_wide_ptr, method, wide};
-
-/// The row among the parts of the menu's window that screen readers know: the first.
-const CHILD: u32 = 1;
+use crate::fs_model;
 
 const IID_IACCPROPSERVICES: GUID = GUID::from_u128(0x6e26e776_04f0_495d_80e4_3330352e3169);
 
@@ -38,6 +36,11 @@ const LABEL_GAP: f32 = 4.0;
 const SPACE_BELOW: f32 = 2.0;
 /// Above and below the bars between the buttons.
 const BAR_MARGIN: f32 = 10.0;
+/// What Windows adds to the height of an item's picture, how tall it makes the lines between the
+/// items, and the edge of the menu. Measured on Windows 11.
+const ITEM_SPACE: f32 = 6.0;
+const LINE_HEIGHT: f32 = 9.0;
+const MENU_EDGE: f32 = 3.0;
 
 /// Characters that Windows doesn't take for the letter that picks the item, as it would a "C".
 const BLANK: &str = "\u{A0}";
@@ -56,6 +59,8 @@ pub struct Style {
     pub scale: f32,
     pub icon_font: HFONT,
     pub icon_size: i32,
+    /// How tall the pictures beside the menu's other items are.
+    pub item_height: i32,
     pub icon_color: COLORREF,
     pub text_font: HFONT,
     pub text_height: i32,
@@ -63,6 +68,10 @@ pub struct Style {
 
 struct Row {
     menu: HMENU,
+    /// Whether the row is the menu's last item. Otherwise it is the first.
+    at_bottom: bool,
+    /// Its place among the items, counted from 0.
+    position: u32,
     /// What Windows gives when the row is picked.
     command: i32,
     buttons: Vec<Button>,
@@ -87,7 +96,7 @@ fn row() -> Option<Rc<Row>> {
     ROW.with_borrow(Clone::clone)
 }
 
-/// Opens a menu with these buttons above its items, and returns the command picked, or 0.
+/// Opens a menu with these buttons above or under its items, and returns the command picked, or 0.
 /// `command` is a number for the row itself that nothing else on the menu has.
 pub fn track(
     menu: HMENU,
@@ -98,12 +107,20 @@ pub fn track(
     owner: HWND,
 ) -> i32 {
     let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
-    let open = || unsafe { TrackPopupMenu(menu, flags, place.x, place.y, 0, owner, null()) };
+    let open = |flags| unsafe { TrackPopupMenu(menu, flags, place.x, place.y, 0, owner, null()) };
     if buttons.is_empty() {
-        return open();
+        return open(flags);
     }
+    let (top, bottom) = screen_at(place);
+    let (above, at_bottom) =
+        fs_model::menu_direction(place.y, style.menu_height(menu), top, bottom);
+    // Windows would go by all of the screen, with the taskbar.
+    let flags = flags | if above { TPM_BOTTOMALIGN } else { TPM_TOPALIGN };
     let row = Rc::new(Row {
         menu,
+        at_bottom,
+        // After the line above it.
+        position: if at_bottom { item_count(menu) + 1 } else { 0 },
         command,
         buttons,
         style,
@@ -119,7 +136,7 @@ pub fn track(
         let thread = GetCurrentThreadId();
         let input = SetWindowsHookExW(WH_MSGFILTER, Some(input_hook), null_mut(), thread);
         let finder = SetWindowsHookExW(WH_CALLWNDPROC, Some(window_hook), null_mut(), thread);
-        let picked = open();
+        let picked = open(flags);
         UnhookWindowsHookEx(finder);
         UnhookWindowsHookEx(input);
         picked
@@ -164,19 +181,66 @@ pub fn handle(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
                 .iter()
                 .position(|b| char::from(b.key) == typed)?;
             row.typed.set(Some(found));
-            // The row is the menu's first item.
-            Some((MNC_EXECUTE << 16) as LRESULT)
+            Some((MNC_EXECUTE << 16 | row.position) as LRESULT)
         }
         _ => None,
     }
 }
 
-impl Row {
+impl Style {
     fn px(&self, size: f32) -> i32 {
-        (size * self.style.scale).round() as i32
+        (size * self.scale).round() as i32
     }
 
-    /// Puts the item that the buttons are drawn over at the top of the menu. Returns the picture
+    /// How tall the picture beside the row's item is. Windows adds a little space to it.
+    fn row_height(&self) -> i32 {
+        self.icon_size
+            + self.text_height
+            + self.px(LABEL_GAP)
+            + 2 * self.px(PADDING)
+            + self.px(SPACE_BELOW)
+    }
+
+    /// About how tall a menu will be with the row added. Windows only says once it is open.
+    fn menu_height(&self, menu: HMENU) -> i32 {
+        let line = self.px(LINE_HEIGHT);
+        let mut height = self.row_height() + self.px(ITEM_SPACE) + line + 2 * self.px(MENU_EDGE);
+        for position in 0..item_count(menu) {
+            let state = unsafe { GetMenuState(menu, position, MF_BYPOSITION) };
+            // For an item with a submenu, the rest is how many items that has.
+            height += if state & MF_POPUP == 0 && state & MF_SEPARATOR != 0 {
+                line
+            } else {
+                self.item_height + self.px(ITEM_SPACE)
+            };
+        }
+        height
+    }
+}
+
+fn item_count(menu: HMENU) -> u32 {
+    unsafe { GetMenuItemCount(menu) }.max(0) as u32
+}
+
+/// The top and bottom of the screen that a point is on, without the taskbar.
+fn screen_at(point: POINT) -> (i32, i32) {
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    unsafe { GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &mut info) };
+    (info.rcWork.top, info.rcWork.bottom)
+}
+
+impl Row {
+    fn px(&self, size: f32) -> i32 {
+        self.style.px(size)
+    }
+
+    /// Which part of the menu's window the row is to screen readers.
+    fn child(&self) -> u32 {
+        self.position + 1
+    }
+
+    /// Puts the item that the buttons are drawn over on the menu. Returns the picture
     /// that makes it as tall as them, which must outlive the menu's being open.
     fn add_to_menu(&self) -> HBITMAP {
         let labels: Vec<String> = (self.buttons.iter())
@@ -190,7 +254,7 @@ impl Row {
         text.push_str(&BLANK.repeat(missing as usize));
 
         // As wide as the other items' icons, or it would move their texts.
-        let (picture, _) = crate::win::create_bitmap(self.style.icon_size, self.height());
+        let (picture, _) = crate::win::create_bitmap(self.style.icon_size, self.style.row_height());
         let text = wide(&text);
         unsafe {
             let mut info: MENUITEMINFOW = std::mem::zeroed();
@@ -199,8 +263,10 @@ impl Row {
             info.wID = self.command as u32;
             info.dwTypeData = text.as_ptr().cast_mut();
             info.hbmpItem = picture;
-            InsertMenuItemW(self.menu, 0, 1, &info);
-            InsertMenuW(self.menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, null());
+            // The line is under the row, or above it.
+            let line = if self.at_bottom { self.position - 1 } else { 0 };
+            InsertMenuW(self.menu, line, MF_BYPOSITION | MF_SEPARATOR, 0, null());
+            InsertMenuItemW(self.menu, self.position, 1, &info);
         }
         picture
     }
@@ -209,19 +275,10 @@ impl Row {
         crate::win::text_width(self.style.text_font, wide(text).as_ptr())
     }
 
-    /// How tall the picture beside the item is. Windows adds a little space to it.
-    fn height(&self) -> i32 {
-        self.style.icon_size
-            + self.style.text_height
-            + self.px(LABEL_GAP)
-            + 2 * self.px(PADDING)
-            + self.px(SPACE_BELOW)
-    }
-
     /// Where the row is on the screen. Empty until the menu shows.
     fn place(&self) -> RECT {
         let mut place: RECT = unsafe { std::mem::zeroed() };
-        unsafe { GetMenuItemRect(null_mut(), self.menu, 0, &mut place) };
+        unsafe { GetMenuItemRect(null_mut(), self.menu, self.position, &mut place) };
         place
     }
 
@@ -310,11 +367,24 @@ impl Row {
                     GUID,
                     PCWSTR,
                 ) -> HRESULT = method(names.0, 13);
-                set(names.0, self.menu, CHILD, PROPID_ACC_NAME, button.label);
+                set(
+                    names.0,
+                    self.menu,
+                    self.child(),
+                    PROPID_ACC_NAME,
+                    button.label,
+                );
             }
             self.announced.set(true);
         }
-        unsafe { NotifyWinEvent(EVENT_OBJECT_FOCUS, window, OBJID_CLIENT, CHILD as i32) };
+        unsafe {
+            NotifyWinEvent(
+                EVENT_OBJECT_FOCUS,
+                window,
+                OBJID_CLIENT,
+                self.child() as i32,
+            )
+        };
     }
 
     /// Gives the row its own name again, after `announce`.
@@ -332,7 +402,7 @@ impl Row {
                     *const GUID,
                     i32,
                 ) -> HRESULT = method(names.0, 15);
-                clear(names.0, self.menu, CHILD, &PROPID_ACC_NAME, 1);
+                clear(names.0, self.menu, self.child(), &PROPID_ACC_NAME, 1);
             }
         }
     }
@@ -352,12 +422,17 @@ impl Row {
     }
 
     /// Draws the picture of the row that a menu without a theme fades in with. Windows asks for it
-    /// before the menu shows, when it can't tell yet where the items are, but the row is the first.
+    /// before the menu shows, when it can't tell yet where the items are, but the row is at an end.
     /// It doesn't have the menu drawn again afterwards.
     fn paint_first(&self, window: HWND, dc: HDC) {
         let mut place: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(window, &mut place) };
-        place.bottom = place.bottom.min(self.height());
+        let height = self.style.row_height() + self.px(ITEM_SPACE);
+        if self.at_bottom {
+            place.top = place.top.max(place.bottom - height);
+        } else {
+            place.bottom = place.bottom.min(height);
+        }
         self.paint_on(window, dc, place);
     }
 
@@ -398,8 +473,7 @@ impl Row {
                     let bar = RECT {
                         top: self.px(BAR_MARGIN),
                         right: rect.left + self.px(1.0).max(1),
-                        // Not from the height, which isn't known when a menu fades in.
-                        bottom: self.height() - self.px(BAR_MARGIN - 6.0),
+                        bottom: height - self.px(BAR_MARGIN),
                         ..rect
                     };
                     let color = if theme != 0 {
@@ -447,9 +521,11 @@ impl Row {
             } else {
                 (self.style.icon_color, GetSysColor(COLOR_MENUTEXT))
             };
+            // The line above the row takes more space than the edge of the menu.
+            let above = 2 * padding - if self.at_bottom { self.px(1.0) } else { 0 };
             let mut icon = RECT {
-                top: rect.top + 2 * padding,
-                bottom: rect.top + 2 * padding + self.style.icon_size,
+                top: rect.top + above,
+                bottom: rect.top + above + self.style.icon_size,
                 ..rect
             };
             SelectObject(dc, self.style.icon_font);
@@ -542,7 +618,7 @@ unsafe extern "system" fn menu_proc(
             let draw = unsafe { &*(lparam as *const DrawItem) };
             if let Some(row) = row()
                 && draw.menu.menu == row.menu
-                && draw.position == 0
+                && draw.position == row.position as i32
             {
                 if draw.item.itemState & (ODS_SELECTED | ODS_HOTLIGHT) == 0 {
                     row.selected.set(false);
