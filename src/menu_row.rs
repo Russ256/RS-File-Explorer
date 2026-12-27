@@ -138,18 +138,15 @@ pub fn track(
 
 /// Handles a message that the menu sent its window. Returns None if it isn't for the row.
 pub fn handle(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    let row = row()?;
-    let of_menu = row.menu == lparam as HMENU;
+    let row = row().filter(|row| row.menu == lparam as HMENU)?;
     match msg {
-        // Without a menu, nothing is selected any more: the mouse left the menu, or it closes.
-        WM_MENUSELECT if of_menu || lparam == 0 => {
+        // Not sent when the mouse leaves the menu, so nothing is selected any more.
+        WM_MENUSELECT => {
             let flags = (wparam >> 16) as u32;
-            let selected = of_menu
-                && (wparam & 0xFFFF) as i32 == row.command
-                && flags & (MF_POPUP | MF_SEPARATOR) == 0;
+            let selected =
+                (wparam & 0xFFFF) as i32 == row.command && flags & (MF_POPUP | MF_SEPARATOR) == 0;
             let was_selected = row.selected.replace(selected);
             if !selected {
-                // `hot` stays, as it may just have been picked.
                 row.forget_announced();
             } else if flags & MF_MOUSESELECT != 0 {
                 row.hot.set(row.button_at(cursor()));
@@ -157,11 +154,10 @@ pub fn handle(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
                 row.hot.set(Some(0));
                 row.announce();
             }
-            // Windows has just drawn the item itself.
             row.paint();
             Some(0)
         }
-        WM_MENUCHAR if of_menu => {
+        WM_MENUCHAR => {
             let typed = char::from_u32((wparam & 0xFFFF) as u32)?.to_ascii_lowercase();
             let found = row
                 .buttons
@@ -353,9 +349,9 @@ impl Row {
         }
     }
 
-    /// Draws the picture of the row that a menu fades in with. Windows asks for it before the menu
-    /// shows, when it can't tell yet where the items are, but the row is the first. It doesn't
-    /// have the menu drawn again afterwards.
+    /// Draws the picture of the row that a menu without a theme fades in with. Windows asks for it
+    /// before the menu shows, when it can't tell yet where the items are, but the row is the first.
+    /// It doesn't have the menu drawn again afterwards.
     fn paint_first(&self, window: HWND, dc: HDC) {
         let mut place: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(window, &mut place) };
