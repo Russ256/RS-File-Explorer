@@ -63,7 +63,8 @@ Click-Menu 'Size Column to Fit'
 Check 'Size Column to Fit widens that column' { (Get-Widths)[0] -gt 200 }
 Check 'and leaves the others' { "$((Get-Widths)[1..3])" -eq '20 20 20' }
 $fitted = (Get-Widths)[0]
-Set-Widths 700, 20, 20, 20
+# Wider than its text, but with empty space left after the headings.
+Set-Widths 450, 20, 20, 20
 $endX, $endY = [Native]::AfterHeadings($app.MainWindowHandle)
 Click-At $endX $endY -Right
 Check 'the space after the headings only has the one for all columns' {
