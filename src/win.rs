@@ -9709,6 +9709,9 @@ impl App {
                 info.hbmpItem = picture;
                 SetMenuItemInfoW(menu, position, 1, &info);
             }
+            if grey && fades {
+                grey_icons::keep(picture);
+            }
             self.menu_pictures.borrow_mut().push(picture);
         }
     }
