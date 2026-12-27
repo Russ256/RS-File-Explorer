@@ -895,22 +895,35 @@ function Wait-Search {
     }
 }
 
-# Drags one item in the list onto another, with the rest of what is selected.
-function Drag-Item([string] $name, [string] $onto) {
-    $from, $to = (Find-Item $name), (Find-Item $onto)
+# Drags one item in the list onto another, with the rest of what is selected. $keys are held when
+# it is dropped, such as 0x12 for Alt.
+function Drag-Item([string] $name, [string] $onto, [string] $shot, [switch] $Right, [byte[]] $keys = @()) {
+    $to = Find-Item $onto
+    Drag-ItemTo $name ($to.Left + 40) ($to.Top + $to.Height / 2) $shot -Right:$Right -keys $keys
+}
+
+function Drag-ItemTo([string] $name, [int] $toX, [int] $toY, [string] $shot, [switch] $Right, [byte[]] $keys = @()) {
+    $from = Find-Item $name
     $x, $y = ($from.Left + 40), ($from.Top + $from.Height / 2)
-    $dx, $dy = ($to.Left + 40 - $x), ($to.Top + $to.Height / 2 - $y)
+    $dx, $dy = ($toX - $x), ($toY - $y)
+    $down, $up = if ($Right) { 8, 16 } else { 2, 4 }
     [Native]::SetCursorPos($x, $y) | Out-Null
     Start-Sleep -Milliseconds 100
     Avoid-DoubleClick $x $y
-    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-    foreach ($step in 1..10) {
-        Start-Sleep -Milliseconds 50
-        [Native]::SetCursorPos($x + $dx * $step / 10, $y + $dy * $step / 10) | Out-Null
+    [Native]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+    try {
+        foreach ($step in 1..10) {
+            Start-Sleep -Milliseconds 50
+            [Native]::SetCursorPos($x + $dx * $step / 10, $y + $dy * $step / 10) | Out-Null
+        }
+        foreach ($key in $keys) { [Native]::keybd_event($key, 0, 0, [UIntPtr]::Zero) }
+        Start-Sleep -Milliseconds 300
+        Save-Screen $shot
+    } finally {
+        [Native]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 100
+        foreach ($key in $keys) { [Native]::keybd_event($key, 0, 2, [UIntPtr]::Zero) }
     }
-    Start-Sleep -Milliseconds 300
-    Save-Screen '13-dragging-results'
-    [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     Wait-Quiet
 }
 
