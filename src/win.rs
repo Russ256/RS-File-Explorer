@@ -2660,7 +2660,9 @@ impl App {
             let seen = self.neighbours_seen.take();
             if news.complete {
                 let asked = self.refreshing.take();
-                fs_model::forget_missing(&mut self.neighbours.borrow_mut(), &seen, asked);
+                let now = Instant::now();
+                let mut known = self.neighbours.borrow_mut();
+                fs_model::forget_missing(&mut known, &seen, asked, now);
             }
         }
         let done = news.done;

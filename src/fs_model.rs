@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::recycle;
 
@@ -2540,19 +2540,22 @@ pub struct Neighbour {
     pub id_list: String,
     /// The address of a device's own web page, as the device gives it.
     pub page: String,
-    /// How many times in a row it wasn't found.
-    pub missed: u32,
+    /// Since when it hasn't been found, if it wasn't the last time.
+    pub missed_since: Option<Instant>,
 }
 
 /// Takes out what isn't in Network any more, after it was looked through and `seen` was found there.
-/// Windows sometimes misses one that is there, so without the user asking, as `asked` says, it has to
-/// be missed three times in a row.
-pub fn forget_missing(known: &mut Vec<Neighbour>, seen: &[String], asked: bool) {
-    let most = if asked { 1 } else { 3 };
+/// Windows sometimes misses one that is there, several times if it is asked again quickly, so without
+/// the user asking, as `asked` says, it has to be missed for a while.
+pub fn forget_missing(known: &mut Vec<Neighbour>, seen: &[String], asked: bool, now: Instant) {
+    const LONGEST_MISSED: Duration = Duration::from_secs(25);
     known.retain_mut(|neighbour| {
-        let is_seen = seen.contains(&neighbour.path);
-        neighbour.missed = if is_seen { 0 } else { neighbour.missed + 1 };
-        neighbour.missed < most
+        if seen.contains(&neighbour.path) {
+            neighbour.missed_since = None;
+            return true;
+        }
+        let since = *neighbour.missed_since.get_or_insert(now);
+        !asked && now.duration_since(since) < LONGEST_MISSED
     });
 }
 
@@ -2593,7 +2596,7 @@ impl Neighbour {
             icon: (parts.next()?, parts.next()?.parse().ok()?),
             id_list: parts.next()?,
             page: parts.next()?,
-            missed: 0,
+            missed_since: None,
         };
         parts.next().is_none().then_some(neighbour)
     }
@@ -3767,23 +3770,33 @@ mod tests {
     }
 
     #[test]
-    fn a_computer_that_is_missed_once_stays_in_network() {
+    fn a_computer_that_is_missed_for_a_moment_stays_in_network() {
         let nas = Neighbour {
             path: "\\\\NAS".to_owned(),
             ..Neighbour::default()
         };
         let seen = [nas.path.clone()];
         let mut known = vec![nas];
-        // Found again after two times, it has all three before it once more.
-        for seen in [&[][..], &[], &seen, &[], &[]] {
-            forget_missing(&mut known, seen, false);
-            assert_eq!(known.len(), 1);
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        // However often it is missed in that time. Once found, it has as long again.
+        for (time, seen) in [
+            (0, &[][..]),
+            (1, &[]),
+            (2, &[]),
+            (24, &[]),
+            (30, &seen),
+            (40, &[]),
+            (60, &[]),
+        ] {
+            forget_missing(&mut known, seen, false, at(time));
+            assert_eq!(known.len(), 1, "after {time} seconds");
         }
-        forget_missing(&mut known, &[], false);
+        forget_missing(&mut known, &[], false, at(65));
         assert!(known.is_empty());
 
         known.push(Neighbour::default());
-        forget_missing(&mut known, &[], true);
+        forget_missing(&mut known, &[], true, start);
         assert!(known.is_empty(), "after Refresh");
     }
 
