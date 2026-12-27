@@ -33,6 +33,11 @@ const IID_IACCPROPSERVICES: GUID = GUID::from_u128(0x6e26e776_04f0_495d_80e4_333
 const BUTTON_WIDTH: f32 = 56.0;
 const PADDING: f32 = 6.0;
 const LABEL_GAP: f32 = 4.0;
+/// Under the labels. Less than above the icons, as Windows adds some, and so does the line under
+/// the row, so that what is seen is in the middle.
+const SPACE_BELOW: f32 = 2.0;
+/// Above and below the bars between the buttons.
+const BAR_MARGIN: f32 = 10.0;
 
 /// Characters that Windows doesn't take for the letter that picks the item, as it would a "C".
 const BLANK: &str = "\u{A0}";
@@ -67,6 +72,8 @@ struct Row {
     /// Whether the row is the menu's selected item, and the button that is highlighted then.
     selected: Cell<bool>,
     hot: Cell<Option<usize>>,
+    /// The button whose letter was typed, which picks it.
+    typed: Cell<Option<usize>>,
     /// Whether screen readers are given a button's name for the row.
     announced: Cell<bool>,
 }
@@ -103,6 +110,7 @@ pub fn track(
         window: Cell::new(null_mut()),
         selected: Cell::new(false),
         hot: Cell::new(None),
+        typed: Cell::new(None),
         announced: Cell::new(false),
     });
     let picture = row.add_to_menu();
@@ -123,39 +131,43 @@ pub fn track(
     if picked != command {
         return picked;
     }
-    let hot = row.hot.get().and_then(|hot| row.buttons.get(hot));
+    let picked = row.typed.get().or(row.hot.get());
+    let hot = picked.and_then(|hot| row.buttons.get(hot));
     hot.map_or(0, |button| button.command)
 }
 
 /// Handles a message that the menu sent its window. Returns None if it isn't for the row.
 pub fn handle(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    let row = row().filter(|row| row.menu == lparam as HMENU)?;
+    let row = row()?;
+    let of_menu = row.menu == lparam as HMENU;
     match msg {
-        WM_MENUSELECT => {
+        // Without a menu, nothing is selected any more: the mouse left the menu, or it closes.
+        WM_MENUSELECT if of_menu || lparam == 0 => {
             let flags = (wparam >> 16) as u32;
-            let selected =
-                (wparam & 0xFFFF) as i32 == row.command && flags & (MF_POPUP | MF_SEPARATOR) == 0;
-            row.selected.set(selected);
+            let selected = of_menu
+                && (wparam & 0xFFFF) as i32 == row.command
+                && flags & (MF_POPUP | MF_SEPARATOR) == 0;
+            let was_selected = row.selected.replace(selected);
             if !selected {
-                row.set_hot(None);
+                // `hot` stays, as it may just have been picked.
                 row.forget_announced();
             } else if flags & MF_MOUSESELECT != 0 {
-                row.set_hot(row.button_at(cursor()));
-            } else if row.hot.get().is_none() {
-                row.set_hot(Some(0));
+                row.hot.set(row.button_at(cursor()));
+            } else if !was_selected {
+                row.hot.set(Some(0));
                 row.announce();
             }
             // Windows has just drawn the item itself.
             row.paint();
             Some(0)
         }
-        WM_MENUCHAR => {
+        WM_MENUCHAR if of_menu => {
             let typed = char::from_u32((wparam & 0xFFFF) as u32)?.to_ascii_lowercase();
             let found = row
                 .buttons
                 .iter()
                 .position(|b| char::from(b.key) == typed)?;
-            row.hot.set(Some(found));
+            row.typed.set(Some(found));
             // The row is the menu's first item.
             Some((MNC_EXECUTE << 16) as LRESULT)
         }
@@ -201,9 +213,13 @@ impl Row {
         crate::win::text_width(self.style.text_font, wide(text).as_ptr())
     }
 
-    /// How tall the buttons are. Windows adds a little space to the item.
+    /// How tall the picture beside the item is. Windows adds a little space to it.
     fn height(&self) -> i32 {
-        self.style.icon_size + self.style.text_height + self.px(LABEL_GAP) + 4 * self.px(PADDING)
+        self.style.icon_size
+            + self.style.text_height
+            + self.px(LABEL_GAP)
+            + 2 * self.px(PADDING)
+            + self.px(SPACE_BELOW)
     }
 
     /// Where the row is on the screen. Empty until the menu shows.
@@ -382,9 +398,10 @@ impl Row {
                     // The bar between this button and the one before, in about the grey of the
                     // lines between the items.
                     let bar = RECT {
-                        top: self.px(2.0 * PADDING),
+                        top: self.px(BAR_MARGIN),
                         right: rect.left + self.px(1.0).max(1),
-                        bottom: self.height() - self.px(2.0 * PADDING),
+                        // Not from the height, which isn't known when a menu fades in.
+                        bottom: self.height() - self.px(BAR_MARGIN - 6.0),
                         ..rect
                     };
                     let color = if theme != 0 {

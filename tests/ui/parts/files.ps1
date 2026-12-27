@@ -216,6 +216,21 @@ Click-Item 'one.txt' -Right
 Start-Sleep -Milliseconds 500
 Check 'the buttons are drawn on a menu that fades in' { Test-MenuButtons }
 Save-Screen '15-buttons-after-fade'
+$last = (Get-MenuButtons)[-1]
+$open = Find-MenuItem 'Open'
+$stops = [ordered] @{
+    'on a button' = @(($last.Left + 28), ($last.Top + 20))
+    'on another item' = @(($open.Left + 40), ($open.Top + 5))
+    'back on a button' = @(($last.Left + 28), ($last.Top + 20))
+    'off the menu' = @(($last.RowRight + 60), ($last.Top + 20))
+}
+foreach ($stop in $stops.Keys) {
+    [Native]::SetCursorPos($stops[$stop][0], $stops[$stop][1]) | Out-Null
+    [Native]::mouse_event(1, 1, 0, 0, [UIntPtr]::Zero)
+    Wait-Quiet 250
+    Check "the buttons are still drawn with the mouse $stop" { Test-MenuButtons }
+}
+Save-Screen '15-buttons-mouse-gone'
 Send-Keys '{ESC}'
 [Native]::MenuFade($fade) | Out-Null
 [Native]::Effects($effects) | Out-Null
