@@ -420,7 +420,7 @@ function Watch-Opening {
     Focus-App
     $filled -and -not $blank
 }
-$opened = 1..3 | ForEach-Object { Watch-Opening }
+$opened = 1..5 | ForEach-Object { Watch-Opening }
 Check 'Home is there as soon as the window is' { $opened -notcontains $false }
 Send-Keys '^+8'
 Check-Start 'Home'

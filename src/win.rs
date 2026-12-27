@@ -72,6 +72,7 @@ use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, Pins, QuickLink};
 use crate::recycle;
 use crate::search;
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
@@ -11013,6 +11014,13 @@ pub fn text_width(font: HFONT, text: PCWSTR) -> i32 {
     rc.right
 }
 
+/// Keeps a window that is shown off the screen, or puts it there.
+fn cloak(window: HWND, on: bool) {
+    let on = i32::from(on);
+    let size = size_of::<i32>() as u32;
+    unsafe { DwmSetWindowAttribute(window, DWMWA_CLOAK as u32, (&raw const on).cast(), size) };
+}
+
 pub fn run() {
     unsafe {
         // DPI awareness and the Common Controls version come from the manifest (see build.rs).
@@ -11362,12 +11370,15 @@ pub fn run() {
             app(&App::show_quick_links);
         }
 
+        // Not on the screen before it is drawn, as Windows would show it white until then.
+        cloak(main, true);
         ShowWindow(main, SW_SHOWDEFAULT);
         app(&|app| app.opening.set(false));
         // Which passes it on to the pane that shows where we are.
         SetFocus(main);
-        // Everything at once, and before what follows.
         RedrawWindow(main, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
+        GdiFlush();
+        cloak(main, false);
         if let Some(folder) = folder {
             start_at(folder);
         }
