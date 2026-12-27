@@ -682,7 +682,7 @@ pub fn cloud_crumbs(cloud: &str, folder: &Path, names: Vec<String>) -> Vec<(Stri
     crumbs
 }
 
-fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
+pub fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
     // Most names are plain letters, which are much faster to compare as bytes. The rest, from
     // the first character that isn't, goes the long way.
     let ascii = |(x, y): &(u8, u8)| x.is_ascii() && y.is_ascii();

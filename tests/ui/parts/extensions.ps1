@@ -62,6 +62,14 @@ try {
     }
     Send-Keys '{ESC}{ESC}'
     Click-Item 'Alpha' -Right
+    Check "the order is Explorer's, with the programs by their names" {
+        # The buttons are one item, whose name starts with a no-break space.
+        $names = @([Native]::MenuItems().Name | Where-Object { $_ -and $_ -notmatch '^(\u00A0|Undo)' })
+        ($names -join ', ') -eq ('Open, Open in new window, Pin to Quick access, Compress to..., Copy as path, ' +
+            'Properties, Open in Terminal, Test Extension, Show more options')
+    }
+    Write-Host "      $([Native]::MenuItems().Name -join ', ')"
+    Save-Screen '17-menu-order'
     Click-Menu 'Test Extension'
     Check 'several commands are on a submenu with the name of the app' { Find-MenuItem 'Test submenu' }
     Click-Menu 'Test submenu'

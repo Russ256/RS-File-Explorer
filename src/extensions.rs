@@ -188,14 +188,15 @@ impl Extensions {
         })
     }
 
-    /// Adds the items to the end of a menu. Returns whether there are any.
-    pub fn add_to(&self, menu: HMENU) -> bool {
+    /// Adds the items to the end of a menu, in the order of their apps' names, as in Explorer. The
+    /// menu's own item for an app is among them: `add_own` adds it, once.
+    pub fn add_to(&self, menu: HMENU, own_app: &str, add_own: &mut dyn FnMut()) {
         let left = LONGEST_WAIT.saturating_sub(self.asked.elapsed());
         let waiting = |state: &mut State| state.waiting != Some(0);
         let (mut state, _) = (self.shared.changed)
             .wait_timeout_while(self.shared.lock(), left, waiting)
             .unwrap_or_else(PoisonError::into_inner);
-        let mut any = false;
+        let mut own_is_next = true;
         for (app, about) in state.apps.iter_mut().enumerate() {
             let items = about.items.iter_mut().enumerate();
             let items: Vec<(usize, Item)> = items
@@ -204,7 +205,10 @@ impl Extensions {
             if items.is_empty() {
                 continue;
             }
-            any = true;
+            if own_is_next && fs_model::cmp_ignore_case(own_app, &about.title).is_lt() {
+                own_is_next = false;
+                add_own();
+            }
             let place = |command| Place {
                 app,
                 command,
@@ -216,10 +220,13 @@ impl Extensions {
             }
             if let Some(submenu) = together {
                 let picture = about.icon.take();
-                self.append(menu, &about.title, submenu as usize, MF_POPUP, picture);
+                let title = about.title.replace('&', "&&");
+                self.append(menu, &title, submenu as usize, MF_POPUP, picture);
             }
         }
-        any
+        if own_is_next {
+            add_own();
+        }
     }
 
     fn add(&self, menu: HMENU, item: Item, place: Place) {
@@ -325,7 +332,11 @@ fn start(shared: &Arc<Shared>, paths: &Arc<Vec<PathBuf>>, kinds: &[MenuItemKind]
     let _apartment = Apartment::new();
     let mut threads = Vec::new();
     let mut apps = Vec::new();
-    for package in packages() {
+    let mut packages: Vec<(String, Arc<Package>)> = (packages().into_iter())
+        .map(|package| (resource_text(&package.title), package))
+        .collect();
+    packages.sort_by(|(a, _), (b, _)| fs_model::cmp_ignore_case(a, b));
+    for (title, package) in packages {
         // Each app of the package has items of its own.
         let mut ids: Vec<&str> = Vec::new();
         for extension in &package.extensions {
@@ -355,7 +366,7 @@ fn start(shared: &Arc<Shared>, paths: &Arc<Vec<PathBuf>>, kinds: &[MenuItemKind]
             let together = classes.len() > 1;
             let icon = together.then(|| app_icon(&package, id, icon_size));
             apps.push(App {
-                title: resource_text(&package.title).replace('&', "&&"),
+                title: title.clone(),
                 icon: icon.flatten(),
                 together,
                 items: classes.iter().map(|_| None).collect(),

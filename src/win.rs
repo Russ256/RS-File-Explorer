@@ -8244,7 +8244,14 @@ impl App {
         let mut menu_icons = MenuIcons::new(self.icon_size());
         let command = unsafe {
             let menu = CreatePopupMenu();
-            let terminal = (w!("Open in T&erminal"), glyph(w!("\u{E756}")));
+            // The order and the lines are those of Explorer's. A line before a group, if it isn't
+            // the first.
+            let new_group = || {
+                let count = GetMenuItemCount(menu);
+                if count > 0 && GetMenuItemID(menu, count - 1) != 0 {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                }
+            };
             if !matches!(target, Target::CurrentFolder) {
                 // Enter does nothing in This PC, where the selected folder is already open.
                 let text = if control == self.tree && self.is_under_line(tree_row) {
@@ -8278,9 +8285,6 @@ impl App {
                     let text = w!("Open in new &window");
                     menu_icons.append(menu, MENU_NEW_WINDOW, text, glyph(w!("\u{E8A7}")), true);
                 }
-                if is_folder {
-                    menu_icons.append(menu, MENU_TERMINAL, terminal.0, terminal.1, true);
-                }
                 if let Some(choice) = &pin_choice {
                     let (text, picture) = pin_text(choice);
                     menu_icons.append(menu, MENU_PIN, text, glyph(picture), true);
@@ -8308,14 +8312,37 @@ impl App {
                         menu_icons.append(menu, MENU_ZIP, text, picture, true);
                     }
                 }
-                if !is_home {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            let undo = (self.history.borrow().last_done()).map(|last| last.menu_text());
+            let add_undo = |menu_icons: &mut MenuIcons| {
+                if let Some(text) = undo.filter(|_| !is_home) {
+                    new_group();
+                    menu_icons.append(menu, MENU_UNDO, text, glyph(w!("\u{E7A7}")), true);
                 }
-            } else if is_folder {
-                menu_icons.append(menu, MENU_TERMINAL, terminal.0, terminal.1, true);
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            };
+            let on_background = matches!(target, Target::CurrentFolder);
+            if on_background {
+                add_undo(&mut menu_icons);
+                new_group();
+            }
+            if let Some(new_menu) = &new_menu {
+                let position = GetMenuItemCount(menu) as u32;
+                new_menu.add_to(menu, position);
+                // The toolbar's icon for it.
+                menu_icons.add_unmarked(menu, position, glyph(w!("\u{ECC8}")), true);
+            }
+            if !is_root {
+                let text = w!("Copy &as path\tCtrl+Shift+C");
+                let picture = MenuPicture::Drawn(&icons::COPY_PATH);
+                menu_icons.append(menu, MENU_COPY_PATH, text, picture, true);
+            }
+            if !is_home {
+                let text = w!("P&roperties\tAlt+Enter");
+                let picture = glyph(w!("\u{E90F}"));
+                menu_icons.append(menu, MENU_PROPERTIES, text, picture, !is_linux);
             }
             if !cloud_items.is_empty() {
+                new_group();
                 let tick = if always_kept { "\u{E73E}" } else { "\u{E930}" };
                 let tick = wide(tick);
                 let text = w!("Always &keep on this device");
@@ -8328,44 +8355,32 @@ impl App {
                     let text = w!("&Free up space");
                     menu_icons.append(menu, MENU_FREE_UP, text, glyph(w!("\u{E753}")), true);
                 }
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
-            if !is_root {
-                let text = w!("Copy &as path\tCtrl+Shift+C");
-                let picture = MenuPicture::Drawn(&icons::COPY_PATH);
-                menu_icons.append(menu, MENU_COPY_PATH, text, picture, true);
+            if !on_background {
+                add_undo(&mut menu_icons);
             }
-            if !is_root {
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            }
-            if let Some(last) = self.history.borrow().last_done()
-                && !is_home
-            {
-                let undo = glyph(w!("\u{E7A7}"));
-                menu_icons.append(menu, MENU_UNDO, last.menu_text(), undo, true);
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            }
-            if let Some(new_menu) = &new_menu {
-                let position = GetMenuItemCount(menu) as u32;
-                new_menu.add_to(menu, position);
-                // The toolbar's icon for it.
-                menu_icons.add_unmarked(menu, position, glyph(w!("\u{ECC8}")), true);
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            }
-            if !is_home {
-                let text = w!("P&roperties\tAlt+Enter");
-                let picture = glyph(w!("\u{E90F}"));
-                menu_icons.append(menu, MENU_PROPERTIES, text, picture, !is_linux);
+            new_group();
+            let mut add_terminal = || {
+                if is_folder {
+                    let text = w!("Open in T&erminal");
+                    menu_icons.append(menu, MENU_TERMINAL, text, glyph(w!("\u{E756}")), true);
+                }
+            };
+            match &extensions {
+                Some(extensions) if !is_home && !is_linux => {
+                    extensions.add_to(menu, "Terminal", &mut add_terminal);
+                }
+                _ => add_terminal(),
             }
             if !is_home && !is_linux {
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                if let Some(extensions) = &extensions
-                    && extensions.add_to(menu)
-                {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                }
+                new_group();
                 let text = w!("&Show more options\tShift+F10");
                 menu_icons.append(menu, MENU_MORE, text, glyph(w!("\u{E712}")), true);
+            }
+            let last = GetMenuItemCount(menu) - 1;
+            if GetMenuItemID(menu, last) == 0 {
+                // No group came after it.
+                DeleteMenu(menu, last as u32, MF_BYPOSITION);
             }
             let fonts = self.fonts.get();
             let style = menu_row::Style {
