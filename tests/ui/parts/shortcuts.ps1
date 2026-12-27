@@ -14,7 +14,12 @@ Check 'Create shortcut makes one beside the file' {
 Check 'which starts in the folder of the file' {
     (New-Object -ComObject WScript.Shell).CreateShortcut($link).WorkingDirectory -eq $folder
 }
-Check 'and the file stays selected' { [Native]::Status($app.MainWindowHandle) -match '1 item selected' }
+[System.Windows.Forms.Clipboard]::Clear()
+Send-Keys '^x'
+Check 'and the file stays selected, so it can be cut' {
+    (Test-Cut) -and "$([System.Windows.Forms.Clipboard]::GetFileDropList())" -eq "$folder\one.txt"
+}
+Send-Keys '{ESC}'
 Click-Item 'one.txt' -Right
 Click-Menu 'Show more options'
 Click-Menu 'Create shortcut'
