@@ -207,8 +207,11 @@ try {
     Click-Button 'See more'
     Check 'a greyed-out item has a grey icon when the screen is scaled' { Test-GreyIcon 'Select none' }
     Write-Host "      $script:grey"
-    Check 'the app draws the icons of greyed-out items itself' { [Native]::GreyPicturesOfWindows() -eq 0 }
     Save-Screen '18-grey-icons-scaled'
+    $item = Find-MenuItem 'Select none'
+    [Native]::SetCursorPos($item.Left + $item.Width / 2, $item.Top + $item.Height / 2) | Out-Null
+    Wait-Quiet
+    Save-Screen '18-grey-icon-pointed-at'
     Send-Keys '{ESC}'
     [Native]::ScaleScreen(0) | Out-Null
     Check 'the toolbars show their icons without the scaling again' { Test-ButtonIcons 1 }

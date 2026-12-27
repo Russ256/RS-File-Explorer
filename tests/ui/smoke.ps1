@@ -518,22 +518,6 @@ public static class Native {
         return new int[] { with, without };
     }
 
-    // How many items of the open menu that can't be picked have a picture that Windows draws, not
-    // the app. It draws them on a black block on some PCs, but not on this one.
-    public static int GreyPicturesOfWindows() {
-        int count = 0;
-        IntPtr window = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32768", null);
-        IntPtr menu = SendMessageW(window, 0x01E1 /* MN_GETHMENU */, IntPtr.Zero, IntPtr.Zero);
-        for (int i = 0; i < GetMenuItemCount(menu); i++) {
-            MENUITEMINFO info = new MENUITEMINFO();
-            info.Size = Marshal.SizeOf(info);
-            info.Mask = 0x100 | 0x80 | 1; // MIIM_FTYPE, MIIM_BITMAP, MIIM_STATE
-            if (!GetMenuItemInfoW(menu, i, true, ref info) || (info.Type & 0x800) != 0) continue;
-            if ((info.State & 3) != 0 && info.Bitmap != (IntPtr)(-1) /* HBMMENU_CALLBACK */) count++;
-        }
-        return count;
-    }
-
     // The middle of the Name heading of the list.
     public static int[] Heading(IntPtr main) {
         RECT rect;
@@ -1170,7 +1154,8 @@ function Check-MenuIcons([string] $what) {
 }
 
 # Whether the icon beside an item of the open menu that can't be picked is grey, on the menu's own
-# background and not on a block of another colour.
+# background and not on a block of another colour. If Windows had greyed it too, which gives a black
+# block on some PCs, it would be fainter.
 function Test-GreyIcon([string] $name) {
     $item = Find-MenuItem $name
     if (-not $item) { return $false }
@@ -1193,7 +1178,7 @@ function Test-GreyIcon([string] $name) {
     $picture.Dispose()
     $share = $same / ($item.Height * $item.Height)
     $script:grey = "background $([int] (100 * $share))%, darkest $([int] (100 * $least))%"
-    $back.GetBrightness() -gt 0.9 -and $share -gt 0.6 -and $least -gt 0.35 -and $least -lt 0.85
+    $back.GetBrightness() -gt 0.9 -and $share -gt 0.6 -and $least -gt 0.6 -and $least -lt 0.85
 }
 
 function Group-By([string] $column) {

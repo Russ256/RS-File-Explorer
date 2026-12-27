@@ -63,6 +63,7 @@ use crate::fs_model::{
     GroupColumns, GroupRun, Grouping, History, MenuItemKind, PinChoice, QuickChange,
     SEARCH_FILTERS, ShellCommand, ShellCommands, Space, Transfer, View, Widths,
 };
+use crate::grey_icons;
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
 use crate::linux;
@@ -9610,9 +9611,6 @@ impl App {
     /// Handles a message from an open menu. Open with and New, which are Windows' own, fill
     /// their submenus when they open; the items of every menu are set equally far apart.
     fn menu_message(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-        if let Some(result) = self.grey_picture(msg, lparam) {
-            return Some(result);
-        }
         let for_row = menu_row::handle(msg, wparam, lparam);
         if for_row.is_some() || msg == WM_MENUSELECT {
             return for_row;
@@ -9641,16 +9639,18 @@ impl App {
     /// its icon with space above and below, or its mark, which a picture hides, or nothing.
     fn space_menu(&self, menu: HMENU) {
         let height = self.menu_picture_height();
+        let fades = grey_icons::shown();
         for position in 0..unsafe { GetMenuItemCount(menu) }.max(0) as u32 {
             let mut info: MENUITEMINFOW = unsafe { std::mem::zeroed() };
             info.cbSize = size_of::<MENUITEMINFOW>() as u32;
-            info.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_BITMAP | MIIM_DATA;
+            info.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_BITMAP;
             let found = unsafe { GetMenuItemInfoW(menu, position, 1, &mut info) } != 0;
             if !found || info.fType & (MFT_SEPARATOR | MFT_OWNERDRAW) != 0 {
                 continue;
             }
             let grey = info.fState & MFS_GRAYED != 0;
-            let (pixels, width) = if info.hbmpItem.is_null() {
+            let empty = info.hbmpItem.is_null() && info.fState & MFS_CHECKED == 0;
+            let (mut pixels, width) = if info.hbmpItem.is_null() {
                 let mark = match info.fState & MFS_CHECKED != 0 {
                     true if info.fType & MFT_RADIOCHECK != 0 => Mark::Dot,
                     true => Mark::Tick,
@@ -9687,70 +9687,30 @@ impl App {
             if bits.is_null() {
                 continue;
             }
+            if grey && fades {
+                pixels
+                    .iter_mut()
+                    .for_each(|pixel| *pixel = icons::faded(*pixel));
+            }
             let above = (height as usize - pixels.len() / width) / 2;
             unsafe {
                 // The rest of a new bitmap is see-through.
                 let start = bits.add(width * above);
                 std::slice::from_raw_parts_mut(start, pixels.len()).copy_from_slice(&pixels);
+                if empty && grey {
+                    // Beside an item that can't be picked, Windows draws a see-through picture
+                    // as a grey block.
+                    fill_with_menu(
+                        picture,
+                        std::slice::from_raw_parts_mut(bits, width * height as usize),
+                    );
+                }
                 info.fMask = MIIM_BITMAP;
                 info.hbmpItem = picture;
-                // Beside an item that can't be picked, Windows can draw a picture on a grey or
-                // black block, so it asks the app to draw that (see `grey_picture`). An
-                // extension's items may have data of their own, which it needs.
-                if grey && info.dwItemData == 0 {
-                    info.fMask |= MIIM_DATA;
-                    info.hbmpItem = HBMMENU_CALLBACK;
-                    info.dwItemData = picture as usize;
-                }
                 SetMenuItemInfoW(menu, position, 1, &info);
             }
             self.menu_pictures.borrow_mut().push(picture);
         }
-    }
-
-    /// Answers Windows when it asks for the size of a picture that `space_menu` left to the app,
-    /// or to draw it. None for anything else.
-    fn grey_picture(&self, msg: u32, lparam: LPARAM) -> Option<LRESULT> {
-        let (kind, data) = match msg {
-            WM_MEASUREITEM => {
-                let item = unsafe { &*(lparam as *const MEASUREITEMSTRUCT) };
-                (item.CtlType, item.itemData)
-            }
-            WM_DRAWITEM => {
-                let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
-                (item.CtlType, item.itemData)
-            }
-            _ => return None,
-        };
-        let picture = data as HBITMAP;
-        if kind != ODT_MENU || !self.menu_pictures.borrow().contains(&picture) {
-            return None;
-        }
-        let mut info: BITMAP = unsafe { std::mem::zeroed() };
-        unsafe {
-            GetObjectW(picture, size_of::<BITMAP>() as i32, (&raw mut info).cast());
-            let (w, h) = (info.bmWidth, info.bmHeight);
-            if msg == WM_MEASUREITEM {
-                let item = &mut *(lparam as *mut MEASUREITEMSTRUCT);
-                item.itemWidth = w as u32;
-                item.itemHeight = h as u32;
-            } else {
-                let item = &*(lparam as *const DRAWITEMSTRUCT);
-                let y = (item.rcItem.top + item.rcItem.bottom - h) / 2;
-                let from = CreateCompatibleDC(item.hDC);
-                let old = SelectObject(from, picture);
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                GdiAlphaBlend(item.hDC, item.rcItem.left, y, w, h, from, 0, 0, w, h, blend);
-                SelectObject(from, old);
-                DeleteDC(from);
-            }
-        }
-        Some(1)
     }
 
     /// The extension, with its dot, of the file that opening a target opens: for a shortcut, that
@@ -10701,7 +10661,9 @@ impl App {
             WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR | WM_MENUSELECT => {
                 return self.menu_message(msg, wparam, lparam);
             }
+            WM_EXITMENULOOP => grey_icons::stop(),
             WM_ENTERMENULOOP => {
+                grey_icons::start();
                 // The menu that these were on is gone.
                 for picture in self.menu_pictures.take() {
                     unsafe { DeleteObject(picture) };
@@ -12409,6 +12371,36 @@ impl MenuIcons {
             SetMenuItemInfoW(menu, position, 1, &info);
         }
         self.bitmaps.push(bitmap);
+    }
+}
+
+/// Fills a bitmap from `create_bitmap` with the background of menus, so that it doesn't show on
+/// one.
+fn fill_with_menu(bitmap: HBITMAP, pixels: &mut [u32]) {
+    let mut info: BITMAP = unsafe { std::mem::zeroed() };
+    unsafe {
+        GetObjectW(bitmap, size_of::<BITMAP>() as i32, (&raw mut info).cast());
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: info.bmWidth,
+            bottom: info.bmHeight,
+        };
+        let dc = CreateCompatibleDC(null_mut());
+        let old = SelectObject(dc, bitmap);
+        FillRect(dc, &rect, GetSysColorBrush(COLOR_MENU));
+        // There is none in a high contrast theme.
+        let theme = OpenThemeData(null_mut(), w!("MENU"));
+        if theme != 0 {
+            DrawThemeBackground(theme, dc, MENU_POPUPBACKGROUND, 0, &rect, null());
+            CloseThemeData(theme);
+        }
+        GdiFlush();
+        SelectObject(dc, old);
+        DeleteDC(dc);
+    }
+    for pixel in pixels {
+        *pixel |= 0xFF00_0000;
     }
 }
 
