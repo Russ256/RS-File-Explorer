@@ -33,7 +33,7 @@ if (-not (Find-AboutLink)) {
     Get-AboutParts | ForEach-Object { Write-Host "      $($_.Current.ClassName): $($_.Current.Name)" }
 }
 Save-Screen 'about'
-$before = (Get-Browsers).ProcessId
+$browsersBefore = (Get-Browsers).ProcessId
 $link = Find-AboutLink
 if ($link) {
     # The link is the last line of the text, at the left.
@@ -41,9 +41,9 @@ if ($link) {
     Write-Host "      the text is at $place"
     Click-At ($place.Left + 40) ($place.Bottom - 8)
 }
-Check 'the link opens the repository in the browser' { Get-Browsers | Where-Object ProcessId -notin $before }
+Check 'the link opens the repository in the browser' { Get-Browsers | Where-Object ProcessId -notin $browsersBefore }
 Save-Screen 'about-link'
-Get-Browsers | Where-Object ProcessId -notin $before | ForEach-Object {
+Get-Browsers | Where-Object ProcessId -notin $browsersBefore | ForEach-Object {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
 Check 'About stays open meanwhile' { Find-AboutLink }
