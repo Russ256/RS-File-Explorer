@@ -2193,6 +2193,164 @@ pub fn menu_direction(y: i32, height: i32, top: i32, bottom: i32) -> (bool, bool
     }
 }
 
+// ---- Other programs' items on the right-click menu ----
+
+/// One of an app's commands for the right-click menu, as the app's manifest declares it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuExtension {
+    /// The id, in its package, of the app that it belongs to.
+    pub app: String,
+    /// What it is for: "*" (files), ".txt", "Directory", "Directory\\Background" or "Drive".
+    pub kinds: Vec<String>,
+    /// The COM class that does it, without braces.
+    pub class: String,
+}
+
+/// What a right-click menu is for, as far as these commands go.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuItemKind {
+    /// With its extension, with the dot.
+    File(String),
+    Folder,
+    Drive,
+    /// The folder being shown, from its empty space.
+    Background,
+}
+
+impl MenuExtension {
+    /// Whether it is for all of these items.
+    pub fn suits(&self, items: &[MenuItemKind]) -> bool {
+        let has = |wanted: &str| self.kinds.iter().any(|k| k.eq_ignore_ascii_case(wanted));
+        !items.is_empty()
+            && items.iter().all(|item| match item {
+                MenuItemKind::File(extension) => {
+                    has("*") || !extension.is_empty() && has(extension)
+                }
+                MenuItemKind::Folder => has("Directory"),
+                MenuItemKind::Drive => has("Drive"),
+                MenuItemKind::Background => has("Directory\\Background"),
+            })
+    }
+}
+
+/// The commands for the right-click menu in a package's manifest, in its order.
+///
+/// Not a full XML reader: it goes through the tags by name, whatever their namespaces.
+pub fn menu_extensions(manifest: &str) -> Vec<MenuExtension> {
+    let mut found: Vec<MenuExtension> = Vec::new();
+    let mut app = String::new();
+    let mut kind = None;
+    let mut rest = manifest;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            rest = comment.split_once("-->").map_or("", |(_, after)| after);
+            continue;
+        }
+        let Some((tag, after)) = rest.split_once('>') else {
+            break;
+        };
+        rest = after;
+        let name = tag.split(|c: char| c.is_whitespace()).next();
+        // The end of an item type sets `kind` back too, as it has no attributes. Other parts of a
+        // manifest have verbs of another sort.
+        let name = name.unwrap_or_default().trim_matches('/');
+        match name.rsplit(':').next().unwrap_or_default() {
+            "Application" => app = xml_attribute(tag, "Id").unwrap_or_default(),
+            "ItemType" => kind = xml_attribute(tag, "Type"),
+            "Verb" => {
+                let (Some(kind), Some(class)) = (&kind, xml_attribute(tag, "Clsid")) else {
+                    continue;
+                };
+                let class = class.trim_matches(['{', '}']).to_ascii_uppercase();
+                match (found.iter_mut()).find(|e| e.class == class && e.app == app) {
+                    Some(extension) => extension.kinds.push(kind.clone()),
+                    None => found.push(MenuExtension {
+                        app: app.clone(),
+                        kinds: vec![kind.clone()],
+                        class,
+                    }),
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The value of an attribute in an XML tag.
+fn xml_attribute(tag: &str, name: &str) -> Option<String> {
+    let mut rest = tag;
+    loop {
+        // The value before each quote that opens one ends in the name and "=".
+        let start = rest.find(['"', '\''])?;
+        let quote = &rest[start..=start];
+        let (value, after) = rest[start + 1..].split_once(quote)?;
+        let before = rest[..start].trim_end().strip_suffix('=')?.trim_end();
+        if before.rsplit(char::is_whitespace).next() == Some(name) {
+            return Some(value.to_owned());
+        }
+        rest = after;
+    }
+}
+
+/// The family name of a package, which its apps' ids start with, from its full name:
+/// "Name_1.0.0.0_x64__publisher" is of "Name_publisher".
+pub fn package_family(full_name: &str) -> Option<String> {
+    let (name, rest) = full_name.split_once('_')?;
+    let (_, publisher) = rest.rsplit_once('_')?;
+    Some(format!("{name}_{publisher}"))
+}
+
+/// What the app does itself when it is picked from "Show more options", which has Windows' own
+/// commands. It does them in its own window, can undo them, and shows what was cut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShellCommand {
+    Open,
+    NewWindow,
+    Cut,
+    Copy,
+    CopyPath,
+    Paste,
+    Rename,
+    Delete,
+    Undo,
+}
+
+impl ShellCommand {
+    pub const ALL: [ShellCommand; 9] = [
+        ShellCommand::Open,
+        ShellCommand::NewWindow,
+        ShellCommand::Cut,
+        ShellCommand::Copy,
+        ShellCommand::CopyPath,
+        ShellCommand::Paste,
+        ShellCommand::Rename,
+        ShellCommand::Delete,
+        ShellCommand::Undo,
+    ];
+
+    /// The command with one of Windows' own names for them. `opens_here` is whether the menu is
+    /// for one folder, which the app can show. None for what is left to Windows and to other
+    /// programs.
+    pub fn from_verb(verb: &str, opens_here: bool) -> Option<ShellCommand> {
+        Some(match verb.to_ascii_lowercase().as_str() {
+            "open" | "explore" if opens_here => ShellCommand::Open,
+            "opennewwindow" | "opennewprocess" | "opennewtab" if opens_here => {
+                ShellCommand::NewWindow
+            }
+            "cut" => ShellCommand::Cut,
+            "copy" => ShellCommand::Copy,
+            "copyaspath" => ShellCommand::CopyPath,
+            "paste" => ShellCommand::Paste,
+            "rename" => ShellCommand::Rename,
+            "delete" => ShellCommand::Delete,
+            "undo" => ShellCommand::Undo,
+            _ => return None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3596,5 +3754,96 @@ mod tests {
         assert_eq!(dotted_extension("a.tar.gz"), ".gz");
         assert_eq!(dotted_extension("README"), "");
         assert_eq!(dotted_extension("odd."), "");
+    }
+
+    #[test]
+    fn menu_extensions_in_a_manifest() {
+        let manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="x"><Identity Name="A" Version="1.0.0.0"/>
+ <Applications>
+  <Application Id="App" Executable="a.exe">
+   <Extensions>
+    <uap:Extension Category="windows.fileTypeAssociation">
+     <uap3:Verb Id="print">Print</uap3:Verb>
+    </uap:Extension>
+    <desktop4:Extension Category="windows.fileExplorerContextMenus">
+     <desktop4:FileExplorerContextMenus>
+      <desktop4:ItemType Type="*">
+       <desktop4:Verb Id="One" Clsid="01234567-89ab-cdef-0123-456789abcdef" />
+      </desktop4:ItemType>
+      <!-- <desktop4:ItemType Type="Drive"><desktop4:Verb Id="No" Clsid="0"/></desktop4:ItemType> -->
+      <desktop5:ItemType Type="Directory\Background">
+       <desktop5:Verb Clsid = '01234567-89AB-CDEF-0123-456789ABCDEF'
+         Id='One'/>
+       <desktop5:Verb Id="Two" Clsid="{AAAAAAAA-89AB-CDEF-0123-456789ABCDEF}"/>
+      </desktop5:ItemType>
+     </desktop4:FileExplorerContextMenus>
+    </desktop4:Extension>
+    <uap3:Verb Id="other" Clsid="1">Other</uap3:Verb>
+   </Extensions>
+  </Application>
+ </Applications>
+</Package>"#;
+        let extension = |class: &str, kinds: &[&str]| MenuExtension {
+            app: "App".into(),
+            kinds: kinds.iter().map(|k| k.to_string()).collect(),
+            class: format!("{class}-89AB-CDEF-0123-456789ABCDEF"),
+        };
+        assert_eq!(
+            menu_extensions(manifest),
+            [
+                extension("01234567", &["*", "Directory\\Background"]),
+                extension("AAAAAAAA", &["Directory\\Background"]),
+            ]
+        );
+        assert_eq!(menu_extensions("<Package><Applications/>"), []);
+        assert_eq!(menu_extensions("<ItemType Type=\"*"), []);
+        assert_eq!(menu_extensions("<ItemType Type><Verb Clsid=1></x"), []);
+    }
+
+    #[test]
+    fn menu_extensions_have_to_suit_every_item() {
+        use MenuItemKind::*;
+        let extension = |kinds: &[&str]| MenuExtension {
+            app: String::new(),
+            kinds: kinds.iter().map(|k| k.to_string()).collect(),
+            class: String::new(),
+        };
+        let files = extension(&["*"]);
+        assert!(files.suits(&[File(".txt".into()), File("".into())]));
+        assert!(!files.suits(&[File(".txt".into()), Folder]));
+        assert!(!files.suits(&[Background]));
+        assert!(!files.suits(&[]));
+        let pictures = extension(&[".JPG", ".png", "Directory"]);
+        assert!(pictures.suits(&[File(".jpg".into()), File(".PNG".into()), Folder]));
+        assert!(!pictures.suits(&[File(".jpg".into()), File(".txt".into())]));
+        assert!(!pictures.suits(&[File("".into())]));
+        // A drive isn't a folder to Windows, nor is the folder being shown.
+        assert!(!pictures.suits(&[Drive]) && !pictures.suits(&[Background]));
+        assert!(extension(&["drive"]).suits(&[Drive]));
+        assert!(extension(&["Directory\\Background"]).suits(&[Background]));
+    }
+
+    #[test]
+    fn package_families() {
+        let full = "Microsoft.WindowsNotepad_11.2510.14.0_x64__8wekyb3d8bbwe";
+        let family = Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe".to_owned());
+        assert_eq!(package_family(full), family);
+        // With a resource id.
+        assert_eq!(package_family("A_1.0_x86_en_p"), Some("A_p".to_owned()));
+        assert_eq!(package_family("A"), None);
+    }
+
+    #[test]
+    fn shell_commands_by_verb() {
+        let command = |verb| ShellCommand::from_verb(verb, true);
+        assert_eq!(command("Rename"), Some(ShellCommand::Rename));
+        assert_eq!(command("delete"), Some(ShellCommand::Delete));
+        assert_eq!(command("open"), Some(ShellCommand::Open));
+        // Files are opened by Windows, as are several folders.
+        assert_eq!(ShellCommand::from_verb("open", false), None);
+        // Other programs' commands often have no name.
+        assert_eq!(command(""), None);
+        assert_eq!(command("properties"), None);
     }
 }

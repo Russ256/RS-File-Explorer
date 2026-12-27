@@ -1,0 +1,464 @@
+//! "Show more options": Windows' whole right-click menu, in its older style, with what every
+//! program on the computer has added to it (shell extensions), as in Explorer.
+//!
+//! The menu loads the extensions of all those programs, which stay loaded, take up megabytes, and
+//! can crash or hang. So it is shown by a process of its own: the app itself, started with `ARG`.
+//! It is told what the menu is for on its input. On its output it writes when the menu opens and,
+//! as soon as that closes, what was picked. What the app has too, such as Rename, is left to the
+//! app, and the process runs the rest, for as long as that takes.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Ole::{OleFlushClipboard, OleInitialize};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetProcessId, TerminateProcess,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::{BOOL, GUID, HRESULT, w};
+
+use crate::com::{Com, from_wide, get, method, wide_path};
+use crate::dnd;
+use crate::fs_model::ShellCommand;
+use crate::new_menu;
+use crate::search;
+
+/// The argument that makes the app show this menu instead of opening a window.
+pub const ARG: &str = "--more-options";
+
+const IID_ICONTEXTMENU: GUID = GUID::from_u128(0x000214e4_0000_0000_c000_000000000046);
+const IID_ICONTEXTMENU2: GUID = GUID::from_u128(0x000214f4_0000_0000_c000_000000000046);
+/// It has the methods of the other two too.
+const IID_ICONTEXTMENU3: GUID = GUID::from_u128(0xbcfce0a0_ec17_11d0_8d10_00a0c90f2719);
+const IID_ISHELLFOLDER: GUID = GUID::from_u128(0x000214e6_0000_0000_c000_000000000046);
+
+/// The commands that the menu can use.
+const FIRST: u32 = 1;
+const LAST: u32 = 0x7FFF;
+
+/// How long the process stays after its last window has closed, for extensions that go on
+/// working without telling Windows, as they can in Explorer.
+const LINGER: Duration = Duration::from_secs(10);
+
+/// What the process writes. The second is followed by the verb of what the app is to do, or
+/// nothing, and the third by the path of something that was made and is to be named.
+const OPENED: &str = "opened";
+const PICKED: &str = "picked ";
+const MADE: &str = "made ";
+
+/// What the menu is for, and how it is to be.
+pub struct Request {
+    /// Where it opens, on the screen.
+    pub place: POINT,
+    /// The items or, if `background` is set, the folder whose empty space was clicked.
+    pub paths: Vec<PathBuf>,
+    pub background: bool,
+    /// Whether to have the commands that are only there with Shift held.
+    pub extended: bool,
+    pub can_rename: bool,
+    /// Whether it is for one folder, which the app opens itself.
+    pub opens_here: bool,
+}
+
+/// What the thread that reads the output posts, as the wParam of the window's message. Higher
+/// ones are for the commands of `ShellCommand::ALL`.
+const ENDED: usize = 0;
+const HAS_OPENED: usize = 1;
+const FIRST_COMMAND: usize = 2;
+
+/// Shows the menu and waits until something is picked or it closes. Returns what the app is to do.
+///
+/// `message` is posted to `owner` for this, and `made` with a pointer from `Box::into_raw` to the
+/// `PathBuf` of a new item, which can be after this has returned.
+pub fn track(owner: HWND, message: u32, made: u32, request: &Request) -> Option<ShellCommand> {
+    let (process, mut input, output) = search::start_process(&[ARG])?;
+    let id = unsafe { GetProcessId(process.as_raw_handle()) };
+    let flags = [
+        request.background,
+        request.extended,
+        request.can_rename,
+        request.opens_here,
+    ];
+    let flags = flags.map(|flag| if flag { "1" } else { "0" }).join(" ");
+    let POINT { x, y } = request.place;
+    let mut text = format!("{} {x} {y} {flags}\n", owner as usize);
+    for path in &request.paths {
+        text.push_str(&path.to_string_lossy());
+        text.push('\n');
+    }
+    unsafe {
+        // Its menu only works if its window can be the one in front.
+        AllowSetForegroundWindow(id);
+        SetCursor(LoadCursorW(null_mut(), IDC_APPSTARTING));
+    }
+    // It can have ended already, which the thread will see.
+    let _ = input.write_all(text.as_bytes());
+    drop(input);
+
+    let window = owner as usize;
+    std::thread::spawn(move || {
+        let post = |message, what: usize, more: isize| unsafe {
+            PostMessageW(window as HWND, message, what, more) != 0
+        };
+        for line in BufReader::new(output).lines() {
+            let Ok(line) = line else { break };
+            if line == OPENED {
+                post(message, HAS_OPENED, id as isize);
+            } else if let Some(number) = line.strip_prefix(PICKED) {
+                let number = number.parse().unwrap_or(ENDED);
+                post(message, number, id as isize);
+            } else if let Some(path) = line.strip_prefix(MADE) {
+                let path = Box::into_raw(Box::new(PathBuf::from(path)));
+                if !post(made, 0, path as isize) {
+                    drop(unsafe { Box::from_raw(path) });
+                }
+            }
+        }
+        post(message, ENDED, id as isize);
+    });
+
+    let mut has_opened = false;
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    loop {
+        unsafe {
+            if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
+                // The app is closing: leave that to the main loop.
+                PostQuitMessage(msg.wParam as i32);
+                return None;
+            }
+        }
+        if msg.hwnd == owner && msg.message == message {
+            // One from an earlier menu can still come.
+            if msg.lParam != id as isize {
+                continue;
+            }
+            match msg.wParam {
+                HAS_OPENED => has_opened = true,
+                what => {
+                    let command = what.checked_sub(FIRST_COMMAND);
+                    return command.and_then(|index| ShellCommand::ALL.get(index).copied());
+                }
+            }
+            continue;
+        }
+        // As with any menu, a click elsewhere only closes it, and the keys aren't for the app.
+        let is_input = matches!(
+            msg.message,
+            WM_MOUSEFIRST..=WM_MOUSELAST | WM_KEYFIRST..=WM_KEYLAST | WM_NCMOUSEMOVE..=WM_NCXBUTTONDBLCLK
+        );
+        if is_input {
+            let gives_up = match msg.message {
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => true,
+                WM_KEYDOWN => msg.wParam == VK_ESCAPE as usize,
+                _ => false,
+            };
+            if gives_up && !has_opened {
+                // An extension may never let it open.
+                unsafe { TerminateProcess(process.as_raw_handle(), 0) };
+                return None;
+            }
+            continue;
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+// ---- The process that shows the menu ----
+
+thread_local! {
+    /// The menu that is open, as an IContextMenu3 or, if it isn't one, an IContextMenu2.
+    static MENU: RefCell<(Option<Com>, Option<Com>)> = const { RefCell::new((None, None)) };
+}
+
+/// Writes a line for the app, which may have been closed.
+fn tell(what: &str, more: &str) {
+    let mut output = std::io::stdout();
+    let _ = writeln!(output, "{what}{more}");
+    let _ = output.flush();
+}
+
+/// The work of the process that is started for a menu.
+pub fn run() -> ! {
+    show();
+    unsafe {
+        // Whatever was copied has to outlive the process.
+        OleFlushClipboard();
+        // Not an ordinary exit, in which extensions would still run, and could hang.
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::exit(0)
+}
+
+fn show() -> Option<()> {
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).ok()?;
+    let mut lines = text.lines();
+    let mut numbers = lines.next()?.split(' ').map(|n| n.parse::<isize>());
+    let mut number = || numbers.next()?.ok();
+    let app = number()? as HWND;
+    let place = POINT {
+        x: number()? as i32,
+        y: number()? as i32,
+    };
+    let mut flag = || Some(number()? != 0);
+    let (background, extended, can_rename, opens_here) = (flag()?, flag()?, flag()?, flag()?);
+    let paths: Vec<PathBuf> = lines.map(PathBuf::from).collect();
+
+    unsafe {
+        OleInitialize(null());
+        // Extensions hold on to this while they are working, for the process not to end.
+        let references = Box::into_raw(Box::new(0));
+        let mut alive = null_mut();
+        if SHCreateThreadRef(references, &mut alive) >= 0 {
+            SHSetInstanceExplorer(alive);
+            SHSetThreadRef(alive);
+        }
+
+        let shell_menu = if background {
+            background_menu(paths.first()?)?
+        } else {
+            let items = dnd::shell_items(&paths)?;
+            dnd::bind(&items, &BHID_SFUIObject, &IID_ICONTEXTMENU)?
+        };
+        if background {
+            // For New on it, whose items are named in the app.
+            new_menu::set_site(&shell_menu, |path, edit| {
+                if edit {
+                    tell(MADE, &path.to_string_lossy());
+                }
+            });
+        }
+        let menu = CreatePopupMenu();
+        let mut flags = CMF_NORMAL;
+        if !background {
+            flags |= CMF_ITEMMENU;
+        }
+        if extended {
+            flags |= CMF_EXTENDEDVERBS;
+        }
+        if can_rename {
+            flags |= CMF_CANRENAME;
+        }
+        // IContextMenu::QueryContextMenu
+        let fill: unsafe extern "system" fn(*mut c_void, HMENU, u32, u32, u32, u32) -> HRESULT =
+            method(shell_menu.0, 3);
+        if fill(shell_menu.0, menu, 0, FIRST, LAST, flags) < 0 {
+            return None;
+        }
+        MENU.set((
+            shell_menu.query(&IID_ICONTEXTMENU3).ok(),
+            shell_menu.query(&IID_ICONTEXTMENU2).ok(),
+        ));
+
+        // Made only now: as the app owns it, the app can't be used while this doesn't answer.
+        let window = owner_window(app)?;
+        SetForegroundWindow(window);
+        tell(OPENED, "");
+        let how = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+        let picked = TrackPopupMenu(menu, how, place.x, place.y, 0, window, null()) as u32;
+        // Before what was picked can open a window.
+        SetForegroundWindow(app);
+        let command = picked.checked_sub(FIRST);
+        let for_app = command
+            .and_then(|command| ShellCommand::from_verb(&verb(&shell_menu, command), opens_here))
+            .and_then(|command| ShellCommand::ALL.iter().position(|&known| known == command));
+        let what = for_app.map_or(ENDED, |index| FIRST_COMMAND + index);
+        tell(PICKED, &what.to_string());
+        let command = command.filter(|_| for_app.is_none())?;
+
+        let folder = if background {
+            paths.first().cloned()
+        } else {
+            paths.first()?.parent().map(PathBuf::from)
+        };
+        let folder = folder.filter(|folder| !folder.as_os_str().is_empty());
+        let folder = folder.map(|folder| wide_path(&folder));
+        let mut info: CMINVOKECOMMANDINFOEX = std::mem::zeroed();
+        info.cbSize = size_of::<CMINVOKECOMMANDINFOEX>() as u32;
+        info.fMask = SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+        info.hwnd = window;
+        // A command's number, in place of its name.
+        info.lpVerb = command as usize as *const u8;
+        info.lpVerbW = command as usize as *const u16;
+        info.lpDirectoryW = folder.as_ref().map_or(null(), |folder| folder.as_ptr());
+        info.nShow = SW_SHOWNORMAL;
+        info.ptInvoke = place;
+        // IContextMenu::InvokeCommand
+        let invoke: unsafe extern "system" fn(
+            *mut c_void,
+            *const CMINVOKECOMMANDINFOEX,
+        ) -> HRESULT = method(shell_menu.0, 4);
+        let before = references.read_volatile();
+        invoke(shell_menu.0, &info);
+        finish(|| references.read_volatile() > before);
+    }
+    Some(())
+}
+
+/// The menu of the empty space in a folder.
+fn background_menu(folder: &Path) -> Option<Com> {
+    unsafe {
+        let pidl = ILCreateFromPathW(wide_path(folder).as_ptr());
+        if pidl.is_null() {
+            return None;
+        }
+        let folder =
+            get(|out| SHBindToObject(null_mut(), pidl, null_mut(), &IID_ISHELLFOLDER, out));
+        ILFree(pidl);
+        let folder = folder.ok()?;
+        // IShellFolder::CreateViewObject
+        let create: unsafe extern "system" fn(
+            *mut c_void,
+            HWND,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT = method(folder.0, 8);
+        get(|out| create(folder.0, null_mut(), &IID_ICONTEXTMENU, out)).ok()
+    }
+}
+
+/// Windows' own name for a command, or "" if it has none.
+unsafe fn verb(menu: &Com, command: u32) -> String {
+    let mut name = [0u16; 256];
+    // IContextMenu::GetCommandString
+    let get: unsafe extern "system" fn(
+        *mut c_void,
+        usize,
+        u32,
+        *mut u32,
+        *mut u16,
+        u32,
+    ) -> HRESULT = unsafe { method(menu.0, 5) };
+    let length = name.len() as u32 - 1;
+    let result = unsafe {
+        get(
+            menu.0,
+            command as usize,
+            GCS_VERBW,
+            null_mut(),
+            name.as_mut_ptr(),
+            length,
+        )
+    };
+    if result < 0 {
+        String::new()
+    } else {
+        from_wide(&name)
+    }
+}
+
+/// Handles messages until what was picked is done: nothing holds on to the process, and it has
+/// had no window for a while.
+unsafe fn finish(is_held: impl Fn() -> bool) {
+    let mut idle = Instant::now();
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    while idle.elapsed() < LINGER {
+        unsafe {
+            MsgWaitForMultipleObjects(0, null(), FALSE, 250, QS_ALLINPUT);
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let mut has_window = false;
+            EnumWindows(Some(find_own), &raw mut has_window as LPARAM);
+            if has_window || is_held() {
+                idle = Instant::now();
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn find_own(window: HWND, found: LPARAM) -> BOOL {
+    unsafe {
+        let mut process = 0;
+        GetWindowThreadProcessId(window, &mut process);
+        if process != GetCurrentProcessId() || IsWindowVisible(window) == 0 {
+            return TRUE;
+        }
+        *(found as *mut bool) = true;
+        FALSE
+    }
+}
+
+/// Makes the window that gets the menu's messages. It is never shown, but is the size of the
+/// app's and belongs to that, so that the windows of extensions open in front of it.
+unsafe fn owner_window(app: HWND) -> Option<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let mut class: WNDCLASSW = std::mem::zeroed();
+        class.lpfnWndProc = Some(window_proc);
+        class.hInstance = instance;
+        class.lpszClassName = w!("RsFileExplorerMoreOptions");
+        RegisterClassW(&class);
+        let mut place: RECT = std::mem::zeroed();
+        GetWindowRect(app, &mut place);
+        let window = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class.lpszClassName,
+            w!(""),
+            WS_POPUP,
+            place.left,
+            place.top,
+            place.right - place.left,
+            place.bottom - place.top,
+            app,
+            null_mut(),
+            instance,
+            null(),
+        );
+        (!window.is_null()).then_some(window)
+    }
+}
+
+/// Passes on what the menu sends its window: extensions fill their submenus and draw their items.
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if matches!(
+        msg,
+        WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
+    ) {
+        // Not borrowed during the call, which can lead back here.
+        let (third, second) = MENU.with_borrow(|(third, second)| {
+            let pointer = |menu: &Option<Com>| menu.as_ref().map(|menu| menu.0);
+            (pointer(third), pointer(second))
+        });
+        if let Some(menu) = third {
+            // IContextMenu3::HandleMenuMsg2
+            let handle: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                WPARAM,
+                LPARAM,
+                *mut LRESULT,
+            ) -> HRESULT = unsafe { method(menu, 7) };
+            let mut result = 0;
+            if unsafe { handle(menu, msg, wparam, lparam, &mut result) } == S_OK {
+                return result;
+            }
+        } else if let Some(menu) = second {
+            // IContextMenu2::HandleMenuMsg
+            let handle: unsafe extern "system" fn(*mut c_void, u32, WPARAM, LPARAM) -> HRESULT =
+                unsafe { method(menu, 6) };
+            if unsafe { handle(menu, msg, wparam, lparam) } == S_OK {
+                return if msg == WM_INITMENUPOPUP { 0 } else { 1 };
+            }
+        }
+    }
+    unsafe { DefWindowProcW(window, msg, wparam, lparam) }
+}

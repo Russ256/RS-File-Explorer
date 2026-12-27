@@ -64,12 +64,7 @@ impl NewMenu {
             if !ready {
                 return None;
             }
-            let with_site = extension.query(&IID_IOBJECTWITHSITE).ok()?;
-            let site = Com(Site::create(made).cast());
-            // IObjectWithSite::SetSite, which takes its own reference.
-            let set_site: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT =
-                method(with_site.0, 3);
-            set_site(with_site.0, site.0);
+            set_site(&extension, made)?;
             Some(NewMenu {
                 extension,
                 submenu: Cell::new(null_mut()),
@@ -144,6 +139,19 @@ impl NewMenu {
             invoke(self.extension.0, &info);
         }
     }
+}
+
+/// Has the New menu, or a menu that it is on, tell of what it makes. None if it can't.
+pub fn set_site(menu: &Com, made: NewItemHandler) -> Option<()> {
+    let with_site = menu.query(&IID_IOBJECTWITHSITE).ok()?;
+    let site = Com(Site::create(made).cast());
+    unsafe {
+        // IObjectWithSite::SetSite, which takes its own reference.
+        let set_site: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT =
+            method(with_site.0, 3);
+        set_site(with_site.0, site.0);
+    }
+    Some(())
 }
 
 /// What the extension takes for the window that it is in: an IServiceProvider, which gives it

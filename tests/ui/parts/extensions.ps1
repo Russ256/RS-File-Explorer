@@ -1,0 +1,147 @@
+# The items of other programs on the right-click menu, and Show more options. An app package is
+# installed for the first, and commands are put in the registry for the second.
+$package = Join-Path ([System.IO.Path]::GetTempPath()) 'rsfe-extension'
+$ran = "$package\ran.txt"
+$classes = 'HKCU\Software\Classes'
+$oldCommands = "$classes\*\shell\RsfeTest", "$classes\Directory\Background\shell\RsfeTest"
+$developer = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+function Get-Picked { Get-Content -Raw "$package\picked.txt" -ErrorAction SilentlyContinue }
+function Get-Ran { "$(Get-Content -Raw $ran -ErrorAction SilentlyContinue)".Trim() }
+# The menu with all the options is of another process, and has none of the app's own items.
+function Wait-OldMenu {
+    Check 'Show more options opens' { (Find-MenuItem 'Old test command') -and -not (Get-MenuButtons) }
+    Write-Host "      $([Native]::MenuItems().Name -join ', ')"
+}
+function Test-Closed { -not [Native]::MenuItems() }
+# How many processes the app has started that are still running.
+function Get-Started {
+    @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id)" |
+        Where-Object CommandLine -like '*--more-options*').Count
+}
+try {
+    New-Item -ItemType Directory -Force $package | Out-Null
+    Copy-Item "$PSScriptRoot\..\extension\AppxManifest.xml" $package
+    $logo = New-Object System.Drawing.Bitmap 150, 150
+    $canvas = [System.Drawing.Graphics]::FromImage($logo)
+    $canvas.Clear([System.Drawing.Color]::SeaGreen)
+    $canvas.Dispose()
+    $logo.Save("$package\logo.png")
+    Add-Type -Path "$PSScriptRoot\..\extension\Extension.cs" -ReferencedAssemblies System.Windows.Forms `
+        -OutputAssembly "$package\Extension.exe" -OutputType WindowsApplication
+    # Lets a package be installed that isn't signed.
+    reg.exe add $developer /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f | Out-Null
+    Add-AppxPackage -Register "$package\AppxManifest.xml"
+    foreach ($key in $oldCommands) {
+        $what = if ($key -like '*Background*') { '%V' } else { '%1' }
+        reg.exe add $key /ve /d 'Old test command' /f | Out-Null
+        reg.exe add "$key\command" /ve /d "cmd.exe /c echo $what> `"$ran`"" /f | Out-Null
+    }
+
+    # On the menu itself.
+    Click-Item 'one.txt' -Right
+    Check 'the command of an app is on the menu' { Find-MenuItem 'Test command' }
+    Check 'the older kind is not' { -not (Find-MenuItem 'Old test command') }
+    Check 'Show more options is last, but for the buttons' {
+        $names = @([Native]::MenuItems().Name | Where-Object { $_ -and $_[0] -ne [char] 0xA0 })
+        $names[-1] -eq 'Show more options'
+    }
+    Check-MenuSpacing 'a file with an extension'
+    Click-Menu 'Test command'
+    Check 'the command is run for the file' { (Get-Picked) -eq "Test command: $folder\one.txt" }
+    Click-Item 'picture.png' -Right
+    Check 'a command that hides itself for a file is not there' {
+        (Find-MenuItem 'Show more options') -and -not (Find-MenuItem 'Test command')
+    }
+    Send-Keys '{ESC}'
+    Click-Item 'Alpha' -Right
+    Click-Menu 'Test Extension'
+    Check 'several commands are on a submenu with the name of the app' { Find-MenuItem 'Test submenu' }
+    Click-Menu 'Test submenu'
+    Check 'which can have submenus' { Find-MenuItem 'Second' }
+    Save-Screen '17-extension-submenus'
+    Click-Menu 'Second'
+    Check 'a command on a submenu is run for the folder' { (Get-Picked) -eq "Second: $folder\Alpha" }
+    $x, $y = [Native]::EmptySpace($app.MainWindowHandle)
+    Click-At $x $y -Right
+    Click-Menu 'Test command'
+    Check 'a command is run for the folder being shown' { (Get-Picked) -eq "Test command: $folder" }
+
+    # Show more options.
+    Click-Item 'one.txt' -Right
+    Click-Menu 'Show more options'
+    Wait-OldMenu
+    Save-Screen '17-more-options-file'
+    Click-Menu 'Old test command'
+    Check 'an older command is run for the file' { (Get-Ran) -eq "$folder\one.txt" }
+    Check 'the app is in front again' { [Native]::GetForegroundWindow() -eq $app.MainWindowHandle }
+    Click-Item 'one.txt' -Right
+    Click-Menu 'Show more options'
+    Wait-OldMenu
+    Click-Menu 'Rename'
+    Wait-Naming
+    Send-Keys 'renamed{ENTER}'
+    Check 'Rename there names it in the app' { (Find-Item 'renamed.txt') -and (Test-Path "$folder\renamed.txt") }
+    Undo-Last
+    Check 'and can be undone' { Find-Item 'one.txt' }
+    Click-Item 'Alpha'
+    Send-Keys '+{F10}'
+    Check 'Shift+F10 opens all the options' { (Find-MenuItem 'Properties') -and -not (Get-MenuButtons) }
+    Save-Screen '17-more-options-folder'
+    Click-Menu 'Open'
+    Check 'Open there opens a folder in the window' { $app.Refresh(); $app.MainWindowTitle -like 'Alpha - *' }
+    Send-Keys '%{LEFT}'
+    Check 'back in the folder' { Find-Item 'one.txt' }
+    Click-At $x $y -Right
+    Click-Menu 'Show more options'
+    Wait-OldMenu
+    Save-Screen '17-more-options-background'
+    Click-Menu 'Old test command'
+    Check 'an older command is run for the folder being shown' { (Get-Ran) -eq $folder }
+    Click-At $x $y -Right
+    Click-Menu 'Show more options'
+    Wait-OldMenu
+    Click-Menu 'New'
+    Click-Menu 'Folder'
+    Wait-Naming
+    Send-Keys 'Made there{ENTER}'
+    Check 'New there lets it be named' { (Find-Item 'Made there') -and (Test-Path "$folder\Made there") }
+    Undo-Last
+    Wait-For { Find-Item 'New folder' } | Out-Null
+    Undo-Last
+    Check 'and New can be undone' { -not (Find-Item 'New folder') -and -not (Test-Path "$folder\New folder") }
+    Click-Item 'one.txt' -Right
+    Click-Menu 'Show more options'
+    Wait-OldMenu
+    Send-Keys '{ESC}'
+    Check 'Escape closes it' { Test-Closed }
+    Click-Item 'one.txt' -Right
+    Click-Menu 'Show more options'
+    Wait-OldMenu
+    Click-Item 'two.txt'
+    Check 'a click elsewhere closes it' { Test-Closed }
+    Click-Item 'two.txt' -Right
+    Click-Menu 'Show more options'
+    Wait-OldMenu
+    Click-Menu 'Properties'
+    Check 'Properties there opens' {
+        $root = [System.Windows.Automation.AutomationElement]::RootElement
+        $named = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::NameProperty, 'two.txt Properties')
+        $script:dialog = $root.FindFirst('Children', $named)
+        if (-not $script:dialog) { $script:dialog = $root.FindFirst('Descendants', $named) }
+        $script:dialog
+    }
+    Save-Screen '17-more-options-properties'
+    Send-Keys '{ESC}'
+    Focus-App
+    Click-Item 'one.txt'
+    Check 'and the app can be used after it' { Find-Item 'one.txt' }
+    if (-not (Wait-For { (Get-Started) -eq 0 } 25)) { Write-Host "      $(Get-Started) left" }
+    Check 'the processes that showed the menus have ended' { (Get-Started) -eq 0 }
+} finally {
+    Get-AppxPackage RsfeTestExtension | Remove-AppxPackage
+    Get-Process Extension -ErrorAction SilentlyContinue | Stop-Process -Force
+    foreach ($key in $oldCommands) { reg.exe delete $key /f | Out-Null }
+    reg.exe delete $developer /v AllowDevelopmentWithoutDevLicense /f | Out-Null
+    Remove-Item -Recurse -Force $package -ErrorAction SilentlyContinue
+}

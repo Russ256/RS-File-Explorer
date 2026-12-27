@@ -33,6 +33,11 @@ it with Left and Right and press Enter.
 The items of the right-click menus have icons and, on their right, the keys that do the same.
 The icon of Open is that of the app that will open the file. Every menu has the same spacing.
 
+Other programs can add to the menu, as in Windows 11's Explorer. The commands of apps made for
+Windows 11's menu are on it, near the end; an app with several has them on a submenu under its
+name. Show more options, the last item, opens Windows' whole older menu with everything that is
+installed (shell extensions).
+
 The window fits itself to the scaling of the monitor it is on, and does so again when it is
 moved to another or the scaling is changed. A new window is never larger than the screen.
 
@@ -94,6 +99,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Rename | F2, the Rename button on the right-click menu, or click the name of a selected item; type the new name and press Enter (Esc cancels) |
 | Undo | Ctrl+Z, or Undo in the right-click menu or under ⋯ on the toolbar: reverses the last delete, copy, move, rename or new item, one at a time |
 | Redo | Ctrl+Y, or Redo under ⋯ on the toolbar: does again what was last undone, one at a time, until something new is done |
+| Use other programs' commands | Right-click an item, or empty space on the right for the folder being shown. Those of apps made for Windows 11's menu are under Properties. For all the others, pick Show more options, press Shift+F10, or hold Shift while right-clicking: with Shift, it also has the commands that Windows usually leaves out. On that menu, Open, Cut, Copy, Paste, Rename, Delete and Undo do the same as elsewhere in the app, and can be undone in the same way. The extensions run outside the app, so they take up none of its memory, and one that crashes doesn't take the app with it |
 | See Properties | Right-click a file, folder or drive and pick Properties (or press Alt+Enter). Properties is also under ⋯ on the toolbar |
 | Clean up or optimize a drive | Select it under This PC, or go to it and select nothing, then click ⋯ on the toolbar and pick Cleanup or Optimize. They open Windows' own Disk Cleanup, for that drive, and Optimize Drives, which lists them all. Network drives and discs have neither, and USB sticks and cards only Optimize |
 | Go back / forward | The ← and → buttons, Alt+Left / Alt+Right, or the mouse's back and forward buttons |

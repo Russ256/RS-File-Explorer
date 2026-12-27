@@ -50,14 +50,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, PCWSTR, w};
 
 use crate::archive;
+use crate::classic_menu;
 use crate::cloud::{self, Cloud, Keep, Statuses, WM_CLOUD_STATUS};
 use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
 use crate::dnd::{self, DropEvent};
+use crate::extensions::Extensions;
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
     self, CloudStatus, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group,
-    GroupColumns, GroupRun, Grouping, History, PinChoice, QuickChange, SEARCH_FILTERS, View,
-    Widths,
+    GroupColumns, GroupRun, Grouping, History, MenuItemKind, PinChoice, QuickChange,
+    SEARCH_FILTERS, ShellCommand, View, Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -275,6 +277,10 @@ const WM_NEW_ITEM: u32 = WM_APP + 14;
 /// Posted by the thread of `App::keep_on_device` if it failed. (The numbers up to it are in
 /// options.rs and cloud.rs.)
 const WM_KEEP_FAILED: u32 = WM_APP + 18;
+/// What happens to "Show more options" (see `classic_menu::track`), and that something was made
+/// from the New menu on it.
+const WM_CLASSIC_MENU: u32 = WM_APP + 19;
+const WM_CLASSIC_MADE: u32 = WM_APP + 20;
 
 // The right-click menu's commands. "Open with" has its own, from 1000 up, and New from 2000.
 const MENU_OPEN: i32 = 1;
@@ -293,6 +299,7 @@ const MENU_LOCATION: i32 = 13;
 const MENU_RUN_AS_ADMIN: i32 = 14;
 const MENU_ALWAYS_KEEP: i32 = 15;
 const MENU_FREE_UP: i32 = 16;
+const MENU_MORE: i32 = 18;
 /// The row of buttons, which gives the command of the one picked instead.
 const MENU_ROW: i32 = 17;
 /// The space above and below the icons of menus, which sets their items apart.
@@ -732,6 +739,8 @@ struct App {
     open_with: RefCell<Option<Rc<OpenWith>>>,
     /// The New menu, while it or the right-click menu is open: it is sent the menu's messages.
     new_menu: RefCell<Option<Rc<NewMenu>>>,
+    /// Whether "Show more options" is open, which is a menu of another process.
+    classic_menu_open: Cell<bool>,
     /// The pictures that `space_menu` made for the menu that was open last.
     menu_pictures: RefCell<Vec<HBITMAP>>,
     /// What was last made from it, until the window shows it, and whether to ask for its name.
@@ -8201,6 +8210,18 @@ impl App {
             let highlight = TVGN_DROPHILITE as usize;
             send(self.tree, TVM_SELECTITEM, highlight, tree_row);
         }
+        let end_highlight = || {
+            if control == self.tree {
+                send(self.tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
+            }
+        };
+        // As in Explorer, Shift goes straight to all the options.
+        if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 && !is_home && !is_linux {
+            self.show_more_options(target, pt, true);
+            end_highlight();
+            return;
+        }
+        let extensions = self.extensions_for(target);
         let pin_choice = self.pin_choice(target);
         let cloud_items = self.cloud_items(target);
         let attributes: Vec<u32> = cloud_items.iter().map(|&(_, a)| a).collect();
@@ -8309,6 +8330,16 @@ impl App {
                 let picture = glyph(w!("\u{E90F}"));
                 menu_icons.append(menu, MENU_PROPERTIES, text, picture, !is_linux);
             }
+            if !is_home && !is_linux {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                if let Some(extensions) = &extensions
+                    && extensions.add_to(menu)
+                {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                }
+                let text = w!("&Show more options\tShift+F10");
+                menu_icons.append(menu, MENU_MORE, text, glyph(w!("\u{E712}")), true);
+            }
             let fonts = self.fonts.get();
             let style = menu_row::Style {
                 scale: self.scale.get(),
@@ -8329,24 +8360,21 @@ impl App {
                 new_menu.run(self.main, command.max(0) as usize);
             }
             self.new_menu.take();
+            if let Some(extensions) = &extensions {
+                extensions.run(command);
+            }
             DestroyMenu(menu);
             command
         };
-        if control == self.tree {
-            send(self.tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
+        if command == MENU_MORE {
+            self.show_more_options(target, pt, false);
         }
+        end_highlight();
 
         match (command, target) {
-            (MENU_OPEN, Target::Tree(item)) if !self.is_under_line(item) => {
-                self.go_in_panel(&self.item_path(item))
-            }
-            (MENU_OPEN, Target::Tree(item)) => self.select_tree_item(item),
-            (MENU_OPEN, Target::Item(index)) => self.activate(index),
+            (MENU_OPEN, _) => self.open_target(target),
             (MENU_RUN_AS_ADMIN, _) => self.run_as_admin(target),
             (MENU_LOCATION, Target::Item(index)) => self.open_location(index),
-            (MENU_OPEN, Target::Quick(index)) => self.open_quick_link(index),
-            (MENU_OPEN, Target::Cloud(index)) => self.open_cloud(index),
-            (MENU_OPEN, Target::Home) => self.go_home(),
             (MENU_PIN, _) => {
                 if let Some(choice) = pin_choice {
                     self.change_pins(choice);
@@ -8366,12 +8394,120 @@ impl App {
             (MENU_COPY, _) => self.copy(target, false),
             (MENU_RENAME, _) => self.start_rename(target),
             (MENU_COPY_PATH, _) => self.copy_as_path(target),
-            (MENU_PASTE, _) => {
-                if let Some(folder) = self.paste_destination(target) {
-                    self.paste(&folder);
+            (MENU_PASTE, _) => self.paste_into(target),
+            _ => {}
+        }
+    }
+
+    /// Open on the right-click menu.
+    fn open_target(&self, target: Target) {
+        match target {
+            Target::Tree(item) if !self.is_under_line(item) => {
+                self.go_in_panel(&self.item_path(item))
+            }
+            Target::Tree(item) => self.select_tree_item(item),
+            Target::Item(index) => self.activate(index),
+            Target::Quick(index) => self.open_quick_link(index),
+            Target::Cloud(index) => self.open_cloud(index),
+            Target::Home => self.go_home(),
+            Target::CurrentFolder => {}
+        }
+    }
+
+    fn paste_into(&self, target: Target) {
+        if let Some(folder) = self.paste_destination(target) {
+            self.paste(&folder);
+        }
+    }
+
+    /// What other programs have for the right-click menu of a target, which they are asked for
+    /// while the rest of the menu is made.
+    fn extensions_for(&self, target: Target) -> Option<Extensions> {
+        let kind = |path: &Path, is_folder: bool| {
+            let path = path.to_string_lossy();
+            if fs_model::is_drive_root(&path) {
+                MenuItemKind::Drive
+            } else if is_folder {
+                MenuItemKind::Folder
+            } else {
+                let name = path.rsplit('\\').next().unwrap_or_default();
+                MenuItemKind::File(fs_model::dotted_extension(name).to_string())
+            }
+        };
+        let mut paths = Vec::new();
+        // Each kind once, as thousands of items can be selected.
+        let mut kinds = Vec::new();
+        match target {
+            // They couldn't do anything with what is in a ZIP file.
+            Target::Item(_) if self.archived_selected() => return None,
+            Target::Item(_) => {
+                for (path, is_folder) in self.selected_list_items() {
+                    let kind = kind(&path, is_folder);
+                    if !kinds.contains(&kind) {
+                        kinds.push(kind);
+                    }
+                    paths.push(path);
                 }
             }
-            _ => {}
+            Target::CurrentFolder => {
+                paths.push(self.target_path(target)?);
+                kinds.push(MenuItemKind::Background);
+            }
+            _ => {
+                let path = self.target_path(target)?;
+                kinds.push(kind(&path, true));
+                paths.push(path);
+            }
+        }
+        (!paths.is_empty()).then(|| Extensions::ask(paths, kinds, self.icon_size()))
+    }
+
+    /// "Show more options": Windows' whole menu for a target, with everything that other programs
+    /// have added to it. `extended` is for also having what is only there with Shift held.
+    fn show_more_options(&self, target: Target, place: POINT, extended: bool) {
+        // The empty space of This PC has the menu of This PC itself, as it does here.
+        let is_this_pc = self.is_this_pc(target);
+        let paths = match target {
+            _ if is_this_pc => vec![PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")],
+            Target::Item(_) => self.selected_list_paths(),
+            _ => self.target_path(target).into_iter().collect(),
+        };
+        if paths.is_empty() || self.classic_menu_open.get() {
+            return;
+        }
+        let background = matches!(target, Target::CurrentFolder) && !is_this_pc;
+        let request = classic_menu::Request {
+            place,
+            background,
+            extended,
+            can_rename: self.can_delete(target),
+            opens_here: !background && paths.len() == 1 && self.folder_of(target).is_some(),
+            paths,
+        };
+        let focus = unsafe { GetFocus() };
+        self.classic_menu_open.set(true);
+        let command = classic_menu::track(self.main, WM_CLASSIC_MENU, WM_CLASSIC_MADE, &request);
+        self.classic_menu_open.set(false);
+        unsafe {
+            // Being activated again put it on the tree. If a program's window is in front, that
+            // is to keep it.
+            if GetForegroundWindow() == self.main {
+                SetFocus(focus);
+            } else {
+                SendMessageW(self.main, WM_NCACTIVATE, 0, 0);
+            }
+        }
+        match command {
+            Some(ShellCommand::Open) => self.open_target(target),
+            Some(ShellCommand::NewWindow) => self.open_in_new_window(target),
+            Some(ShellCommand::Cut) => self.copy(target, true),
+            Some(ShellCommand::Copy) => self.copy(target, false),
+            Some(ShellCommand::CopyPath) => self.copy_as_path(target),
+            Some(ShellCommand::Paste) => self.paste_into(target),
+            Some(ShellCommand::Rename) => self.start_rename(target),
+            Some(ShellCommand::Delete) => self.delete(target),
+            Some(ShellCommand::Undo) => self.undo(),
+            None => {}
         }
     }
 
@@ -9369,6 +9505,15 @@ impl App {
                 }
             }
             WM_NEW_ITEM => self.show_new_item(),
+            WM_CLASSIC_MADE => {
+                let path = unsafe { Box::from_raw(lparam as *mut PathBuf) };
+                *self.new_item.borrow_mut() = Some((*path, true));
+                self.show_new_item();
+            }
+            // A window doesn't look inactive while one of its menus is open.
+            WM_NCACTIVATE if wparam == 0 && self.classic_menu_open.get() => {
+                return Some(unsafe { DefWindowProcW(hwnd, msg, 1, lparam) });
+            }
             WM_OPTIONS_PICKED => {
                 if let Some(saved) = options::save_searching(wparam as isize, lparam) {
                     if !saved {
@@ -11307,6 +11452,7 @@ pub fn run() {
             dragged_out: RefCell::new(Vec::new()),
             open_with: RefCell::new(None),
             new_menu: RefCell::new(None),
+            classic_menu_open: Cell::new(false),
             menu_pictures: RefCell::new(Vec::new()),
             new_item: RefCell::new(None),
             watches: Cell::new([0; 2]),

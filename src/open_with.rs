@@ -432,7 +432,7 @@ fn app_icon(app: &Com, size: i32) -> Option<HBITMAP> {
 }
 
 /// The icon of anything the shell has a name for. The caller deletes it.
-fn icon_of(name: &str, size: i32, how: SIIGBF) -> Option<HBITMAP> {
+pub fn icon_of(name: &str, size: i32, how: SIIGBF) -> Option<HBITMAP> {
     unsafe {
         let name = wide(name);
         let item = get(|out| {
