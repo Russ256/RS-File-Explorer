@@ -177,3 +177,33 @@ Check 'a setting changed along with sharing changes in Explorer' {
 Set-Setting 'Hidden' 1
 Set-Setting 'IconsOnly' 0
 Check 'and Explorer changes the app again' { Find-Item 'hidden.txt' }
+
+# The sizes of pictures when the screen is scaled. Explorer's extra large ones stay the same.
+New-Item -ItemType Directory "$folder\Scaled" | Out-Null
+Copy-Item "$folder\picture.png" "$folder\Scaled"
+Send-Keys '^l'
+Send-Keys "$folder\Scaled{ENTER}"
+Check 'a folder with only a picture opens' { (Find-Item 'picture.png') -and -not (Find-Item 'one.txt') }
+$awareness = [Native]::SetThreadDpiAwarenessContext([IntPtr](-4))
+try {
+    Send-Keys '^+1'
+    Check 'extra large icons are 256 pixels' { ($script:wide = Get-PictureWidth) -eq 256 }
+    Write-Host "      $script:wide"
+    Check 'the screen can be scaled to 125%' { [Native]::ScaleScreen(1) }
+    Send-Keys '^+2'
+    Check 'large icons grow with the scaling' { ($script:wide = Get-PictureWidth) -eq 120 }
+    Write-Host "      $script:wide"
+    Send-Keys '^+1'
+    Check 'extra large icons stay as big as in File Explorer' { ($script:wide = Get-PictureWidth) -eq 256 }
+    Write-Host "      $script:wide"
+    Save-Screen '17-extra-large-scaled'
+} finally {
+    [Native]::ScaleScreen(0) | Out-Null
+    [Native]::SetThreadDpiAwarenessContext($awareness) | Out-Null
+}
+Send-Keys '^+2'
+Check 'large icons are smaller again without the scaling' { (Get-PictureWidth) -eq 96 }
+Send-Keys '^+6'
+Send-Keys '%{UP}'
+Check 'the test folder is shown again' { Find-Item 'one.txt' }
+Remove-Item -Recurse "$folder\Scaled"

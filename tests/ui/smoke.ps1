@@ -8,7 +8,7 @@ param(
     [switch] $LogShots,
     # Which of the files in the parts folder to run, separated by commas. Each starts and ends with the
     # app showing the test folder, except home, which is last, so any of them can be left out.
-    [string] $Parts = 'files,shortcuts,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
+    [string] $Parts = 'files,shortcuts,replace,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -133,6 +133,36 @@ public static class Native {
         SetParameter(0x1003 /* SPI_SETMENUANIMATION */, 0, (IntPtr)(on ? 1 : 0), 0);
         if (on) SetParameter(0x1013 /* SPI_SETMENUFADE */, 0, (IntPtr)1, 0);
         return before != 0;
+    }
+
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint which, out uint paths, out uint modes);
+    [DllImport("user32.dll")]
+    static extern int QueryDisplayConfig(uint which, ref uint paths, byte[] path, ref uint modes, byte[] mode, IntPtr topology);
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(byte[] request);
+    [DllImport("user32.dll")] static extern int DisplayConfigSetDeviceInfo(byte[] request);
+    // -4 has this thread see real pixels whatever the scaling. Returns what it had before.
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+    // Sets the scaling of the screen as the Settings app does, through requests that aren't
+    // documented: 0 is 100%, 1 is 125% and so on. Returns whether Windows took it.
+    public static bool ScaleScreen(int step) {
+        uint paths, modes;
+        if (GetDisplayConfigBufferSizes(2 /* QDC_ONLY_ACTIVE_PATHS */, out paths, out modes) != 0) return false;
+        byte[] path = new byte[72 * paths], mode = new byte[64 * modes];
+        if (QueryDisplayConfig(2, ref paths, path, ref modes, mode, IntPtr.Zero) != 0) return false;
+        // The steps are counted from the scaling that Windows recommends.
+        byte[] get = ScaleRequest(-3, 32, path);
+        if (DisplayConfigGetDeviceInfo(get) != 0) return false;
+        byte[] set = ScaleRequest(-4, 24, path);
+        BitConverter.GetBytes(step + BitConverter.ToInt32(get, 20)).CopyTo(set, 20);
+        return DisplayConfigSetDeviceInfo(set) == 0;
+    }
+    static byte[] ScaleRequest(int type, int size, byte[] path) {
+        byte[] request = new byte[size];
+        BitConverter.GetBytes(type).CopyTo(request, 0);
+        BitConverter.GetBytes(size).CopyTo(request, 4);
+        Array.Copy(path, 0, request, 8, 12); // the graphics card and the screen
+        return request;
     }
 
     // Whether a name is being typed in the list.
@@ -595,6 +625,8 @@ public static class Native {
     }
 
     // The names of the items in the branch of an item in the navigation pane, but not in theirs.
+    // Looks under This PC only: Windows adds a link with the same name to Quick access for a folder
+    // that is used often, and that has no branch.
     public static string[] Branch(IntPtr main, string name) {
         IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
         IAccessible all = Accessible(tree);
@@ -905,10 +937,14 @@ function Wait-Search {
     }
 }
 
-# Drags one item in the list onto another, with the rest of what is selected. $keys are held when
-# it is dropped, such as 0x12 for Alt.
-function Drag-Item([string] $name, [string] $onto, [string] $shot, [switch] $Right, [byte[]] $keys = @()) {
-    $to = Find-Item $onto
+# Drags one item in the list onto another, or with $InTree onto one in the navigation pane, with the
+# rest of what is selected. $keys are held when it is dropped, such as 0x12 for Alt.
+function Drag-Item([string] $name, [string] $onto, [string] $shot = '13-dragging', [switch] $InTree, [switch] $Right, [byte[]] $keys = @()) {
+    if ($InTree) {
+        [Native]::ShowRow($app.MainWindowHandle, $onto)
+        Wait-Quiet
+    }
+    $to = if ($InTree) { Find-InTree $onto } else { Find-Item $onto }
     Drag-ItemTo $name ($to.Left + 40) ($to.Top + $to.Height / 2) $shot -Right:$Right -keys $keys
 }
 
@@ -1166,6 +1202,23 @@ function Test-Thumbnail {
     $canvas.CopyFromScreen($item.Left + $item.Width / 2, $item.Top + 50, 0, 0, $dot.Size)
     $color = $dot.GetPixel(0, 0)
     $color.R -gt 200 -and $color.G -lt 120 -and $color.B -lt 60
+}
+
+# How many pixels wide the test picture is where it is shown.
+function Get-PictureWidth {
+    $item = Find-Item 'picture.png'
+    if (-not $item) { return 0 }
+    $row = New-Object System.Drawing.Bitmap $item.Width, 1
+    $canvas = [System.Drawing.Graphics]::FromImage($row)
+    # Above the middle, as the name is at the bottom.
+    $canvas.CopyFromScreen($item.Left, [int]($item.Top + $item.Height * 0.4), 0, 0, $row.Size)
+    $orange = 0..($row.Width - 1) | Where-Object {
+        $color = $row.GetPixel($_, 0)
+        $color.R -gt 200 -and $color.G -lt 120 -and $color.B -lt 60
+    }
+    $canvas.Dispose()
+    $row.Dispose()
+    @($orange).Count
 }
 
 # The names shown in the File Explorer window that is open.
