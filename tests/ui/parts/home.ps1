@@ -124,19 +124,19 @@ Check 'and is still on the disk' { Test-Path "$folder\one.txt" }
 Wait-Quiet 250
 Save-Screen '24-home-other-favourite'
 
-foreach ($what in 'Recent', 'Favourites', 'Quick access') {
-    $x, $y = [Native]::HomeHeading($app.MainWindowHandle, $what)
+foreach ($section in 'Recent', 'Favourites', 'Quick access') {
+    $x, $y = [Native]::HomeHeading($app.MainWindowHandle, $section)
     Click-At $x $y
-    Check "a click on $what closes it" {
-        switch ($what) {
+    Check "a click on $section closes it" {
+        switch ($section) {
             'Recent' { -not [Native]::HasList($app.MainWindowHandle) }
             'Favourites' { -not [Native]::HasFavourites($app.MainWindowHandle) }
             default { -not [Native]::Tiles($app.MainWindowHandle) }
         }
     }
-    Save-Screen "20-home-without-$($what -replace '\W+', '-')"
+    Save-Screen "20-home-without-$($section -replace '\W+', '-')"
     Click-At $x $y
-    Check "and another opens $what" {
+    Check "and another opens $section" {
         [Native]::HasList($app.MainWindowHandle) -and [Native]::Tiles($app.MainWindowHandle) -and (Get-Favourites)
     }
 }

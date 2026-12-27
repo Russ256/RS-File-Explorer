@@ -4719,6 +4719,17 @@ impl App {
             PinChoice::Pin(items) => (items, quick::pin),
             PinChoice::Unpin(items) => (items, quick::unpin),
         };
+        let mut all_done = true;
+        for path in items {
+            all_done &= change(self.main, pins, &path);
+        }
+        self.read_quick_links();
+        if !all_done {
+            self.say_pin_failed(pins);
+        }
+    }
+
+    fn say_pin_failed(&self, pins: Pins) {
         let (title, failed) = match pins {
             Pins::Folders => (
                 w!("Quick access"),
@@ -4729,14 +4740,7 @@ impl App {
                 w!("Windows couldn't change this for every file."),
             ),
         };
-        let mut all_done = true;
-        for path in items {
-            all_done &= change(self.main, pins, &path);
-        }
-        self.read_quick_links();
-        if !all_done {
-            unsafe { MessageBoxW(self.main, failed, title, MB_OK | MB_ICONERROR) };
-        }
+        unsafe { MessageBoxW(self.main, failed, title, MB_OK | MB_ICONERROR) };
     }
 
     // ---- Home ----
@@ -7557,9 +7561,12 @@ impl App {
         }
         if was_favourite {
             // Windows has favourites by their names, and would lose this one.
-            quick::unpin(self.main, Pins::Favourites, from);
-            quick::pin(self.main, Pins::Favourites, to);
+            let pins = Pins::Favourites;
+            let done = quick::unpin(self.main, pins, from) & quick::pin(self.main, pins, to);
             self.read_quick_links();
+            if !done {
+                self.say_pin_failed(pins);
+            }
         }
         let current = self.current.borrow().clone();
         let moved = fs_model::moved_path(&current, from, to);
