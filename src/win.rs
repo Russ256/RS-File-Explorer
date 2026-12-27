@@ -2642,8 +2642,8 @@ impl App {
             self.looking.take();
             let seen = self.neighbours_seen.take();
             if news.complete {
-                let mut neighbours = self.neighbours.borrow_mut();
-                neighbours.retain(|neighbour| seen.contains(&neighbour.path));
+                let asked = !self.looking_again.get();
+                fs_model::forget_missing(&mut self.neighbours.borrow_mut(), &seen, asked);
             }
         }
         let done = news.done;

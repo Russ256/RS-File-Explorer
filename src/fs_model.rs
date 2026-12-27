@@ -2533,6 +2533,20 @@ pub struct Neighbour {
     pub id_list: String,
     /// The address of a device's own web page, as the device gives it.
     pub page: String,
+    /// How many times in a row it wasn't found.
+    pub missed: u32,
+}
+
+/// Takes out what isn't in Network any more, after it was looked through and `seen` was found there.
+/// Windows sometimes misses one that is there, so without the user asking, as `asked` says, it has to
+/// be missed three times in a row.
+pub fn forget_missing(known: &mut Vec<Neighbour>, seen: &[String], asked: bool) {
+    let most = if asked { 1 } else { 3 };
+    known.retain_mut(|neighbour| {
+        let is_seen = seen.contains(&neighbour.path);
+        neighbour.missed = if is_seen { 0 } else { neighbour.missed + 1 };
+        neighbour.missed < most
+    });
 }
 
 impl Neighbour {
@@ -3726,6 +3740,27 @@ mod tests {
         ] {
             assert!(!has_network_icon(Path::new(path)), "{path}");
         }
+    }
+
+    #[test]
+    fn a_computer_that_is_missed_once_stays_in_network() {
+        let nas = Neighbour {
+            path: "\\\\NAS".to_owned(),
+            ..Neighbour::default()
+        };
+        let seen = [nas.path.clone()];
+        let mut known = vec![nas];
+        // Found again after two times, it has all three before it once more.
+        for seen in [&[][..], &[], &seen, &[], &[]] {
+            forget_missing(&mut known, seen, false);
+            assert_eq!(known.len(), 1);
+        }
+        forget_missing(&mut known, &[], false);
+        assert!(known.is_empty());
+
+        known.push(Neighbour::default());
+        forget_missing(&mut known, &[], true);
+        assert!(known.is_empty(), "after Refresh");
     }
 
     #[test]
