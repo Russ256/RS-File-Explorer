@@ -8,7 +8,7 @@ param(
     [switch] $LogShots,
     # Which of the files in the parts folder to run, separated by commas. Each starts and ends with the
     # app showing the test folder, except home, which is last, so any of them can be left out.
-    [string] $Parts = 'files,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
+    [string] $Parts = 'files,replace,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
 )
 
 $ErrorActionPreference = 'Stop'

@@ -61,7 +61,7 @@ use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
     self, CloudStatus, Column, ColumnSizes, Columns, Drive, DropAction, Entry, Filters, Group,
     GroupColumns, GroupRun, Grouping, History, MenuItemKind, PinChoice, QuickChange,
-    SEARCH_FILTERS, ShellCommand, ShellCommands, Space, View, Widths,
+    SEARCH_FILTERS, ShellCommand, ShellCommands, Space, Transfer, View, Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -76,6 +76,7 @@ use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, Pins, QuickLink};
 use crate::recycle;
 use crate::search;
+use crate::transfer;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
@@ -8220,16 +8221,26 @@ impl App {
                 .then_some(UndoAction::Rename { from, to }),
             UndoAction::Copy { mut copies } => {
                 copies.retain(can_repeat);
-                self.carry_out(copies, false)
+                self.carry_out_again(copies, false)
             }
             UndoAction::Move { mut moves } => {
                 moves.retain(can_repeat);
-                self.carry_out(moves, true)
+                self.carry_out_again(moves, true)
             }
         };
         if let Some(action) = done {
             self.history.borrow_mut().redid(action);
         }
+    }
+
+    /// Copies or moves items to the free places where they were before Undo, for Redo.
+    fn carry_out_again(&self, items: Vec<(PathBuf, PathBuf)>, cut: bool) -> Option<UndoAction> {
+        let transfer = |(from, to): (PathBuf, PathBuf)| {
+            let is_dir = from.is_dir();
+            Transfer::new(from, to, is_dir)
+        };
+        let mut items: Vec<Transfer> = items.into_iter().map(transfer).collect();
+        self.carry_out(&mut items, cut).0
     }
 
     /// Sends items that are still there to the Recycle Bin for Undo or Redo, wherever they are,
@@ -8550,7 +8561,6 @@ impl App {
     }
 
     /// Pastes files from the clipboard (copied or cut here or in Explorer) into `folder`.
-    /// Nothing is overwritten: a name that's taken gets " - Copy" added, as in Explorer.
     fn paste(&self, folder: &Path) {
         let Some((sources, cut)) = (unsafe { clipboard_get_files(self.main) }) else {
             return;
@@ -8563,10 +8573,11 @@ impl App {
     }
 
     /// Copies or moves files into `folder` (for paste and drop), and records it for Undo.
-    /// Nothing is overwritten: a name that's taken gets " - Copy" added, as in Explorer.
-    /// Returns false if there was nothing to do.
+    /// If a name is taken, Windows asks whether to replace what has it, but a copy into the same
+    /// folder gets " - Copy" added, as in Explorer. Returns whether anything went: not if there
+    /// was nothing to do, or the user cancelled or skipped it all.
     fn transfer(&self, sources: Vec<PathBuf>, folder: &Path, cut: bool) -> bool {
-        let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut items: Vec<Transfer> = Vec::new();
         // What is in a folder that is moved goes with it.
         let sources = if cut {
             fs_model::without_nested(sources)
@@ -8583,54 +8594,90 @@ impl App {
             } else {
                 continue;
             };
+            let beside = source
+                .parent()
+                .is_some_and(|parent| recycle::same_path(parent, folder));
             // Cutting and pasting into the same folder changes nothing.
-            if cut
-                && source
-                    .parent()
-                    .is_some_and(|parent| recycle::same_path(parent, folder))
-            {
+            if cut && beside {
                 continue;
             }
-            let dest = fs_model::unique_destination(folder, &name, source.is_dir(), |p| {
-                p.exists() || items.iter().any(|(_, to)| to == p)
-            });
-            items.push((source, dest));
+            let is_dir = source.is_dir();
+            let dest = fs_model::destination(folder, &name, is_dir, beside, &items);
+            items.push(Transfer::new(source, dest, is_dir));
         }
-        if items.is_empty() {
-            return false;
+        let (action, went) = self.carry_out(&mut items, cut);
+        let mut history = self.history.borrow_mut();
+        // Something was replaced, or added to a folder that was there.
+        if items
+            .iter()
+            .any(|item| item.landed.is_some() && item.can_undo(cut).is_none())
+        {
+            history.did_for_good();
         }
-        if let Some(action) = self.carry_out(items, cut) {
-            self.history.borrow_mut().did(action);
+        if let Some(action) = action {
+            history.did(action);
         }
-        true
+        went
     }
 
-    /// Copies or moves items, each given as (where it is, where it goes), and updates the
-    /// panes. Returns what really happened, so Undo can reverse it.
-    fn carry_out(&self, mut items: Vec<(PathBuf, PathBuf)>, cut: bool) -> Option<UndoAction> {
+    /// Copies or moves items, and updates the panes. Returns what of it Undo can reverse, and
+    /// whether anything was copied or moved at all.
+    fn carry_out(&self, items: &mut [Transfer], cut: bool) -> (Option<UndoAction>, bool) {
         if items.is_empty() {
-            return None;
+            return (None, false);
         }
-        let func = if cut { FO_MOVE } else { FO_COPY };
-        let (from, to): (Vec<_>, Vec<_>) = items.iter().cloned().unzip();
-        self.shell_op(func, &from, Some(&to), FOF_MULTIDESTFILES | FOF_ALLOWUNDO);
+        let missing = transfer::run(self.main, items, cut);
+        if !missing.is_empty() {
+            // This tells the user what is wrong with them.
+            let of = |path: fn(&Transfer) -> &PathBuf| -> Vec<PathBuf> {
+                missing.iter().map(|&i| path(&items[i]).clone()).collect()
+            };
+            let func = if cut { FO_MOVE } else { FO_COPY };
+            self.shell_op(
+                func,
+                &of(|item| &item.from),
+                Some(&of(|item| &item.to)),
+                FOF_MULTIDESTFILES | FOF_ALLOWUNDO,
+            );
+        }
 
         let parent = |path: &PathBuf| path.parent().map(Path::to_path_buf);
-        let mut changed: Vec<PathBuf> = to.iter().filter_map(parent).collect();
-        items.retain(|(was, now)| now.exists() && !(cut && was.exists()));
+        let mut changed: Vec<PathBuf> = items.iter().filter_map(|item| parent(&item.to)).collect();
+        let mut went = false;
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for item in items.iter_mut() {
+            item.look_for();
+            let left = cut && !item.from.exists();
+            went |= left || item.landed.is_some();
+            let Some(name) = &item.landed else {
+                continue;
+            };
+            if left {
+                moved.push((item.from.clone(), item.to.with_file_name(name)));
+            }
+            if let Some(now) = item.can_undo(cut)
+                && now.exists()
+                && left == cut
+            {
+                done.push((item.from.clone(), now));
+            }
+        }
         if cut {
-            changed.extend(items.iter().filter_map(|(was, _)| parent(was)));
-            self.folders_changed(changed, &items);
+            // Also those of folders that were added to others, or only in part.
+            changed.extend(items.iter().filter_map(|item| parent(&item.from)));
+            self.folders_changed(changed, &moved);
         } else {
             self.folders_changed(changed, &[]);
         }
-        if items.is_empty() {
+        let action = if done.is_empty() {
             None
         } else if cut {
-            Some(UndoAction::Move { moves: items })
+            Some(UndoAction::Move { moves: done })
         } else {
-            Some(UndoAction::Copy { copies: items })
-        }
+            Some(UndoAction::Copy { copies: done })
+        };
+        (action, went)
     }
 
     /// Updates the panes after files were added to or taken from `folders`. If the folder
