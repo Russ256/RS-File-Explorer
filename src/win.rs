@@ -50,7 +50,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, PCWSTR, w};
 
 use crate::archive;
-use crate::classic_menu::{self, Errand};
+use crate::classic_menu::{self, Errand, Prepared};
 use crate::cloud::{self, Cloud, Keep, Statuses, WM_CLOUD_STATUS};
 use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
 use crate::dnd::{self, DropEvent};
@@ -8221,7 +8221,7 @@ impl App {
         };
         // As in Explorer, Shift goes straight to all the options.
         if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 && !is_home && !is_linux {
-            self.show_more_options(target, pt, true);
+            self.show_more_options(target, pt, true, None);
             end_highlight();
             return;
         }
@@ -8242,6 +8242,7 @@ impl App {
         let can_run_as_admin = self.can_run_as_admin(target, open_with.as_deref());
         let glyph = MenuPicture::Glyph;
         let mut menu_icons = MenuIcons::new(self.icon_size());
+        let mut more_options = None;
         let command = unsafe {
             let menu = CreatePopupMenu();
             // The order and the lines are those of Explorer's. A line before a group, if it isn't
@@ -8393,7 +8394,14 @@ impl App {
                 text_height: fonts.text_h,
             };
             let buttons = self.menu_buttons(target);
+            if !is_home && !is_linux {
+                more_options = self.prepare_more_options(target, false);
+            }
             let command = menu_row::track(menu, MENU_ROW, buttons, style, pt, self.main);
+            if command != MENU_MORE {
+                // It mustn't be using the items when something is done with them.
+                more_options = None;
+            }
             if let Some(open_with) = &open_with {
                 open_with.run(self.main, command);
             }
@@ -8409,7 +8417,7 @@ impl App {
             command
         };
         if command == MENU_MORE {
-            self.show_more_options(target, pt, false);
+            self.show_more_options(target, pt, false, more_options);
         }
         end_highlight();
 
@@ -8531,36 +8539,25 @@ impl App {
 
     /// "Show more options": Windows' whole menu for a target, with everything that other programs
     /// have added to it. `extended` is for also having what is only there with Shift held.
-    fn show_more_options(&self, target: Target, place: POINT, extended: bool) {
-        // The empty space of This PC has the menu of This PC itself, as it does here.
-        let is_this_pc = self.is_this_pc(target);
-        let paths = match target {
-            _ if is_this_pc => vec![PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")],
-            _ => self.menu_paths(target),
-        };
-        if paths.is_empty() || self.classic_menu_open.get() {
+    /// `prepared` is that menu if it was already started on, with the same target.
+    fn show_more_options(
+        &self,
+        target: Target,
+        place: POINT,
+        extended: bool,
+        prepared: Option<Prepared>,
+    ) {
+        if self.classic_menu_open.get() {
             return;
         }
-        let background = matches!(target, Target::CurrentFolder) && !is_this_pc;
-        let request = classic_menu::Request {
-            place,
-            background,
-            extended,
-            packaged: (self.extended_items(target))
-                .is_some_and(|(_, kinds)| Extensions::are_there(&kinds)),
-            app_can: ShellCommands {
-                // Windows' own Open for what is in a ZIP file only works in Explorer.
-                open: !background
-                    && paths.len() == 1
-                    && (self.folder_of(target).is_some() || self.archived_selected()),
-                change: self.can_delete(target),
-                paste: self.paste_destination(target).is_some(),
-            },
-            paths,
+        let Some(prepared) = prepared.or_else(|| self.prepare_more_options(target, extended))
+        else {
+            return;
         };
         let focus = unsafe { GetFocus() };
         self.classic_menu_open.set(true);
-        let command = classic_menu::track(self.main, WM_CLASSIC_MENU, WM_CLASSIC_MADE, &request);
+        let (message, made) = (WM_CLASSIC_MENU, WM_CLASSIC_MADE);
+        let command = classic_menu::track(self.main, message, made, prepared, place);
         self.classic_menu_open.set(false);
         unsafe {
             // Being activated again put it on the tree. If a program's window is in front, that
@@ -8583,6 +8580,36 @@ impl App {
             Some(ShellCommand::Undo) => self.undo(),
             None => {}
         }
+    }
+
+    /// Starts a process that gets that menu ready.
+    fn prepare_more_options(&self, target: Target, extended: bool) -> Option<Prepared> {
+        // The empty space of This PC has the menu of This PC itself, as it does here.
+        let is_this_pc = self.is_this_pc(target);
+        let paths = match target {
+            _ if is_this_pc => vec![PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")],
+            _ => self.menu_paths(target),
+        };
+        if paths.is_empty() {
+            return None;
+        }
+        let background = matches!(target, Target::CurrentFolder) && !is_this_pc;
+        let request = classic_menu::Request {
+            background,
+            extended,
+            packaged: (self.extended_items(target))
+                .is_some_and(|(_, kinds)| Extensions::are_there(&kinds)),
+            app_can: ShellCommands {
+                // Windows' own Open for what is in a ZIP file only works in Explorer.
+                open: !background
+                    && paths.len() == 1
+                    && (self.folder_of(target).is_some() || self.archived_selected()),
+                change: self.can_delete(target),
+                paste: self.paste_destination(target).is_some(),
+            },
+            paths,
+        };
+        classic_menu::prepare(self.main, &request)
     }
 
     /// The buttons at the top or bottom of the right-click menu, in Explorer's order. As there, Paste

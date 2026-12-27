@@ -13,11 +13,12 @@ function Wait-OldMenu {
     Write-Host "      $([Native]::MenuItems().Name -join ', ')"
 }
 function Test-Closed { -not [Native]::MenuItems() }
-# How many processes the app has started that are still running.
-function Get-Started {
-    @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id)" |
-        Where-Object CommandLine -like '*--more-options*').Count
+# The ids of the processes the app has started for such menus that are still running.
+function Get-StartedIds {
+    Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id)" |
+        Where-Object CommandLine -like '*--more-options*' | ForEach-Object ProcessId
 }
+function Get-Started { @(Get-StartedIds).Count }
 try {
     # The package's own folder only has the manifest.
     New-Item -ItemType Directory -Force "$package\manifest" | Out-Null
@@ -82,9 +83,23 @@ try {
     Click-Menu 'Test command'
     Check 'a command is run for the folder being shown' { (Get-Picked) -eq "Test command: $folder" }
 
-    # Show more options.
+    # Show more options. It is got ready as soon as the app's own menu opens, as that takes long.
+    Check 'no process for it is left from the menus before' { (Get-Started) -eq 0 }
     Click-Item 'one.txt' -Right
+    Check 'opening the menu starts getting all the options ready' { (Get-Started) -eq 1 }
+    Send-Keys '{ESC}'
+    Check 'which stops if they are not asked for' { (Get-Started) -eq 0 }
+    Click-Item 'one.txt' -Right
+    Check 'it starts again with the next menu' { (Get-Started) -eq 1 }
+    $ready = Get-StartedIds
+    # Nothing shows when it is done.
+    Start-Sleep -Seconds 3
+    $time = [System.Diagnostics.Stopwatch]::StartNew()
     Click-Menu 'Show more options'
+    Wait-For { Find-MenuItem 'Old test command' } | Out-Null
+    $time.Stop()
+    Write-Host "      opened after $($time.ElapsedMilliseconds) ms, with the click"
+    Check 'the menu that was got ready is the one that opens' { (Get-StartedIds) -eq $ready }
     Wait-OldMenu
     Save-Screen '17-more-options-file'
     Click-Menu 'Old test command'

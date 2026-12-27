@@ -7,17 +7,21 @@
 //! as soon as that closes, what was picked. What the app has too, such as Rename, is left to the
 //! app, and the process runs the rest, for as long as that takes.
 //!
+//! Making the menu can take over a second. So the app starts the process as soon as its own menu
+//! opens (`prepare`), and ends it if Show more options isn't picked there.
+//!
 //! Compress to is on the app's own menu, but loads as much. Such a process does that as well
 //! (`Errand`), without a menu.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
@@ -26,7 +30,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{DROPEFFECT_COPY, OleFlushClipboard, OleInitialize};
 use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetProcessId, TerminateProcess,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessId, TerminateProcess,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -75,8 +79,6 @@ const MADE: &str = "made ";
 
 /// What the menu is for, and how it is to be.
 pub struct Request {
-    /// Where it opens, on the screen.
-    pub place: POINT,
     /// The items or, if `background` is set, the folder whose empty space was clicked.
     pub paths: Vec<PathBuf>,
     pub background: bool,
@@ -172,13 +174,17 @@ const ENDED: usize = 0;
 const HAS_OPENED: usize = 1;
 const FIRST_COMMAND: usize = 2;
 
-/// Shows the menu and waits until something is picked or it closes. Returns what the app is to do.
-///
-/// `message` is posted to `owner` for this, and `made` with a pointer from `Box::into_raw` to the
-/// `PathBuf` of a new item, which can be after this has returned.
-pub fn track(owner: HWND, message: u32, made: u32, request: &Request) -> Option<ShellCommand> {
+/// A process that is getting a menu ready. It ends if this is dropped instead of shown.
+pub struct Prepared {
+    process: OwnedHandle,
+    input: File,
+    output: File,
+}
+
+/// Starts getting a menu ready, which can take over a second, for `track` to show. `owner` is the
+/// app's window.
+pub fn prepare(owner: HWND, request: &Request) -> Option<Prepared> {
     let (process, mut input, output) = search::start_process(&[ARG])?;
-    let id = unsafe { GetProcessId(process.as_raw_handle()) };
     let flags = [
         request.background,
         request.extended,
@@ -188,16 +194,42 @@ pub fn track(owner: HWND, message: u32, made: u32, request: &Request) -> Option<
         request.app_can.paste,
     ];
     let flags = flags.map(|flag| if flag { "1" } else { "0" }).join(" ");
-    let POINT { x, y } = request.place;
-    let mut text = format!("{} {x} {y} {flags}\n", owner as usize);
-    text.push_str(&lines_of(&request.paths));
+    let count = request.paths.len();
+    let paths = lines_of(&request.paths);
+    let text = format!("{} {count} {flags}\n{paths}", owner as usize);
+    // It can have ended already, which the thread that reads its output will see.
+    let _ = input.write_all(text.as_bytes());
+    Some(Prepared {
+        process,
+        input,
+        output,
+    })
+}
+
+/// Shows the menu, at a place on the screen, and waits until something is picked or it closes.
+/// Returns what the app is to do.
+///
+/// `message` is posted to `owner` for this, and `made` with a pointer from `Box::into_raw` to the
+/// `PathBuf` of a new item, which can be after this has returned.
+pub fn track(
+    owner: HWND,
+    message: u32,
+    made: u32,
+    prepared: Prepared,
+    place: POINT,
+) -> Option<ShellCommand> {
+    let Prepared {
+        process,
+        mut input,
+        output,
+    } = prepared;
+    let id = unsafe { GetProcessId(process.as_raw_handle()) };
     unsafe {
         // Its menu only works if its window can be the one in front.
         AllowSetForegroundWindow(id);
         SetCursor(LoadCursorW(null_mut(), IDC_APPSTARTING));
     }
-    // It can have ended already, which the thread will see.
-    let _ = input.write_all(text.as_bytes());
+    let _ = input.write_all(format!("{} {}\n", place.x, place.y).as_bytes());
     drop(input);
 
     let window = owner as usize;
@@ -294,10 +326,31 @@ pub fn run() -> ! {
     std::process::exit(0)
 }
 
+/// Waits on a thread of its own until the app says where the menu is to open, as this one has to
+/// handle messages meanwhile. If the app closes the input instead, the menu isn't wanted, and the
+/// process ends, whatever it is doing.
+fn wait_for_place() -> &'static OnceLock<(i32, i32)> {
+    static PLACE: OnceLock<(i32, i32)> = OnceLock::new();
+    let waiting = unsafe { GetCurrentThreadId() };
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let place = (line.trim_end().split_once(' '))
+            .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+        unsafe {
+            let Some(place) = place else {
+                TerminateProcess(GetCurrentProcess(), 0);
+                return;
+            };
+            let _ = PLACE.set(place);
+            PostThreadMessageW(waiting, WM_NULL, 0, 0);
+        }
+    });
+    &PLACE
+}
+
 fn show() -> Option<()> {
-    let mut text = String::new();
-    std::io::stdin().read_to_string(&mut text).ok()?;
-    let mut lines = text.lines();
+    let mut lines = std::io::stdin().lines().map_while(Result::ok);
     let first = lines.next()?;
     if let Some(&(errand, _)) = ERRANDS.iter().find(|(_, word)| *word == first) {
         return run_errand(errand, &lines.map(PathBuf::from).collect::<Vec<_>>());
@@ -305,10 +358,7 @@ fn show() -> Option<()> {
     let mut numbers = first.split(' ').map(|n| n.parse::<isize>());
     let mut number = || numbers.next()?.ok();
     let app = number()? as HWND;
-    let place = POINT {
-        x: number()? as i32,
-        y: number()? as i32,
-    };
+    let count = number()? as usize;
     let mut flag = || Some(number()? != 0);
     let (background, extended, packaged) = (flag()?, flag()?, flag()?);
     let app_can = ShellCommands {
@@ -316,7 +366,10 @@ fn show() -> Option<()> {
         change: flag()?,
         paste: flag()?,
     };
-    let paths: Vec<PathBuf> = lines.map(PathBuf::from).collect();
+    let paths: Vec<PathBuf> = lines.by_ref().take(count).map(PathBuf::from).collect();
+    // The thread that waits for the place reads the rest.
+    drop(lines);
+    let place = wait_for_place();
 
     unsafe {
         let references = set_up();
@@ -336,7 +389,7 @@ fn show() -> Option<()> {
         let (mut shell_menu, mut menu) = make_menu(window, &paths, background, flags)?;
         let start = Instant::now();
         while packaged && start.elapsed() < LONGEST_WAIT && !has_packaged(&shell_menu, menu) {
-            wait_handling_messages(100);
+            wait_handling_messages(50);
             // One that has been made doesn't get them any more.
             let Some(next) = make_menu(window, &paths, background, flags) else {
                 break;
@@ -360,6 +413,12 @@ fn show() -> Option<()> {
             shell_menu.query(&IID_ICONTEXTMENU2).ok(),
         ));
 
+        let place = loop {
+            if let Some(&(x, y)) = place.get() {
+                break POINT { x, y };
+            }
+            wait_handling_messages(250);
+        };
         SetWindowLongPtrW(window, GWLP_HWNDPARENT, app as isize);
         SetForegroundWindow(window);
         tell(OPENED, "");
