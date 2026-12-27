@@ -907,9 +907,12 @@ function Click-Menu([string] $name) {
 }
 
 # Whether what is on the clipboard was cut, not copied.
-function Test-Cut {
-    $effect = [System.Windows.Forms.Clipboard]::GetData('Preferred DropEffect')
-    $effect -and $effect.ReadByte() -eq 2
+function Test-Cut { (Get-ClipboardEffect) -eq 2 }
+
+# What a paste is to do: 2 to move, and 1 or 5 to copy. Empty if the clipboard doesn't say.
+function Get-ClipboardEffect {
+    $effect = [System.Windows.Forms.Clipboard]::GetDataObject().GetData('Preferred DropEffect')
+    if ($effect) { $effect.ReadByte() }
 }
 
 # Waits until something that was told to be deleted is gone, and says yes if Windows asks first.

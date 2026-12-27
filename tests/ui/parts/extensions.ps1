@@ -157,6 +157,7 @@ try {
             [System.Windows.Forms.Clipboard]::GetFileDropList() -contains $linked -and
                 (Test-Cut) -eq ($what -eq 'Cut')
         }
+        Write-Host "      effect: $(Get-ClipboardEffect), formats: $([System.Windows.Forms.Clipboard]::GetDataObject().GetFormats() -join ', ')"
     }
     [System.Windows.Forms.Clipboard]::Clear()
     Click-InTree 'Linked' -Right

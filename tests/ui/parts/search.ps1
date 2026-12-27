@@ -318,6 +318,7 @@ Click-Menu 'Cut'
 Check 'Cut there cuts a file in a ZIP file' {
     [System.Windows.Forms.Clipboard]::ContainsData('Shell IDList Array') -and (Test-Cut)
 }
+Write-Host "      effect: $(Get-ClipboardEffect), formats: $([System.Windows.Forms.Clipboard]::GetDataObject().GetFormats() -join ', ')"
 [System.Windows.Forms.Clipboard]::Clear()
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $inZip = {
@@ -328,9 +329,14 @@ Check 'the file is in the ZIP file' $inZip
 Click-Item 'zebraword packed.txt' -Right
 Click-Menu 'Show more options'
 Click-Menu 'Delete'
-Confirm-Delete { -not (& $inZip) } '13-delete-in-zip-question'
+# Looking in the ZIP file meanwhile would keep Windows from changing it.
+$length = (Get-Item "$folder\pack.zip").Length
+$smaller = { (Get-Item "$folder\pack.zip").Length -lt $length }
+Confirm-Delete $smaller '13-delete-in-zip-question'
+Wait-For $smaller | Out-Null
 Check 'and Delete there deletes it' { -not (& $inZip) }
 Focus-App
+Check 'the processes that did that have ended' { Wait-For { @(Get-Process $appName).Count -eq 1 } 25 }
 Open-Options 'Search'
 Check 'the Search tab remembers it' { (Get-Boxes) -eq '0 1 1 0' }
 Click-OptionButton $boxes.Archives
