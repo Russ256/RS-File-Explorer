@@ -2394,6 +2394,13 @@ pub fn network_crumbs(path: &Path) -> Option<Vec<(String, PathBuf)>> {
     Some(crumbs)
 }
 
+/// Whether the address bar starts with the icon of Network, and not that of This PC. As in Explorer,
+/// it does for Network, a computer there and a folder that it shares, but not for the folders in
+/// that, however the user got there.
+pub fn has_network_icon(path: &Path) -> bool {
+    is_network_root(path) || network_path(path).is_some_and(|names| names.len() <= 2)
+}
+
 /// Whether Windows refused to open something on another computer in a way that a name and password
 /// can help with: ERROR_ACCESS_DENIED, ERROR_INVALID_PASSWORD, ERROR_LOGON_FAILURE,
 /// ERROR_ACCOUNT_RESTRICTION and ERROR_LOGON_TYPE_NOT_GRANTED. They are given for a computer or what
@@ -3581,6 +3588,22 @@ mod tests {
         assert_eq!(device_path("\\\\NAS"), None);
         assert_eq!(Neighbour::from_line("1111"), None);
         assert_eq!(Neighbour::from_line(""), None);
+    }
+
+    #[test]
+    fn network_has_its_icon_down_to_the_shared_folders() {
+        for path in [NETWORK, "\\\\NAS", "\\\\NAS\\Films", "\\\\NAS\\Films\\"] {
+            assert!(has_network_icon(Path::new(path)), "{path}");
+        }
+        for path in [
+            "\\\\NAS\\Films\\Old",
+            "",
+            HOME,
+            "Y:\\",
+            "\\\\wsl.localhost\\Ubuntu",
+        ] {
+            assert!(!has_network_icon(Path::new(path)), "{path}");
+        }
     }
 
     #[test]

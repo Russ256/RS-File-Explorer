@@ -62,6 +62,7 @@ try {
     Check 'the cross closes the bar' { -not (Get-Notice) }
     Click-InTree 'This PC'
     Check 'This PC has no bar' { (Test-Title 'This PC -*') -and -not (Get-Notice) }
+    $computerIcon = Get-AddressIcon
     Click-InTree 'Network'
     Check 'the bar is back the next time' { Get-Notice }
     Click-Notice '*Click to change*'
@@ -165,6 +166,14 @@ try {
     Check 'a shared folder opens' { Find-Item 'one.txt' }
     Check 'and is in the navigation pane' { Find-InTree $sharedName }
     Check 'and the address bar still has the icon of Network' { (Get-AddressIcon) -eq $networkIcon }
+    Click-Item 'Alpha'
+    Send-Keys '{ENTER}'
+    Check "but that of This PC in a folder in that, as in Explorer" {
+        (Find-Item 'Inner') -and (Get-AddressIcon) -eq $computerIcon
+    }
+    Save-Screen '33-inside-share'
+    Send-Keys '%{UP}'
+    Check 'and Up brings it back' { (Find-Item 'one.txt') -and (Get-AddressIcon) -eq $networkIcon }
     Save-Screen '33-share'
     Send-Keys '^+n'
     Wait-Naming

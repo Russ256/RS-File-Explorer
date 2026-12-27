@@ -482,10 +482,9 @@ struct HomeParts {
 #[derive(Clone, Copy)]
 enum CrumbsIcon {
     Home,
-    /// For This PC, Linux and all that is in them.
+    /// For This PC, Linux and all that is in them, and the folders in shared ones.
     Computer,
-    /// For Network and all that is in it. Explorer has the computer's in shared folders, but this
-    /// was asked for.
+    /// For what `fs_model::has_network_icon` holds for.
     Network,
     /// That of the cloud the path starts at, in the system image list.
     Cloud(i32),
@@ -1999,7 +1998,7 @@ impl App {
 
     /// Gives the address bar its parts for the folder being shown. In OneDrive or the like they
     /// start there, with its icon, as in Explorer, and not at the drive. Home has a house before
-    /// it, Network a globe, and everything else a computer.
+    /// it, Network a globe, and nearly everything else a computer.
     fn set_crumbs(&self) {
         let current = self.current.borrow();
         let clouds = self.clouds.borrow();
@@ -2011,7 +2010,7 @@ impl App {
         self.crumbs_icon.set(match &holding {
             Some((cloud, _)) => CrumbsIcon::Cloud(cloud.icon),
             None if fs_model::is_home(&current) => CrumbsIcon::Home,
-            None if fs_model::network_crumbs(&current).is_some() => CrumbsIcon::Network,
+            None if fs_model::has_network_icon(&current) => CrumbsIcon::Network,
             None => CrumbsIcon::Computer,
         });
         *self.crumbs.borrow_mut() = match holding {
