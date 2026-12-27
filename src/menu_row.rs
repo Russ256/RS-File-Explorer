@@ -181,12 +181,8 @@ impl Row {
         let missing = (wanted - self.text_width(&text)).max(0) / blank;
         text.push_str(&BLANK.repeat(missing as usize));
 
-        let height = self.style.icon_size
-            + self.style.text_height
-            + self.px(LABEL_GAP)
-            + 4 * self.px(PADDING);
         // As wide as the other items' icons, or it would move their texts.
-        let (picture, _) = crate::win::create_bitmap(self.style.icon_size, height);
+        let (picture, _) = crate::win::create_bitmap(self.style.icon_size, self.height());
         let text = wide(&text);
         unsafe {
             let mut info: MENUITEMINFOW = std::mem::zeroed();
@@ -205,7 +201,12 @@ impl Row {
         crate::win::text_width(self.style.text_font, wide(text).as_ptr())
     }
 
-    /// Where the row is on the screen.
+    /// How tall the buttons are. Windows adds a little space to the item.
+    fn height(&self) -> i32 {
+        self.style.icon_size + self.style.text_height + self.px(LABEL_GAP) + 4 * self.px(PADDING)
+    }
+
+    /// Where the row is on the screen. Empty until the menu shows.
     fn place(&self) -> RECT {
         let mut place: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetMenuItemRect(null_mut(), self.menu, 0, &mut place) };
@@ -327,20 +328,29 @@ impl Row {
         let window = self.window.get();
         if !window.is_null() {
             unsafe {
+                let mut place = self.place();
+                MapWindowPoints(null_mut(), window, (&raw mut place).cast(), 2);
                 let dc = GetDC(window);
-                self.paint_on(window, dc);
+                self.paint_on(window, dc, place);
                 ReleaseDC(window, dc);
             }
         }
     }
 
-    fn paint_on(&self, window: HWND, dc: HDC) {
-        let mut place = self.place();
+    /// Draws the picture of the row that a menu fades in with. Windows asks for it before the menu
+    /// shows, when it can't tell yet where the items are, but the row is the first. It doesn't
+    /// have the menu drawn again afterwards.
+    fn paint_first(&self, window: HWND, dc: HDC) {
+        let mut place: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(window, &mut place) };
+        place.bottom = place.bottom.min(self.height());
+        self.paint_on(window, dc, place);
+    }
+
+    /// Draws the row at a place in the menu's window.
+    fn paint_on(&self, window: HWND, dc: HDC, place: RECT) {
         let mut client: RECT = unsafe { std::mem::zeroed() };
-        unsafe {
-            MapWindowPoints(null_mut(), window, (&raw mut place).cast(), 2);
-            GetClientRect(window, &mut client);
-        }
+        unsafe { GetClientRect(window, &mut client) };
         let (width, height) = (place.right - place.left, place.bottom - place.top);
         // A menu taller than the screen can be scrolled, with an arrow over where the row was.
         if width <= 0 || height <= 0 || place.top < client.top || place.bottom > client.bottom {
@@ -366,7 +376,24 @@ impl Row {
             let old_font = SelectObject(memory, self.style.text_font);
             for (index, button) in self.buttons.iter().enumerate() {
                 let hot = self.selected.get() && self.hot.get() == Some(index);
-                self.paint_button(memory, theme, button, self.button_rect(index, &all), hot);
+                let rect = self.button_rect(index, &all);
+                self.paint_button(memory, theme, button, rect, hot);
+                if index > 0 {
+                    // The bar between this button and the one before, in about the grey of the
+                    // lines between the items.
+                    let bar = RECT {
+                        top: self.px(2.0 * PADDING),
+                        right: rect.left + self.px(1.0).max(1),
+                        bottom: self.height() - self.px(2.0 * PADDING),
+                        ..rect
+                    };
+                    let color = if theme != 0 {
+                        COLOR_3DLIGHT
+                    } else {
+                        COLOR_MENUTEXT
+                    };
+                    FillRect(memory, &bar, GetSysColorBrush(color));
+                }
             }
             if theme != 0 {
                 CloseThemeData(theme);
@@ -386,10 +413,12 @@ impl Row {
         let format = DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP;
         unsafe {
             if hot {
+                // Clear of the bars beside it.
                 let back = RECT {
+                    left: rect.left + self.px(3.0),
+                    right: rect.right - self.px(2.0),
                     top: rect.top + padding / 2,
                     bottom: rect.bottom - padding / 2,
-                    ..rect
                 };
                 if theme != 0 {
                     DrawThemeBackground(theme, dc, MENU_POPUPITEM, MPI_HOT, &back, null());
@@ -476,10 +505,9 @@ unsafe extern "system" fn menu_proc(
     match msg {
         WM_PAINT | WM_PRINTCLIENT => {
             if let Some(row) = row().filter(|row| row.window.get() == window) {
-                // The second is how Windows gets the picture that it fades in.
                 match msg {
                     WM_PAINT => row.paint(),
-                    _ => row.paint_on(window, wparam as HDC),
+                    _ => row.paint_first(window, wparam as HDC),
                 }
             }
         }

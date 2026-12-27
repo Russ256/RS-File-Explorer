@@ -99,6 +99,16 @@ public static class Native {
         return before != 0;
     }
 
+    // Has menus fade in, as they do on most computers, or not. Effects has to be on too.
+    // Returns whether they did.
+    public static bool MenuFade(bool on) {
+        int before;
+        GetParameter(0x1002 /* SPI_GETMENUANIMATION */, 0, out before, 0);
+        SetParameter(0x1003 /* SPI_SETMENUANIMATION */, 0, (IntPtr)(on ? 1 : 0), 0);
+        if (on) SetParameter(0x1013 /* SPI_SETMENUFADE */, 0, (IntPtr)1, 0);
+        return before != 0;
+    }
+
     // Whether a name is being typed in the list.
     public static bool Naming(IntPtr main) {
         return IsWindowVisible(SendMessageW(List(main), 0x1018 /* LVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero));
@@ -854,12 +864,12 @@ function Test-MenuButtons {
         $picture = New-Object System.Drawing.Bitmap 20, $button.Height
         $canvas = [System.Drawing.Graphics]::FromImage($picture)
         $canvas.CopyFromScreen($button.Left + $button.Width / 2 - 10, $button.Top, 0, 0, $picture.Size)
-        # The icon is in the upper half and the label in the lower.
-        foreach ($half in 0, 1) {
+        # The icon, and the label under it. The item's own text, which mustn't show, is between.
+        foreach ($part in (12..20), (38..46)) {
             $dark = $false
-            foreach ($y in 0..($button.Height / 2 - 1)) {
+            foreach ($y in $part) {
                 foreach ($x in 0..19) {
-                    if ($picture.GetPixel($x, $y + $half * [Math]::Floor($button.Height / 2)).GetBrightness() -lt 0.6) { $dark = $true }
+                    if ($picture.GetPixel($x, $y).GetBrightness() -lt 0.6) { $dark = $true }
                 }
             }
             if (-not $dark) { return $false }

@@ -211,11 +211,13 @@ Check 'a letter picks a button' { [System.Windows.Forms.Clipboard]::GetFileDropL
 [System.Windows.Forms.Clipboard]::Clear()
 # As on most computers, where menus fade in.
 $effects = [Native]::Effects($true)
+$fade = [Native]::MenuFade($true)
 Click-Item 'one.txt' -Right
 Start-Sleep -Milliseconds 500
 Check 'the buttons are drawn on a menu that fades in' { Test-MenuButtons }
 Save-Screen '15-buttons-after-fade'
 Send-Keys '{ESC}'
+[Native]::MenuFade($fade) | Out-Null
 [Native]::Effects($effects) | Out-Null
 Send-Keys '%{UP}'
 Send-Keys '%{UP}'
