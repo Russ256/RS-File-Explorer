@@ -16,6 +16,7 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{OleFlushClipboard, OleInitialize};
 use windows_sys::Win32::System::Threading::{
@@ -28,7 +29,7 @@ use windows_sys::core::{BOOL, GUID, HRESULT, w};
 
 use crate::com::{Com, from_wide, get, method, wide_path};
 use crate::dnd;
-use crate::fs_model::ShellCommand;
+use crate::fs_model::{ShellCommand, ShellCommands};
 use crate::new_menu;
 use crate::search;
 
@@ -64,9 +65,8 @@ pub struct Request {
     pub background: bool,
     /// Whether to have the commands that are only there with Shift held.
     pub extended: bool,
-    pub can_rename: bool,
-    /// Whether it is for one item that the app opens itself: a folder, or one in a ZIP file.
-    pub opens_here: bool,
+    /// What the app does itself.
+    pub app_can: ShellCommands,
 }
 
 /// What the thread that reads the output posts, as the wParam of the window's message. Higher
@@ -85,8 +85,9 @@ pub fn track(owner: HWND, message: u32, made: u32, request: &Request) -> Option<
     let flags = [
         request.background,
         request.extended,
-        request.can_rename,
-        request.opens_here,
+        request.app_can.open,
+        request.app_can.change,
+        request.app_can.paste,
     ];
     let flags = flags.map(|flag| if flag { "1" } else { "0" }).join(" ");
     let POINT { x, y } = request.place;
@@ -213,7 +214,12 @@ fn show() -> Option<()> {
         y: number()? as i32,
     };
     let mut flag = || Some(number()? != 0);
-    let (background, extended, can_rename, opens_here) = (flag()?, flag()?, flag()?, flag()?);
+    let (background, extended) = (flag()?, flag()?);
+    let app_can = ShellCommands {
+        open: flag()?,
+        change: flag()?,
+        paste: flag()?,
+    };
     let paths: Vec<PathBuf> = lines.map(PathBuf::from).collect();
 
     unsafe {
@@ -248,7 +254,7 @@ fn show() -> Option<()> {
         if extended {
             flags |= CMF_EXTENDEDVERBS;
         }
-        if can_rename {
+        if app_can.change {
             flags |= CMF_CANRENAME;
         }
         // IContextMenu::QueryContextMenu
@@ -272,7 +278,7 @@ fn show() -> Option<()> {
         SetForegroundWindow(app);
         let command = picked.checked_sub(FIRST);
         let for_app = command
-            .and_then(|command| ShellCommand::from_verb(&verb(&shell_menu, command), opens_here))
+            .and_then(|command| ShellCommand::from_verb(&verb(&shell_menu, command), app_can))
             .and_then(|command| ShellCommand::ALL.iter().position(|&known| known == command));
         let what = for_app.map_or(ENDED, |index| FIRST_COMMAND + index);
         tell(PICKED, &what.to_string());
@@ -360,7 +366,8 @@ unsafe fn verb(menu: &Com, command: u32) -> String {
 }
 
 /// Handles messages until what was picked is done: nothing holds on to the process, and it has
-/// had no window for a while.
+/// had no window for a while. What it copied can be such that only it can give it, as with files
+/// in a ZIP file, so it also stays until something else is copied.
 unsafe fn finish(is_held: impl Fn() -> bool) {
     let mut idle = Instant::now();
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -373,7 +380,12 @@ unsafe fn finish(is_held: impl Fn() -> bool) {
             }
             let mut has_window = false;
             EnumWindows(Some(find_own), &raw mut has_window as LPARAM);
-            if has_window || is_held() {
+            let mut copied_by = 0;
+            let clipboard = GetClipboardOwner();
+            if !clipboard.is_null() {
+                GetWindowThreadProcessId(clipboard, &mut copied_by);
+            }
+            if has_window || copied_by == GetCurrentProcessId() || is_held() {
                 idle = Instant::now();
             }
         }

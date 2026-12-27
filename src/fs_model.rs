@@ -2317,6 +2317,16 @@ pub enum ShellCommand {
     Undo,
 }
 
+/// Which of those the app can do with what the menu is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShellCommands {
+    /// It is one item that the app opens itself, such as a folder.
+    pub open: bool,
+    /// Cut, Copy, Rename and Delete. Not for a drive, say, or what is in a ZIP file.
+    pub change: bool,
+    pub paste: bool,
+}
+
 impl ShellCommand {
     pub const ALL: [ShellCommand; 9] = [
         ShellCommand::Open,
@@ -2330,21 +2340,20 @@ impl ShellCommand {
         ShellCommand::Undo,
     ];
 
-    /// The command with one of Windows' own names for them. `opens_here` is whether the menu is
-    /// for one item that the app opens itself, such as a folder. None for what is left to Windows and to other
-    /// programs.
-    pub fn from_verb(verb: &str, opens_here: bool) -> Option<ShellCommand> {
+    /// The command with one of Windows' own names for them. None for what is left to Windows and
+    /// to other programs.
+    pub fn from_verb(verb: &str, can: ShellCommands) -> Option<ShellCommand> {
         Some(match verb.to_ascii_lowercase().as_str() {
-            "open" | "explore" if opens_here => ShellCommand::Open,
-            "opennewwindow" | "opennewprocess" | "opennewtab" if opens_here => {
+            "open" | "explore" if can.open => ShellCommand::Open,
+            "opennewwindow" | "opennewprocess" | "opennewtab" if can.open => {
                 ShellCommand::NewWindow
             }
-            "cut" => ShellCommand::Cut,
-            "copy" => ShellCommand::Copy,
+            "cut" if can.change => ShellCommand::Cut,
+            "copy" if can.change => ShellCommand::Copy,
             "copyaspath" => ShellCommand::CopyPath,
-            "paste" => ShellCommand::Paste,
-            "rename" => ShellCommand::Rename,
-            "delete" => ShellCommand::Delete,
+            "paste" if can.paste => ShellCommand::Paste,
+            "rename" if can.change => ShellCommand::Rename,
+            "delete" if can.change => ShellCommand::Delete,
             "undo" => ShellCommand::Undo,
             _ => return None,
         })
@@ -3836,12 +3845,30 @@ mod tests {
 
     #[test]
     fn shell_commands_by_verb() {
-        let command = |verb| ShellCommand::from_verb(verb, true);
+        let all = ShellCommands {
+            open: true,
+            change: true,
+            paste: true,
+        };
+        let command = |verb| ShellCommand::from_verb(verb, all);
         assert_eq!(command("Rename"), Some(ShellCommand::Rename));
         assert_eq!(command("delete"), Some(ShellCommand::Delete));
         assert_eq!(command("open"), Some(ShellCommand::Open));
         // Files are opened by Windows, as are several folders.
-        assert_eq!(ShellCommand::from_verb("open", false), None);
+        let files = ShellCommands { open: false, ..all };
+        assert_eq!(ShellCommand::from_verb("open", files), None);
+        assert_eq!(command("paste"), Some(ShellCommand::Paste));
+        // What the app can't do is left to Windows, which may be able to.
+        let none = ShellCommands {
+            open: false,
+            change: false,
+            paste: false,
+        };
+        for verb in ["open", "cut", "copy", "paste", "rename", "delete"] {
+            assert_eq!(ShellCommand::from_verb(verb, none), None);
+        }
+        let path = Some(ShellCommand::CopyPath);
+        assert_eq!(ShellCommand::from_verb("copyaspath", none), path);
         // Other programs' commands often have no name.
         assert_eq!(command(""), None);
         assert_eq!(command("properties"), None);

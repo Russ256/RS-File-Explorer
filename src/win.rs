@@ -59,7 +59,7 @@ use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
     self, CloudStatus, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group,
     GroupColumns, GroupRun, Grouping, History, MenuItemKind, PinChoice, QuickChange,
-    SEARCH_FILTERS, ShellCommand, View, Widths,
+    SEARCH_FILTERS, ShellCommand, ShellCommands, View, Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -8480,11 +8480,14 @@ impl App {
             place,
             background,
             extended,
-            can_rename: self.can_delete(target),
-            // Windows' own Open for what is in a ZIP file only works in Explorer.
-            opens_here: !background
-                && paths.len() == 1
-                && (self.folder_of(target).is_some() || self.archived_selected()),
+            app_can: ShellCommands {
+                // Windows' own Open for what is in a ZIP file only works in Explorer.
+                open: !background
+                    && paths.len() == 1
+                    && (self.folder_of(target).is_some() || self.archived_selected()),
+                change: self.can_delete(target),
+                paste: self.paste_destination(target).is_some(),
+            },
             paths,
         };
         let focus = unsafe { GetFocus() };

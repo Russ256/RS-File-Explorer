@@ -264,7 +264,16 @@ Check 'Show more options opens for what is in a ZIP file' {
     (Find-MenuItem 'Properties') -and -not (Find-MenuItem 'Show more options')
 }
 Save-Screen '13-search-in-zip-more-options'
-Send-Keys '{ESC}'
+[System.Windows.Forms.Clipboard]::Clear()
+Click-Menu 'Copy'
+Check 'and Copy there, which the app leaves to Windows, copies the file' {
+    [System.Windows.Forms.Clipboard]::ContainsData('Shell IDList Array')
+}
+Start-Sleep 12
+Check 'which can still be pasted after a while' {
+    [System.Windows.Forms.Clipboard]::ContainsData('FileContents')
+}
+[System.Windows.Forms.Clipboard]::Clear()
 Click-Item 'zebraword packed.txt' -Right
 Click-Menu 'Properties'
 Start-Sleep 1
