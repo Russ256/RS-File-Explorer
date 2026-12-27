@@ -32,7 +32,7 @@ use crate::com::{
     Com, check, create, from_wide, from_wide_ptr, get, get_text, method, shell_folder, wide,
     wide_path,
 };
-use crate::fs_model::{Neighbour, Sharing};
+use crate::fs_model::{self, Neighbour, Sharing};
 use crate::registry::read_number;
 use crate::search;
 
@@ -170,7 +170,7 @@ fn look(say: &mut dyn FnMut(String) -> bool) -> Result<(), HRESULT> {
         check(parsed)?;
         let folder =
             get(|out| SHBindToObject(null_mut(), network, null_mut(), &IID_ISHELLFOLDER2, out));
-        ILFree(network);
+        // `network` isn't freed, as the process ends after this.
         let folder = folder?;
         // IShellFolder::EnumObjects
         let items: EnumObjects = method(folder.0, 4);
@@ -183,7 +183,7 @@ fn look(say: &mut dyn FnMut(String) -> bool) -> Result<(), HRESULT> {
             if next(items.0, 1, &mut item, null_mut()) != S_OK || item.is_null() {
                 return Ok(());
             }
-            let line = describe(&folder, item);
+            let line = describe(&folder, network, item);
             ILFree(item);
             if line.is_some_and(|line| !say(line)) {
                 return Ok(());
@@ -193,7 +193,11 @@ fn look(say: &mut dyn FnMut(String) -> bool) -> Result<(), HRESULT> {
 }
 
 /// The line for something in Network.
-unsafe fn describe(folder: &Com, item: *const ITEMIDLIST) -> Option<String> {
+unsafe fn describe(
+    folder: &Com,
+    network: *const ITEMIDLIST,
+    item: *const ITEMIDLIST,
+) -> Option<String> {
     type GetName =
         unsafe extern "system" fn(*mut c_void, *const ITEMIDLIST, u32, *mut STRRET) -> HRESULT;
     type GetDetails = unsafe extern "system" fn(
@@ -219,13 +223,24 @@ unsafe fn describe(folder: &Com, item: *const ITEMIDLIST) -> Option<String> {
         let mut found = found.str;
         text(result, &mut found).unwrap_or_default()
     };
-    let neighbour = Neighbour {
+    let id_list = || unsafe {
+        let whole = ILCombine(network, item);
+        let bytes = std::slice::from_raw_parts(whole.cast(), ILGetSize(whole) as usize);
+        let text = fs_model::hex(bytes);
+        ILFree(whole);
+        text
+    };
+    let mut neighbour = Neighbour {
         path: name(SHGDN_FORPARSING)?,
         category: detail(1),
         workgroup: detail(2),
         location: detail(3),
         icon: unsafe { icon_place(folder, item) }.unwrap_or_default(),
+        id_list: String::new(),
     };
+    if !neighbour.is_computer() {
+        neighbour.id_list = id_list();
+    }
     Some(neighbour.line(&name(SHGDN_NORMAL)?))
 }
 

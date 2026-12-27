@@ -47,7 +47,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, w};
 
-use crate::com::{Com, create, from_wide, from_wide_ptr, get, method, wide, wide_path};
+use crate::com::{Com, create, from_wide, from_wide_ptr, get, id_list_of, method, wide, wide_path};
 use crate::dnd;
 use crate::extensions::IID_IEXPLORERCOMMAND;
 use crate::fs_model::{self, ClassicItem, ShellCommand, ShellCommands};
@@ -1041,9 +1041,7 @@ fn items_menu(window: HWND, paths: &[PathBuf]) -> Option<Com> {
     // Defender isn't on it.
     let mut pidls = Vec::new();
     for path in paths {
-        let mut pidl: *mut ITEMIDLIST = null_mut();
-        let name = wide_path(path);
-        unsafe { SHParseDisplayName(name.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) };
+        let pidl = id_list_of(path);
         if pidl.is_null() {
             break;
         }

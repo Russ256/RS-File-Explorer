@@ -52,7 +52,7 @@ use windows_sys::core::{GUID, HRESULT, PCWSTR, w};
 use crate::archive;
 use crate::classic_menu::{self, DriveCommand, Errand, Prepared};
 use crate::cloud::{self, Cloud, Keep, Statuses, WM_CLOUD_STATUS};
-use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
+use crate::com::{from_wide, from_wide_ptr, id_list_of, wide, wide_path};
 use crate::details;
 use crate::dnd::{self, DropEvent};
 use crate::drives::{self, WM_DRIVE_READ};
@@ -7102,7 +7102,7 @@ impl App {
                     else {
                         break;
                     };
-                    size = if entry.is_dir {
+                    size = if entry.is_dir || self.showing_network() {
                         None
                     } else {
                         size.map(|s| s + entry.size)
@@ -8458,13 +8458,25 @@ impl App {
         }
     }
 
+    /// What `id_list_of` finds something by the soonest: for a device in Network its item ID list, and
+    /// otherwise its path.
+    fn with_id_list(&self, path: &Path) -> PathBuf {
+        let neighbours = self.neighbours.borrow();
+        let is_it = |found: &&Neighbour| {
+            fs_model::device_path(&found.path).is_some_and(|device| Path::new(device) == path)
+        };
+        match neighbours.iter().find(is_it) {
+            Some(found) => PathBuf::from(format!("{}{}", fs_model::ID_LIST, found.id_list)),
+            None => path.to_owned(),
+        }
+    }
+
     /// Does one of the things that an item has, or the usual one if `verb` is null, if only the
     /// shell knows the item: one inside a ZIP file or the like, or a device in Network.
     fn run_shell_item(&self, path: &Path, verb: PCWSTR) {
-        let path = wide_path(path);
         unsafe {
-            let mut pidl = null_mut();
-            if SHParseDisplayName(path.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) < 0 {
+            let pidl = id_list_of(&self.with_id_list(path));
+            if pidl.is_null() {
                 return;
             }
             let mut run: SHELLEXECUTEINFOW = std::mem::zeroed();
@@ -10195,7 +10207,10 @@ impl App {
         let paths = match target {
             _ if is_this_pc => vec![PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")],
             _ if is_network => vec![PathBuf::from(network::SHELL_FOLDER)],
-            _ => self.menu_paths(target),
+            _ => {
+                let paths = self.menu_paths(target);
+                paths.iter().map(|path| self.with_id_list(path)).collect()
+            }
         };
         if paths.is_empty() {
             return None;

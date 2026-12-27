@@ -2407,6 +2407,9 @@ pub struct Neighbour {
     pub location: String,
     /// Where its icon is: a file, and the number in that.
     pub icon: (String, i32),
+    /// What the shell itself calls a device, its item ID list, as `hex` has it. From the path
+    /// alone, the shell would have to look for the device again, which takes many seconds.
+    pub id_list: String,
 }
 
 impl Neighbour {
@@ -2432,7 +2435,7 @@ impl Neighbour {
             &self.icon.0,
         ];
         let texts = texts.map(|text| clean(text)).join("\t");
-        format!("{path}\t{texts}\t{}", self.icon.1)
+        format!("{path}\t{texts}\t{}\t{}", self.icon.1, self.id_list)
     }
 
     pub fn from_line(line: &str) -> Option<Neighbour> {
@@ -2443,6 +2446,7 @@ impl Neighbour {
             workgroup: parts.next()?,
             location: parts.next()?,
             icon: (parts.next()?, parts.next()?.parse().ok()?),
+            id_list: parts.next()?,
         };
         parts.next().is_none().then_some(neighbour)
     }
@@ -2465,6 +2469,27 @@ impl Neighbour {
             ..Drive::default()
         }
     }
+}
+
+/// What an item ID list has in place of a path, before `hex` of it. No path starts with it.
+pub const ID_LIST: &str = "id-list:";
+
+/// Bytes as text.
+pub fn hex(bytes: &[u8]) -> String {
+    let digit = |half: u8| char::from_digit(half as u32, 16).unwrap_or_default();
+    (bytes.iter())
+        .flat_map(|byte| [digit(byte >> 4), digit(byte & 15)])
+        .collect()
+}
+
+/// The bytes that `hex` made such text of.
+pub fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digits: Option<Vec<u8>> = text
+        .chars()
+        .map(|digit| digit.to_digit(16).map(|half| half as u8))
+        .collect();
+    let digits = digits.filter(|digits| digits.len() % 2 == 0)?;
+    Some(digits.chunks(2).map(|two| two[0] << 4 | two[1]).collect())
 }
 
 /// The shell's path of a device in Network, from the name of its entry. None for anything else.
@@ -3494,6 +3519,7 @@ mod tests {
             workgroup: "WORKGROUP".into(),
             location: "Network".into(),
             icon: ("C:\\imageres.dll".into(), -104),
+            id_list: String::new(),
         };
         let line = computer.line("NAS");
         assert_eq!(Neighbour::from_line(&line).as_ref(), Some(&computer));
@@ -3504,9 +3530,13 @@ mod tests {
         let device = Neighbour {
             path: "::{F0}\\Provider\\uuid:1".into(),
             category: "Media\tDevices".into(),
+            id_list: hex(&[0, 10, 255]),
             ..Neighbour::default()
         };
         let read = Neighbour::from_line(&device.line("TV 1\\2")).unwrap();
+        assert_eq!(read.id_list, "000aff");
+        assert_eq!(from_hex(&read.id_list), Some(vec![0, 10, 255]));
+        assert_eq!((from_hex("0"), from_hex("0g")), (None, None));
         assert_eq!(read.category, "Media Devices");
         let entry = read.entry();
         assert_eq!((entry.file_name(), entry.is_dir), ("TV 1/2", false));

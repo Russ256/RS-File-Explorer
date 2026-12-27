@@ -227,6 +227,12 @@ try {
     $pretend.Start()
     if (Wait-For { Find-Item 'Pretend router' } 60) {
         Click-Item 'Pretend router' -Right
+        # The shell takes about eight seconds if it has to look for the device again.
+        $time = [Diagnostics.Stopwatch]::StartNew()
+        Wait-For { Get-Names } | Out-Null
+        $took = $time.ElapsedMilliseconds
+        Write-Host "      the menu of a device after $took ms"
+        Check 'the menu of a device opens soon' { $took -lt 5000 }
         Check 'a device has the menu that Explorer has for it' {
             $names = "$(Get-Names)"
             $names -like '*View device webpage*Properties*' -and $names -notlike '*Copy as path*'

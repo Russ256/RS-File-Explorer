@@ -10,11 +10,14 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::E_FAIL;
 use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    ILFree, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
-    SHGetFileInfoW, SHParseDisplayName,
+    ILClone, ILFree, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_PIDL, SHGFI_SMALLICON,
+    SHGFI_SYSICONINDEX, SHGetFileInfoW, SHParseDisplayName,
 };
 use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
+
+use crate::fs_model;
 
 pub const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
 
@@ -61,6 +64,22 @@ impl Com {
             query(self.0, kind, out)
         })
     }
+}
+
+/// What the shell itself calls the item that has a path, or that `ID_LIST` stands before. Null if
+/// there is none; otherwise to be freed with `ILFree`.
+pub fn id_list_of(path: &Path) -> *mut ITEMIDLIST {
+    let text = path.to_string_lossy();
+    if let Some(bytes) = text
+        .strip_prefix(fs_model::ID_LIST)
+        .and_then(fs_model::from_hex)
+    {
+        return unsafe { ILClone(bytes.as_ptr().cast()) };
+    }
+    let mut id_list = null_mut();
+    let name = wide_path(path);
+    unsafe { SHParseDisplayName(name.as_ptr(), null_mut(), &mut id_list, 0, null_mut()) };
+    id_list
 }
 
 /// Calls something that hands out a COM object.
