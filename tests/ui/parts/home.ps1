@@ -394,6 +394,34 @@ function Check-Start([string] $title) {
     $new | Stop-Process
     Focus-App
 }
+# What is seen of Home while the app opens: it shouldn't be blank and fill in later. Looks at the
+# place of the first folder's icon as often as it can, from when the window is there.
+function Watch-Opening {
+    $time = [Diagnostics.Stopwatch]::StartNew()
+    $new = Start-Process $Exe -PassThru
+    while (-not ($place = [Native]::OpenedPage($new.Id)) -and $time.ElapsedMilliseconds -lt 10000) { }
+    $shown = $time.ElapsedMilliseconds
+    $seen = New-Object System.Drawing.Bitmap 100, 100
+    $canvas = [System.Drawing.Graphics]::FromImage($seen)
+    $white = [System.Drawing.Color]::White.ToArgb()
+    $blank = $filled = 0
+    $last = $shown
+    while ($place -and $time.ElapsedMilliseconds -lt $shown + 1500) {
+        $canvas.CopyFromScreen($place[0], $place[1], 0, 0, $seen.Size)
+        # Beside the folders it is always white, but not until the window has faded in.
+        if ($seen.GetPixel(4, 75).ToArgb() -ne $white) { continue }
+        $icon = foreach ($x in 45, 55, 65, 75) { foreach ($y in 60, 70, 80, 90) { $seen.GetPixel($x, $y).ToArgb() } }
+        if ($icon -ne $white) { $filled++ } else { $blank++; $last = $time.ElapsedMilliseconds }
+    }
+    $canvas.Dispose()
+    $seen.Dispose()
+    Write-Host "      shown after $shown ms, then blank $blank times, until $last ms, and filled $filled times"
+    $new | Stop-Process
+    Focus-App
+    $filled -and -not $blank
+}
+$opened = 1..3 | ForEach-Object { Watch-Opening }
+Check 'Home is there as soon as the window is' { $opened -notcontains $false }
 Send-Keys '^+8'
 Check-Start 'Home'
 Send-Keys '^+7'

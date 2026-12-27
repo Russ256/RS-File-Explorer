@@ -207,6 +207,24 @@ public static class Native {
         return FindWindowExW(main, IntPtr.Zero, "RsFileExplorerPage", null);
     }
 
+    // Where the contents pane of a process' window is, once the window is on the screen. Asks the
+    // window nothing, so it doesn't wait for the app.
+    public static int[] OpenedPage(int process) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr window, IntPtr data) {
+            IntPtr owner = Marshal.AllocHGlobal(4);
+            GetWindowThreadProcessId(window, owner);
+            bool its = Marshal.ReadInt32(owner) == process;
+            Marshal.FreeHGlobal(owner);
+            if (its && IsWindowVisible(window) && Class(window) == "RsFileExplorerWindow") found = window;
+            return found == IntPtr.Zero;
+        }, IntPtr.Zero);
+        if (found == IntPtr.Zero) return null;
+        RECT rect;
+        GetWindowRect(Page(found), out rect);
+        return new int[] { rect.Left, rect.Top };
+    }
+
     static IntPtr List(IntPtr main) {
         return FindWindowExW(Page(main), IntPtr.Zero, "SysListView32", null);
     }
