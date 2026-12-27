@@ -5,7 +5,7 @@
 set -euo pipefail
 
 # Each machine builds the app and runs some of the parts of the tests, chosen so that all take
-# about as long. GitHub charges for the minutes of each, rounded up.
+# about as long.
 all='[
   {"name": "files", "parts": "files,linux,cloud,menus,tree"},
   {"name": "search", "parts": "search,home,drives"},

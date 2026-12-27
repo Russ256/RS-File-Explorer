@@ -2,12 +2,10 @@
 # The pictures it takes are kept with the run for a week.
 name: Windows UI
 
-# Windows machines use up the Actions allowance fastest, so drafts aren't tested: the tests run when
-# a pull request is marked ready for review, and for what is pushed to it after that. A draft can't
-# be merged. To test one, start this by hand on its branch with only the parts that matter.
+# Every push to a pull request is tested in full. For a quicker answer about some parts, start this
+# by hand on a branch with only those.
 on:
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
     # This looks at the whole pull request. The "plan" job looks at what was pushed.
     paths-ignore: ['**.md']
   workflow_dispatch:
@@ -27,7 +25,6 @@ concurrency:
 
 jobs:
   plan:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

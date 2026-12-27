@@ -1,6 +1,6 @@
 # Claude reviews each pull request once, when it is opened or marked ready for review, and again
-# if it is reopened. It doesn't review again after each push, or when it has been a draft again in
-# between, to save usage: comment "@claude review" for that.
+# if it is reopened. It doesn't review again after each push, to save usage: comment
+# "@claude review" for that.
 # It doesn't review pull requests from forks, as GitHub gives those no secrets to sign in with.
 # README.md says what has to be set up.
 name: Claude review
@@ -31,7 +31,7 @@ jobs:
       # makes one without.
       - name: Look for an earlier review
         id: earlier
-        if: github.event.action == 'synchronize' || github.event.action == 'ready_for_review'
+        if: github.event.action == 'synchronize'
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}

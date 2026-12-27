@@ -221,11 +221,6 @@ The app icon is `assets/icon.ico`, drawn by `assets/make_icon.py` (needs Pillow)
 GitHub checks the formatting, unit tests and Clippy for each pull request, and again when it is
 merged (`.github/workflows/ci.yml`).
 
-The app is also tested on real Windows (`windows-ui.yml`) when a pull request is marked ready for
-review, and after each push from then on. Drafts aren't, to save Windows minutes: work on a pull
-request as a draft, and mark it ready when it is finished. To test a draft, or only some parts, run
-Windows UI by hand from the Actions tab.
-
 Claude reviews each pull request when it is opened or marked ready for review
 (`claude-review.yml`), and then shows in its Reviewers list. If it is opened with conflicts, the
 review comes when they are resolved. Claude doesn't review drafts, pull requests from forks, or
