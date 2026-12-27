@@ -1238,7 +1238,7 @@ function Get-ButtonIcons {
 }
 
 # Whether the toolbars' buttons are as wide as they should be at a scaling, and show whole icons.
-# One that is too narrow for its icon has a dot instead.
+# With the wrong font a button has a dot instead.
 function Test-ButtonIcons([double] $scale) {
     $script:icons = Get-ButtonIcons
     $wrong = foreach ($button in $script:icons -split ' ') {
