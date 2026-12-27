@@ -7731,20 +7731,12 @@ impl App {
         if fs_model::is_drive_root(&root) {
             // Windows says so itself if it is too long or the like. An empty one takes the name off.
             let typed = typed.trim();
-            let was = classic_menu::drive_name(&root);
-            eprintln!("typed {typed}, was {was}");
             if typed != classic_menu::drive_name(&root)
                 && classic_menu::rename_drive(self.main, &root, typed)
             {
                 self.sync_drives();
                 unsafe { InvalidateRect(self.list, null(), 1) };
             }
-            let info = shell_info(&wide(&root), 0, SHGFI_DISPLAYNAME);
-            let (now, name) = (
-                from_wide(&info.szDisplayName),
-                classic_menu::drive_name(&root),
-            );
-            eprintln!("now {now}, {name}");
             return;
         }
         let old_name = path

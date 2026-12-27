@@ -763,9 +763,7 @@ pub fn rename_drive(owner: HWND, root: &str, name: &str) -> bool {
             ) -> HRESULT = method(folder.0, 12);
             let (item, name) = (ILFindLastID(pidl), wide(name));
             let how = SHGDN_INFOLDER | SHGDN_FOREDITING;
-            let result = set_name(folder.0, owner, item, name.as_ptr(), how, null_mut());
-            eprintln!("rename {root}: {result:x}");
-            result >= 0
+            set_name(folder.0, owner, item, name.as_ptr(), how, null_mut()) >= 0
         });
         ILFree(pidl);
         done

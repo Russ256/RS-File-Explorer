@@ -106,17 +106,6 @@ try {
     Save-Screen '21-drive-renaming'
     Send-Keys 'RENAMED{ENTER}'
     Check 'a drive can be renamed' { (Get-Label) -eq 'RENAMED' -and (Find-InTree 'RENAMED (T:)') }
-    Write-Host "      label now: $(Get-Label)"
-    Get-Content $complaints | Write-Host
-    $shellItem = (New-Object -ComObject Shell.Application).NameSpace('T:\').Self
-    try { $shellItem.Name = 'BYSHELL' } catch { Write-Host "      the shell says $_" }
-    Start-Sleep 2
-    Write-Host "      after the shell: $(Get-Label), $($shellItem.Name)"
-    $x, $y = [Native]::RootRow($app.MainWindowHandle, 'This PC')
-    Click-At $x $y
-    Send-Keys '{F5}'
-    Write-Host "      after F5: $([Native]::TreeRows($app.MainWindowHandle).Name -like '*(T:)')"
-    throw 'end of the probe'
     Click-InTree 'RENAMED (T:)' -Right
     Click-Menu 'Show more options'
     Click-Menu 'Rename'
