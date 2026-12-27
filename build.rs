@@ -48,7 +48,8 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 /// boxes with two lines of text are BS_TOP and BS_MULTILINE.
 ///
 /// Id 5 is the Choose Details dialog, for details.rs. Its styles are WS_POPUP, WS_CAPTION,
-/// WS_SYSMENU, DS_MODALFRAME and DS_SHELLFONT. Those of its list are WS_CHILD, WS_VISIBLE,
+/// WS_SYSMENU, DS_MODALFRAME, DS_SHELLFONT and DS_CENTER, which opens it in the middle of the screen
+/// that the window is on, as in File Explorer. Those of its list are WS_CHILD, WS_VISIBLE,
 /// WS_BORDER, WS_TABSTOP, LVS_REPORT, LVS_SINGLESEL, LVS_SHOWSELALWAYS and LVS_NOCOLUMNHEADER,
 /// that of the box for the width is ES_NUMBER, and that of the line SS_ETCHEDHORZ.
 const DIALOGS: &str = r#"
@@ -97,7 +98,7 @@ BEGIN
     AUTOCHECKBOX "Always &search file names and contents (this might take several minutes)", 133, 14, 101, 212, 22, 0x00002400
 END
 5 DIALOGEX 0, 0, 230, 268
-STYLE 0x80C800C8
+STYLE 0x80C808C8
 CAPTION "Choose Details"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN

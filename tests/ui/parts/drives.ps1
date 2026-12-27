@@ -257,6 +257,12 @@ try {
     Click-At $x $y -Right
     Click-Menu 'More...'
     Check 'More on the headings opens Choose Details' { Find-Window 'Choose Details' }
+    Check 'it is in the middle of the screen, as in File Explorer' {
+        $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        $box = (Find-Window 'Choose Details').Current.BoundingRectangle
+        [Math]::Abs($box.Left + $box.Right - $area.Left - $area.Right) -le 3 -and
+            [Math]::Abs($box.Top + $box.Bottom - $area.Top - $area.Bottom) -le 3
+    }
     Send-Keys '{DOWN 5} %u%u%u%u%u'
     Save-Screen '21-choose-details'
     # Name keeps its tick.
