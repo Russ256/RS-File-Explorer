@@ -1,27 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A package that adds commands to the right-click menu, for parts/extensions.ps1. -->
+<!-- A package that adds commands to the right-click menu, for parts/extensions.ps1. As with those of
+     programs that are installed in the ordinary way, its files are in another folder than this one. -->
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
          xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
          xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
          xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-         IgnorableNamespaces="uap com desktop4 desktop5 rescap">
+         IgnorableNamespaces="uap uap10 com desktop4 desktop5 rescap">
   <Identity Name="RsfeTestExtension" Publisher="CN=RsfeTest" Version="1.0.0.0" ProcessorArchitecture="neutral" />
   <Properties>
     <DisplayName>Test Extension</DisplayName>
     <PublisherDisplayName>Test</PublisherDisplayName>
     <Logo>logo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
   </Properties>
   <Dependencies>
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.18362.0" MaxVersionTested="10.0.26100.0" />
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
   </Dependencies>
   <Resources><Resource Language="en-us" /></Resources>
-  <Capabilities><rescap:Capability Name="runFullTrust" /></Capabilities>
+  <Capabilities><rescap:Capability Name="runFullTrust" /><rescap:Capability Name="unvirtualizedResources" /></Capabilities>
   <Applications>
-    <Application Id="App" Executable="Extension.exe" EntryPoint="Windows.FullTrustApplication">
+    <Application Id="App" Executable="Extension.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
       <uap:VisualElements DisplayName="Test Extension" Description="Test" BackgroundColor="#0067C0"
-                          Square150x150Logo="logo.png" Square44x44Logo="logo.png" />
+                          Square150x150Logo="logo.png" Square44x44Logo="logo.png" AppListEntry="none" />
       <Extensions>
         <com:Extension Category="windows.comServer">
           <com:ComServer>
@@ -36,6 +39,9 @@
             <desktop4:ItemType Type="*">
               <desktop4:Verb Id="One" Clsid="5f3b6f0a-0b0c-4d5e-9b1a-0c6f4a1e7d01" />
             </desktop4:ItemType>
+            <desktop5:ItemType Type=".log">
+              <desktop5:Verb Id="Two" Clsid="5f3b6f0a-0b0c-4d5e-9b1a-0c6f4a1e7d02" />
+            </desktop5:ItemType>
             <desktop5:ItemType Type="Directory">
               <desktop5:Verb Id="One" Clsid="5f3b6f0a-0b0c-4d5e-9b1a-0c6f4a1e7d01" />
               <desktop5:Verb Id="Two" Clsid="5f3b6f0a-0b0c-4d5e-9b1a-0c6f4a1e7d02" />

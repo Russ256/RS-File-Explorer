@@ -17,6 +17,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GdiFlush, HBITMAP, SelectObject,
 };
+use windows_sys::Win32::Storage::Packaging::Appx::GetPackagePathByFullName;
 use windows_sys::Win32::System::Com::*;
 use windows_sys::Win32::System::Registry::{
     HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
@@ -92,6 +93,8 @@ struct Item {
 struct App {
     title: String,
     icon: Option<Picture>,
+    /// Whether they are on a submenu.
+    together: bool,
     /// One for each of its commands that suits the items. None until it is known, and for one
     /// that isn't to be shown.
     items: Vec<Option<Item>>,
@@ -177,6 +180,14 @@ impl Extensions {
         }
     }
 
+    /// Whether any app package has commands for items of these kinds, Windows Terminal's included.
+    pub fn are_there(kinds: &[MenuItemKind]) -> bool {
+        packages().iter().any(|package| {
+            let mut extensions = package.extensions.iter();
+            extensions.any(|extension| extension.suits(kinds) && !is_blocked(&extension.class))
+        })
+    }
+
     /// Adds the items to the end of a menu. Returns whether there are any.
     pub fn add_to(&self, menu: HMENU) -> bool {
         let left = LONGEST_WAIT.saturating_sub(self.asked.elapsed());
@@ -199,8 +210,7 @@ impl Extensions {
                 command,
                 path: Vec::new(),
             };
-            // As in Explorer, an app with several has them on a submenu under its name.
-            let together = (items.len() > 1).then(|| unsafe { CreatePopupMenu() });
+            let together = about.together.then(|| unsafe { CreatePopupMenu() });
             for (command, item) in items {
                 self.add(together.unwrap_or(menu), item, place(command));
             }
@@ -340,12 +350,14 @@ fn start(shared: &Arc<Shared>, paths: &Arc<Vec<PathBuf>>, kinds: &[MenuItemKind]
                 };
                 threads.push((place, format!("{{{class}}}"), package.folder.clone()));
             }
-            let icon = (classes.len() > 1)
-                .then(|| app_icon(&package.full_name, id, icon_size))
-                .flatten();
+            // As in Explorer, an app with several has them on a submenu under its name, also if all
+            // but one turn out to be hidden, as OneDrive's can be.
+            let together = classes.len() > 1;
+            let icon = together.then(|| app_icon(&package, id, icon_size));
             apps.push(App {
                 title: resource_text(&package.title).replace('&', "&&"),
-                icon,
+                icon: icon.flatten(),
+                together,
                 items: classes.iter().map(|_| None).collect(),
             });
         }
@@ -523,13 +535,29 @@ fn read_package(full_name: String) -> Option<Package> {
     let folder = registry::read_text(HKEY_CURRENT_USER, &key, w!("PackageRootFolder"))?;
     let folder = PathBuf::from(folder);
     let title = registry::read_text(HKEY_CURRENT_USER, &key, w!("DisplayName"));
-    let manifest = std::fs::read(folder.join("AppxManifest.xml")).unwrap_or_default();
+    // Programs that are installed in the ordinary way, such as OneDrive, can have a package too. Its
+    // files, which its commands and icons are in, are then in the program's folder, but the
+    // manifest isn't.
+    let manifest = (manifest_folder(&full_name)
+        .into_iter()
+        .chain([folder.clone()]))
+    .find_map(|folder| std::fs::read(folder.join("AppxManifest.xml")).ok())
+    .unwrap_or_default();
     Some(Package {
         title: title.unwrap_or_default(),
         extensions: fs_model::menu_extensions(&String::from_utf8_lossy(&manifest)),
         folder,
         full_name,
     })
+}
+
+/// The folder that Windows keeps a package in.
+fn manifest_folder(full_name: &str) -> Option<PathBuf> {
+    let mut path = [0u16; 1024];
+    let mut length = path.len() as u32;
+    let name = wide(full_name);
+    let result = unsafe { GetPackagePathByFullName(name.as_ptr(), &mut length, path.as_mut_ptr()) };
+    (result == ERROR_SUCCESS).then(|| PathBuf::from(from_wide(&path)))
 }
 
 fn is_blocked(class: &str) -> bool {
@@ -556,10 +584,28 @@ fn resource_text(text: &str) -> String {
     }
 }
 
-fn app_icon(package: &str, app: &str, size: i32) -> Option<Picture> {
-    let family = fs_model::package_family(package)?;
+fn app_icon(package: &Package, app: &str, size: i32) -> Option<Picture> {
+    let family = fs_model::package_family(&package.full_name)?;
     let name = format!("shell:AppsFolder\\{family}!{app}");
-    open_with::icon_of(&name, size, SIIGBF_ICONONLY).map(Picture)
+    let icon = open_with::icon_of(&name, size, SIIGBF_ICONONLY).map(Picture);
+    // One that isn't on the Start menu isn't there, but its manifest names a picture.
+    icon.or_else(|| {
+        let logo = package
+            .extensions
+            .iter()
+            .find(|e| e.app == app)?
+            .logo
+            .as_str();
+        let (identity, _) = package.full_name.split_once('_')?;
+        // The picture is often there in several sizes only, with those in their names.
+        let resource = format!("ms-resource://{identity}/Files/{}", logo.replace('\\', "/"));
+        let found = resource_text(&format!("@{{{}?{resource}}}", package.full_name));
+        [found.as_str(), logo].into_iter().find_map(|file| {
+            let path = package.folder.join(file);
+            (!file.is_empty() && path.is_file())
+                .then(|| picture(&path.to_string_lossy(), &package.folder, size))?
+        })
+    })
 }
 
 /// The icon that a command names: a picture or, with a comma and a number, one in a program. Its

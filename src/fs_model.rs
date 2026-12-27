@@ -2200,6 +2200,8 @@ pub fn menu_direction(y: i32, height: i32, top: i32, bottom: i32) -> (bool, bool
 pub struct MenuExtension {
     /// The id, in its package, of the app that it belongs to.
     pub app: String,
+    /// The file with that app's picture, in the package.
+    pub logo: String,
     /// What it is for: "*" (files), ".txt", "Directory", "Directory\\Background" or "Drive".
     pub kinds: Vec<String>,
     /// The COM class that does it, without braces.
@@ -2239,6 +2241,7 @@ impl MenuExtension {
 pub fn menu_extensions(manifest: &str) -> Vec<MenuExtension> {
     let mut found: Vec<MenuExtension> = Vec::new();
     let mut app = String::new();
+    let mut logo = String::new();
     let mut kind = None;
     let mut rest = manifest;
     while let Some(start) = rest.find('<') {
@@ -2257,6 +2260,12 @@ pub fn menu_extensions(manifest: &str) -> Vec<MenuExtension> {
         let name = name.unwrap_or_default().trim_matches('/');
         match name.rsplit(':').next().unwrap_or_default() {
             "Application" => app = xml_attribute(tag, "Id").unwrap_or_default(),
+            // Before the app's extensions. Its end tag has no attributes.
+            "VisualElements" => {
+                if let Some(file) = xml_attribute(tag, "Square44x44Logo") {
+                    logo = file;
+                }
+            }
             "ItemType" => kind = xml_attribute(tag, "Type"),
             "Verb" => {
                 let (Some(kind), Some(class)) = (&kind, xml_attribute(tag, "Clsid")) else {
@@ -2267,6 +2276,7 @@ pub fn menu_extensions(manifest: &str) -> Vec<MenuExtension> {
                     Some(extension) => extension.kinds.push(kind.clone()),
                     None => found.push(MenuExtension {
                         app: app.clone(),
+                        logo: logo.clone(),
                         kinds: vec![kind.clone()],
                         class,
                     }),
@@ -3771,6 +3781,7 @@ mod tests {
 <Package xmlns="x"><Identity Name="A" Version="1.0.0.0"/>
  <Applications>
   <Application Id="App" Executable="a.exe">
+   <uap:VisualElements DisplayName="A" Square44x44Logo="Assets\Logo.png"><uap:DefaultTile/></uap:VisualElements>
    <Extensions>
     <uap:Extension Category="windows.fileTypeAssociation">
      <uap3:Verb Id="print">Print</uap3:Verb>
@@ -3795,6 +3806,7 @@ mod tests {
 </Package>"#;
         let extension = |class: &str, kinds: &[&str]| MenuExtension {
             app: "App".into(),
+            logo: "Assets\\Logo.png".into(),
             kinds: kinds.iter().map(|k| k.to_string()).collect(),
             class: format!("{class}-89AB-CDEF-0123-456789ABCDEF"),
         };
@@ -3815,6 +3827,7 @@ mod tests {
         use MenuItemKind::*;
         let extension = |kinds: &[&str]| MenuExtension {
             app: String::new(),
+            logo: String::new(),
             kinds: kinds.iter().map(|k| k.to_string()).collect(),
             class: String::new(),
         };

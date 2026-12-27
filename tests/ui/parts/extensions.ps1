@@ -19,8 +19,9 @@ function Get-Started {
         Where-Object CommandLine -like '*--more-options*').Count
 }
 try {
-    New-Item -ItemType Directory -Force $package | Out-Null
-    Copy-Item "$PSScriptRoot\..\extension\AppxManifest.xml" $package
+    # The package's own folder only has the manifest.
+    New-Item -ItemType Directory -Force "$package\manifest" | Out-Null
+    Copy-Item "$PSScriptRoot\..\extension\AppxManifest.xml" "$package\manifest"
     $logo = New-Object System.Drawing.Bitmap 150, 150
     $canvas = [System.Drawing.Graphics]::FromImage($logo)
     $canvas.Clear([System.Drawing.Color]::SeaGreen)
@@ -30,7 +31,8 @@ try {
         -OutputAssembly "$package\Extension.exe" -OutputType WindowsApplication
     # Lets a package be installed that isn't signed.
     reg.exe add $developer /v AllowDevelopmentWithoutDevLicense /t REG_DWORD /d 1 /f | Out-Null
-    Add-AppxPackage -Register "$package\AppxManifest.xml"
+    Copy-Item "$package\logo.png" "$package\manifest"
+    Add-AppxPackage -Register "$package\manifest\AppxManifest.xml" -ExternalLocation $package
     foreach ($key in $oldCommands) {
         $what = if ($key -like '*Background*') { '%V' } else { '%1' }
         reg.exe add $key /ve /d 'Old test command' /f | Out-Null
@@ -53,6 +55,12 @@ try {
         (Find-MenuItem 'Show more options') -and -not (Find-MenuItem 'Test command')
     }
     Send-Keys '{ESC}'
+    Click-Item 'events.log' -Right
+    Click-Menu 'Test Extension'
+    Check 'and leaves the others on their submenu, also if there is one' {
+        (Find-MenuItem 'Test command') -and -not (Find-MenuItem 'Test submenu')
+    }
+    Send-Keys '{ESC}{ESC}'
     Click-Item 'Alpha' -Right
     Click-Menu 'Test Extension'
     Check 'several commands are on a submenu with the name of the app' { Find-MenuItem 'Test submenu' }
@@ -86,6 +94,17 @@ try {
     Click-Item 'Alpha'
     Send-Keys '+{F10}'
     Check 'Shift+F10 opens all the options' { (Find-MenuItem 'Properties') -and -not (Get-MenuButtons) }
+    Check 'with those of app packages' {
+        (Find-MenuItem 'Test command') -and (Find-MenuItem 'Test submenu') -and (Find-MenuItem 'Open in Terminal')
+    }
+    Check 'and Open in new window, after Open' {
+        $names = @([Native]::MenuItems().Name)
+        $names[[array]::IndexOf($names, 'Open') + 1] -eq 'Open in new window'
+    }
+    $class = 'Registry::HKEY_CLASSES_ROOT\CLSID\{09A47860-11B0-4DA5-AFA5-26D86198A780}'
+    if (Test-Path "$class\InprocServer32") {
+        Check 'and Scan with Microsoft Defender' { Find-MenuItem 'Scan with Microsoft Defender...' }
+    }
     Save-Screen '17-more-options-folder'
     Click-Menu 'Open'
     Check 'Open there opens a folder in the window' { $app.Refresh(); $app.MainWindowTitle -like 'Alpha - *' }

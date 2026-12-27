@@ -53,9 +53,10 @@ public class Command : IExplorerCommand {
     public int GetIcon(IShellItemArray items, out string icon) { icon = "logo.png"; return 0; }
     public int GetToolTip(IShellItemArray items, out string tip) { tip = null; return NotImplemented; }
     public int GetCanonicalName(out Guid name) { name = Guid.Empty; return 0; }
-    // Hidden for the file that is named so.
+    // Hidden for the file that is named so, and the one with a submenu for logs.
     public int GetState(IShellItemArray items, bool canBeSlow, out uint state) {
-        state = Name(items, 0).EndsWith("picture.png") ? 2u : 0u;
+        string name = Name(items, 0);
+        state = name.EndsWith("picture.png") || (commands.Length > 0 && name.EndsWith(".log")) ? 2u : 0u;
         return 0;
     }
     public int GetFlags(out uint flags) { flags = commands.Length > 0 ? 1u : 0u; return 0; }

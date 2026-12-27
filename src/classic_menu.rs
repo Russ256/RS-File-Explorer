@@ -23,9 +23,10 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessId, TerminateProcess,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::core::{BOOL, GUID, HRESULT, w};
+use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, w};
 
 use crate::com::{Com, from_wide, get, method, wide_path};
 use crate::dnd;
@@ -45,6 +46,14 @@ const IID_ISHELLFOLDER: GUID = GUID::from_u128(0x000214e6_0000_0000_c000_0000000
 /// The commands that the menu can use.
 const FIRST: u32 = 1;
 const LAST: u32 = 0x7FFF;
+/// The app's own command, which Windows only has in Explorer: Open in new window.
+const NEW_WINDOW: u32 = LAST + 1;
+const NEW_WINDOW_TEXT: PCWSTR = w!("@windows.storage.dll,-8517");
+
+/// How long to wait for the commands of app packages. Windows gets them ready on threads of its
+/// own, which start with the first menu in a process, and until then leaves them off the menus.
+/// It takes them up to a second, and nothing says when they are done.
+const LONGEST_WAIT: Duration = Duration::from_millis(1000);
 
 /// How long the process stays after its last window has closed, for extensions that go on
 /// working without telling Windows, as they can in Explorer.
@@ -65,6 +74,8 @@ pub struct Request {
     pub background: bool,
     /// Whether to have the commands that are only there with Shift held.
     pub extended: bool,
+    /// Whether app packages have commands for them, which can turn out to be hidden.
+    pub packaged: bool,
     /// What the app does itself.
     pub app_can: ShellCommands,
 }
@@ -85,6 +96,7 @@ pub fn track(owner: HWND, message: u32, made: u32, request: &Request) -> Option<
     let flags = [
         request.background,
         request.extended,
+        request.packaged,
         request.app_can.open,
         request.app_can.change,
         request.app_can.paste,
@@ -214,7 +226,7 @@ fn show() -> Option<()> {
         y: number()? as i32,
     };
     let mut flag = || Some(number()? != 0);
-    let (background, extended) = (flag()?, flag()?);
+    let (background, extended, packaged) = (flag()?, flag()?, flag()?);
     let app_can = ShellCommands {
         open: flag()?,
         change: flag()?,
@@ -232,21 +244,9 @@ fn show() -> Option<()> {
             SHSetThreadRef(alive);
         }
 
-        let shell_menu = if background {
-            background_menu(paths.first()?)?
-        } else {
-            let items = dnd::shell_items(&paths)?;
-            dnd::bind(&items, &BHID_SFUIObject, &IID_ICONTEXTMENU)?
-        };
-        if background {
-            // For New on it, whose items are named in the app.
-            new_menu::set_site(&shell_menu, |path, edit| {
-                if edit {
-                    tell(MADE, &path.to_string_lossy());
-                }
-            });
-        }
-        let menu = CreatePopupMenu();
+        // Not the app's until the menu is ready: the app can't be used while a window that it owns
+        // doesn't answer.
+        let window = owner_window(app)?;
         let mut flags = CMF_NORMAL;
         if !background {
             flags |= CMF_ITEMMENU;
@@ -257,19 +257,34 @@ fn show() -> Option<()> {
         if app_can.change {
             flags |= CMF_CANRENAME;
         }
-        // IContextMenu::QueryContextMenu
-        let fill: unsafe extern "system" fn(*mut c_void, HMENU, u32, u32, u32, u32) -> HRESULT =
-            method(shell_menu.0, 3);
-        if fill(shell_menu.0, menu, 0, FIRST, LAST, flags) < 0 {
-            return None;
+        let (mut shell_menu, mut menu) = make_menu(window, &paths, background, flags)?;
+        let start = Instant::now();
+        while packaged && start.elapsed() < LONGEST_WAIT && !has_packaged(&shell_menu, menu) {
+            wait_handling_messages(100);
+            // One that has been made doesn't get them any more.
+            let Some(next) = make_menu(window, &paths, background, flags) else {
+                break;
+            };
+            DestroyMenu(menu);
+            (shell_menu, menu) = next;
+        }
+        if app_can.open && paths[0].is_dir() {
+            add_new_window(&shell_menu, menu);
+        }
+        if background {
+            // For New on it, whose items are named in the app.
+            new_menu::set_site(&shell_menu, |path, edit| {
+                if edit {
+                    tell(MADE, &path.to_string_lossy());
+                }
+            });
         }
         MENU.set((
             shell_menu.query(&IID_ICONTEXTMENU3).ok(),
             shell_menu.query(&IID_ICONTEXTMENU2).ok(),
         ));
 
-        // Made only now: as the app owns it, the app can't be used while this doesn't answer.
-        let window = owner_window(app)?;
+        SetWindowLongPtrW(window, GWLP_HWNDPARENT, app as isize);
         SetForegroundWindow(window);
         tell(OPENED, "");
         let how = TPM_RETURNCMD | TPM_RIGHTBUTTON;
@@ -277,8 +292,13 @@ fn show() -> Option<()> {
         // Before what was picked can open a window.
         SetForegroundWindow(app);
         let command = picked.checked_sub(FIRST);
-        let for_app = command
-            .and_then(|command| ShellCommand::from_verb(&verb(&shell_menu, command), app_can))
+        let for_app = if picked == NEW_WINDOW {
+            Some(ShellCommand::NewWindow)
+        } else {
+            command
+                .and_then(|command| ShellCommand::from_verb(&verb(&shell_menu, command), app_can))
+        };
+        let for_app = for_app
             .and_then(|command| ShellCommand::ALL.iter().position(|&known| known == command));
         let what = for_app.map_or(ENDED, |index| FIRST_COMMAND + index);
         tell(PICKED, &what.to_string());
@@ -311,6 +331,116 @@ fn show() -> Option<()> {
         finish(|| references.read_volatile() > before);
     }
     Some(())
+}
+
+/// Makes the menu, as Windows has it and as one that can be shown.
+unsafe fn make_menu(
+    window: HWND,
+    paths: &[PathBuf],
+    background: bool,
+    flags: u32,
+) -> Option<(Com, HMENU)> {
+    unsafe {
+        let shell_menu = if background {
+            background_menu(paths.first()?)?
+        } else {
+            items_menu(window, paths)?
+        };
+        let menu = CreatePopupMenu();
+        // IContextMenu::QueryContextMenu
+        let fill: unsafe extern "system" fn(*mut c_void, HMENU, u32, u32, u32, u32) -> HRESULT =
+            method(shell_menu.0, 3);
+        if fill(shell_menu.0, menu, 0, FIRST, LAST, flags) < 0 {
+            DestroyMenu(menu);
+            return None;
+        }
+        Some((shell_menu, menu))
+    }
+}
+
+/// The verbs on a menu, with their places. Not those on its submenus.
+unsafe fn verbs(shell_menu: &Com, menu: HMENU) -> impl Iterator<Item = (u32, String)> {
+    let count = unsafe { GetMenuItemCount(menu) }.max(0);
+    (0..count).filter_map(move |place| unsafe {
+        let id = GetMenuItemID(menu, place);
+        let command = (FIRST..=LAST).contains(&id).then(|| id - FIRST)?;
+        Some((place as u32, verb(shell_menu, command)))
+    })
+}
+
+/// Whether the commands of app packages are on a menu. Their verbs are their classes.
+unsafe fn has_packaged(shell_menu: &Com, menu: HMENU) -> bool {
+    unsafe { verbs(shell_menu, menu) }.any(|(_, verb)| verb.starts_with('{'))
+}
+
+/// Puts Open in new window after Open, as in Explorer. Windows leaves it out elsewhere.
+unsafe fn add_new_window(shell_menu: &Com, menu: HMENU) {
+    unsafe {
+        let mut open = None;
+        for (place, verb) in verbs(shell_menu, menu) {
+            match verb.as_str() {
+                "open" => open = Some(place),
+                "opennewwindow" => return,
+                _ => {}
+            }
+        }
+        let mut text = [0u16; 256];
+        let length = text.len() as u32;
+        let found = SHLoadIndirectString(NEW_WINDOW_TEXT, text.as_mut_ptr(), length, null());
+        if let Some(open) = open
+            && found >= 0
+        {
+            let flags = MF_BYPOSITION | MF_STRING;
+            InsertMenuW(menu, open + 1, flags, NEW_WINDOW as usize, text.as_ptr());
+        }
+    }
+}
+
+/// The menu of some items.
+fn items_menu(window: HWND, paths: &[PathBuf]) -> Option<Com> {
+    let parent = paths.first()?.parent();
+    if paths.iter().any(|path| path.parent() != parent) {
+        let items = dnd::shell_items(paths)?;
+        return dnd::bind(&items, &BHID_SFUIObject, &IID_ICONTEXTMENU);
+    }
+    // The menu of items in one folder can be told its window. Without one, Scan with Microsoft
+    // Defender isn't on it.
+    let mut pidls = Vec::new();
+    for path in paths {
+        let mut pidl: *mut ITEMIDLIST = null_mut();
+        let name = wide_path(path);
+        unsafe { SHParseDisplayName(name.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) };
+        if pidl.is_null() {
+            break;
+        }
+        pidls.push(pidl);
+    }
+    let menu = (pidls.len() == paths.len()).then(|| unsafe {
+        let folder = get(|out| SHBindToParent(pidls[0], &IID_ISHELLFOLDER, out, null_mut()));
+        let folder = folder.ok()?;
+        let children: Vec<_> = pidls.iter().map(|&pidl| ILFindLastID(pidl)).collect();
+        // IShellFolder::GetUIObjectOf
+        let get_object: unsafe extern "system" fn(
+            *mut c_void,
+            HWND,
+            u32,
+            *const *mut ITEMIDLIST,
+            *const GUID,
+            *mut u32,
+            *mut *mut c_void,
+        ) -> HRESULT = method(folder.0, 10);
+        let count = children.len() as u32;
+        let children = children.as_ptr();
+        get(|out| {
+            let kind = &IID_ICONTEXTMENU;
+            get_object(folder.0, window, count, children, kind, null_mut(), out)
+        })
+        .ok()
+    });
+    for pidl in pidls {
+        unsafe { ILFree(pidl) };
+    }
+    menu.flatten()
 }
 
 /// The menu of the empty space in a folder.
@@ -370,14 +500,9 @@ unsafe fn verb(menu: &Com, command: u32) -> String {
 /// in a ZIP file, so it also stays until something else is copied.
 unsafe fn finish(is_held: impl Fn() -> bool) {
     let mut idle = Instant::now();
-    let mut msg: MSG = unsafe { std::mem::zeroed() };
     while idle.elapsed() < LINGER {
         unsafe {
-            MsgWaitForMultipleObjects(0, null(), FALSE, 250, QS_ALLINPUT);
-            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            wait_handling_messages(250);
             let mut has_window = false;
             EnumWindows(Some(find_own), &raw mut has_window as LPARAM);
             let mut copied_by = 0;
@@ -388,6 +513,18 @@ unsafe fn finish(is_held: impl Fn() -> bool) {
             if has_window || copied_by == GetCurrentProcessId() || is_held() {
                 idle = Instant::now();
             }
+        }
+    }
+}
+
+/// Waits for messages, for at most so many milliseconds, and handles those there are.
+unsafe fn wait_handling_messages(longest: u32) {
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        MsgWaitForMultipleObjects(0, null(), FALSE, longest, QS_ALLINPUT);
+        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
 }
@@ -405,7 +542,7 @@ unsafe extern "system" fn find_own(window: HWND, found: LPARAM) -> BOOL {
 }
 
 /// Makes the window that gets the menu's messages. It is never shown, but is the size of the
-/// app's and belongs to that, so that the windows of extensions open in front of it.
+/// app's and is to belong to that, so that the windows of extensions open in front of it.
 unsafe fn owner_window(app: HWND) -> Option<HWND> {
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -425,7 +562,7 @@ unsafe fn owner_window(app: HWND) -> Option<HWND> {
             place.top,
             place.right - place.left,
             place.bottom - place.top,
-            app,
+            null_mut(),
             null_mut(),
             instance,
             null(),

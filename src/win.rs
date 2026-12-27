@@ -8423,6 +8423,12 @@ impl App {
     /// What other programs have for the right-click menu of a target, which they are asked for
     /// while the rest of the menu is made.
     fn extensions_for(&self, target: Target) -> Option<Extensions> {
+        let (paths, kinds) = self.extended_items(target)?;
+        Some(Extensions::ask(paths, kinds, self.icon_size()))
+    }
+
+    /// What those are for: the items and each kind of item that there is among them.
+    fn extended_items(&self, target: Target) -> Option<(Vec<PathBuf>, Vec<MenuItemKind>)> {
         let kind = |path: &Path, is_folder: bool| {
             let path = path.to_string_lossy();
             if fs_model::is_drive_root(&path) {
@@ -8459,7 +8465,7 @@ impl App {
                 paths.push(path);
             }
         }
-        (!paths.is_empty()).then(|| Extensions::ask(paths, kinds, self.icon_size()))
+        (!paths.is_empty()).then_some((paths, kinds))
     }
 
     /// "Show more options": Windows' whole menu for a target, with everything that other programs
@@ -8480,6 +8486,8 @@ impl App {
             place,
             background,
             extended,
+            packaged: (self.extended_items(target))
+                .is_some_and(|(_, kinds)| Extensions::are_there(&kinds)),
             app_can: ShellCommands {
                 // Windows' own Open for what is in a ZIP file only works in Explorer.
                 open: !background
