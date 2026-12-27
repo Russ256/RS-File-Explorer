@@ -15,7 +15,8 @@
 //! them in place of showing the menu.
 //!
 //! The first menu of a device in Network takes a process many seconds, and the next ones no time. So
-//! while there are devices to click, the app keeps a process that has made one (`make_ready`).
+//! while there are devices to click, the app keeps a process that has made one (`make_ready`), and
+//! uses it again after each menu from which nothing was picked.
 //!
 //! Compress to is on the app's own menu, but loads as much. Such a process does that as well
 //! (`Errand`), without a menu.
@@ -23,13 +24,13 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -91,6 +92,8 @@ const LONGEST_WAIT: Duration = Duration::from_millis(1000);
 /// nothing, and the third by the path of something that was made and is to be named.
 const OPENED: &str = "opened";
 const PICKED: &str = "picked ";
+/// The menu closed with nothing picked, and the process waits for the next request.
+const CLOSED: &str = "closed";
 const MADE: &str = "made ";
 /// One of a drive's commands for the app's own menu: Windows' name for it, a tab and its text.
 const COMMAND: &str = "command ";
@@ -211,7 +214,8 @@ fn post_made(window: usize, message: u32, path: &str) {
 /// ones are for the commands of `ShellCommand::ALL`.
 const ENDED: usize = 0;
 const HAS_OPENED: usize = 1;
-const FIRST_COMMAND: usize = 2;
+const HAS_CLOSED: usize = 2;
+const FIRST_COMMAND: usize = 3;
 
 /// A process that is getting a menu ready. It ends if this is dropped instead of shown.
 pub struct Prepared {
@@ -270,7 +274,7 @@ impl Prepared {
 pub struct Ready {
     process: OwnedHandle,
     input: File,
-    output: File,
+    output: BufReader<File>,
 }
 
 /// Starts a process that makes the menu of an item, for those of others like it to take less time.
@@ -281,7 +285,7 @@ pub fn make_ready(path: &Path) -> Option<Ready> {
     Some(Ready {
         process,
         input,
-        output,
+        output: BufReader::new(output),
     })
 }
 
@@ -293,8 +297,7 @@ impl Ready {
 }
 
 /// Reads up to the end of the list of commands.
-fn read_commands(output: File) -> (BufReader<File>, Vec<DriveCommand>) {
-    let mut output = BufReader::new(output);
+fn read_commands(mut output: BufReader<File>) -> (BufReader<File>, Vec<DriveCommand>) {
     let mut commands = Vec::new();
     loop {
         let mut line = String::new();
@@ -323,7 +326,10 @@ fn read_commands(output: File) -> (BufReader<File>, Vec<DriveCommand>) {
 pub fn prepare(owner: HWND, request: &Request, ready: Option<Ready>) -> Option<Prepared> {
     let (process, mut input, output) = match ready.filter(Ready::is_running) {
         Some(ready) => (ready.process, ready.input, ready.output),
-        None => search::start_process(&[ARG])?,
+        None => {
+            let (process, input, output) = search::start_process(&[ARG])?;
+            (process, input, BufReader::new(output))
+        }
     };
     let flags = [
         request.background,
@@ -357,7 +363,10 @@ pub fn prepare(owner: HWND, request: &Request, ready: Option<Ready>) -> Option<P
 }
 
 /// Shows the menu, at a place on the screen, and waits until something is picked or it closes.
-/// Returns what the app is to do.
+/// Returns what the app is to do, and the process if it can be used again.
+///
+/// A right-click elsewhere closes the menu and then does what it does without one, as with a menu of
+/// this process.
 ///
 /// `message` is posted to `owner` for this, and `made` with a pointer from `Box::into_raw` to the
 /// `PathBuf` of a new item, which can be after this has returned.
@@ -367,7 +376,7 @@ pub fn track(
     made: u32,
     prepared: Prepared,
     place: POINT,
-) -> Option<ShellCommand> {
+) -> (Option<ShellCommand>, Option<Ready>) {
     let Prepared {
         process,
         mut input,
@@ -380,17 +389,19 @@ pub fn track(
         SetCursor(LoadCursorW(null_mut(), IDC_APPSTARTING));
     }
     let _ = input.write_all(format!("{} {}\n", place.x, place.y).as_bytes());
-    drop(input);
 
     let window = owner as usize;
-    std::thread::spawn(move || {
+    let reading = std::thread::spawn(move || {
         let post = |message, what: usize, more: isize| unsafe {
             PostMessageW(window as HWND, message, what, more) != 0
         };
-        let (output, _) = listing.wait();
-        for line in output.lines() {
+        let (mut output, _) = listing.wait();
+        for line in output.by_ref().lines() {
             let Ok(line) = line else { break };
-            if line == OPENED {
+            if line == CLOSED {
+                post(message, HAS_CLOSED, id as isize);
+                return Some(output);
+            } else if line == OPENED {
                 post(message, HAS_OPENED, id as isize);
             } else if let Some(number) = line.strip_prefix(PICKED) {
                 let number = number.parse().unwrap_or(ENDED);
@@ -400,16 +411,24 @@ pub fn track(
             }
         }
         post(message, ENDED, id as isize);
+        None
     });
 
     let mut has_opened = false;
+    // The messages of a right-click elsewhere, which are for the app once the menu is gone.
+    let mut elsewhere: Vec<MSG> = Vec::new();
+    let pass_on = |elsewhere: Vec<MSG>| {
+        for msg in elsewhere {
+            unsafe { PostMessageW(msg.hwnd, msg.message, msg.wParam, msg.lParam) };
+        }
+    };
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
         unsafe {
             if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
                 // The app is closing: leave that to the main loop.
                 PostQuitMessage(msg.wParam as i32);
-                return None;
+                return (None, None);
             }
         }
         if msg.hwnd == owner && msg.message == message {
@@ -419,9 +438,21 @@ pub fn track(
             }
             match msg.wParam {
                 HAS_OPENED => has_opened = true,
+                HAS_CLOSED => {
+                    pass_on(elsewhere);
+                    let output = reading.join().ok().flatten();
+                    let ready = output.map(|output| Ready {
+                        process,
+                        input,
+                        output,
+                    });
+                    return (None, ready);
+                }
                 what => {
+                    pass_on(elsewhere);
                     let command = what.checked_sub(FIRST_COMMAND);
-                    return command.and_then(|index| ShellCommand::ALL.get(index).copied());
+                    let command = command.and_then(|index| ShellCommand::ALL.get(index).copied());
+                    return (command, None);
                 }
             }
             continue;
@@ -432,6 +463,12 @@ pub fn track(
             WM_MOUSEFIRST..=WM_MOUSELAST | WM_KEYFIRST..=WM_KEYLAST | WM_NCMOUSEMOVE..=WM_NCXBUTTONDBLCLK
         );
         if is_input {
+            // Without the first, the second would open the menu of what was selected before.
+            match msg.message {
+                WM_RBUTTONDOWN => elsewhere = vec![msg],
+                WM_RBUTTONUP if !elsewhere.is_empty() => elsewhere.push(msg),
+                _ => {}
+            }
             let gives_up = match msg.message {
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => true,
                 WM_KEYDOWN => msg.wParam == VK_ESCAPE as usize,
@@ -440,7 +477,8 @@ pub fn track(
             if gives_up && !has_opened {
                 // An extension may never let it open.
                 unsafe { TerminateProcess(process.as_raw_handle(), 0) };
-                return None;
+                pass_on(elsewhere);
+                return (None, None);
             }
             continue;
         }
@@ -492,8 +530,9 @@ enum Wanted {
 /// Waits on a thread of its own until the app says what is wanted, as this one has to
 /// handle messages meanwhile. If the app closes the input instead, the menu isn't wanted, and the
 /// process ends, whatever it is doing.
-fn wait_for_wanted() -> &'static OnceLock<Wanted> {
-    static WANTED: OnceLock<Wanted> = OnceLock::new();
+fn wait_for_wanted() -> Arc<OnceLock<Wanted>> {
+    let found = Arc::new(OnceLock::new());
+    let for_thread = found.clone();
     let waiting = unsafe { GetCurrentThreadId() };
     std::thread::spawn(move || {
         let mut line = String::new();
@@ -509,31 +548,41 @@ fn wait_for_wanted() -> &'static OnceLock<Wanted> {
                 TerminateProcess(GetCurrentProcess(), 0);
                 return;
             };
-            let _ = WANTED.set(wanted);
+            let _ = for_thread.set(wanted);
             PostThreadMessageW(waiting, WM_NULL, 0, 0);
         }
     });
-    &WANTED
+    found
 }
 
 fn show() -> Option<()> {
     let mut lines = input_lines();
-    let mut first = lines.next()?;
-    let mut lines: Box<dyn Iterator<Item = String>> = Box::new(lines);
-    let mut references = None;
+    let first = lines.next()?;
     if first == GET_READY {
         let path = PathBuf::from(lines.next()?);
         drop(lines);
-        let mut request = unsafe {
-            references = Some(set_up());
-            get_ready(&path).into_iter()
-        };
-        first = request.next()?;
-        lines = Box::new(request);
+        unsafe {
+            let references = set_up();
+            let mut request = wait_for_request(Some(&path));
+            // Until something is picked, which ends the process once it is done.
+            loop {
+                show_menu(&mut request.into_iter(), Some(references))?;
+                tell(CLOSED, "");
+                request = wait_for_request(None);
+            }
+        }
     }
     if let Some(&(errand, _)) = ERRANDS.iter().find(|(_, word)| *word == first) {
         return run_errand(errand, &lines.map(PathBuf::from).collect::<Vec<_>>());
     }
+    show_menu(&mut [first].into_iter().chain(lines), None)
+}
+
+/// Shows the menu that a request is for. This only returns something if nothing is picked and
+/// `references`, from `set_up`, were given, by a process that shows more than one.
+fn show_menu(lines: &mut dyn Iterator<Item = String>, references: Option<*mut i32>) -> Option<()> {
+    let is_used_again = references.is_some();
+    let first = lines.next()?;
     let mut numbers = first.split(' ').map(|n| n.parse::<isize>());
     let mut number = || numbers.next()?.ok();
     let app = number()? as HWND;
@@ -555,9 +604,8 @@ fn show() -> Option<()> {
         Some(line.split_whitespace().map(str::to_owned).collect())
     };
     let (packaged, folder_packaged): (Vec<String>, Vec<String>) = (classes()?, classes()?);
-    let paths: Vec<PathBuf> = lines.by_ref().take(count).map(PathBuf::from).collect();
     // The thread that waits for the place reads the rest.
-    drop(lines);
+    let paths: Vec<PathBuf> = lines.take(count).map(PathBuf::from).collect();
     let wanted = wait_for_wanted();
 
     unsafe {
@@ -676,6 +724,12 @@ fn show() -> Option<()> {
         let picked = TrackPopupMenu(menu, how, place.x, place.y, 0, window, null()) as u32;
         // Before what was picked can open a window.
         SetForegroundWindow(app);
+        if picked == 0 && is_used_again {
+            MENUS.take();
+            DestroyMenu(menu);
+            DestroyWindow(window);
+            return Some(());
+        }
         let (picked_from, command) = match &of_folder {
             Some((folder_menu, _)) if (FOLDER_FIRST..=FOLDER_LAST).contains(&picked) => {
                 (folder_menu, Some(picked - FOLDER_FIRST))
@@ -715,9 +769,10 @@ fn input_lines() -> impl Iterator<Item = String> {
     std::io::stdin().lines().map_while(Result::ok)
 }
 
-/// Makes the menu of an item, which isn't shown, and then waits until the app says what one is for.
-/// Returns what it wrote. As in `wait_for_wanted`, the process ends if it closes the input instead.
-unsafe fn get_ready(path: &Path) -> Vec<String> {
+/// Waits until the app says what the next menu is for, and returns what it wrote. The menu of `first`
+/// is made meanwhile, but not shown. As in `wait_for_wanted`, the process ends if the app closes the
+/// input instead.
+unsafe fn wait_for_request(first: Option<&Path>) -> Vec<String> {
     static REQUEST: Mutex<Vec<String>> = Mutex::new(Vec::new());
     unsafe {
         let waiting = GetCurrentThreadId();
@@ -736,7 +791,7 @@ unsafe fn get_ready(path: &Path) -> Vec<String> {
             *REQUEST.lock().unwrap_or_else(PoisonError::into_inner) = request;
             PostThreadMessageW(waiting, WM_NULL, 0, 0);
         });
-        let made = make_menu(null_mut(), &[path.to_owned()], false, CMF_ITEMMENU);
+        let made = first.map(|path| make_menu(null_mut(), &[path.to_owned()], false, CMF_ITEMMENU));
         // What it loaded has to stay loaded.
         std::mem::forget(made);
         loop {

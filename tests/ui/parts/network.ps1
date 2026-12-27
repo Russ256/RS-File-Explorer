@@ -170,6 +170,12 @@ try {
     # What it shares.
     Check 'a computer opens' { Test-Title "$computer -*" }
     Check 'and lists what it shares' { Find-Item $sharedName }
+    $x, $y = [Native]::EmptySpace($app.MainWindowHandle)
+    Click-At $x $y -Right
+    Check 'its empty space has the same menu as that of Network' {
+        "$(Get-Names)" -match '^View Sort by Group by (Undo .*)?Show more options$'
+    }
+    Send-Keys '{ESC}'
     Check 'but not what is hidden' { -not (Find-Item 'C$') }
     Save-Screen '33-computer'
     Click-Item $sharedName -Right
@@ -232,6 +238,39 @@ try {
     Send-Keys '^l'
     Send-Keys 'Network{ENTER}'
     Check 'Network can be typed' { Test-Title 'Network -*' }
+
+    # The menu of its empty space.
+    $x, $y = [Native]::EmptySpace($app.MainWindowHandle)
+    Click-At $x $y -Right
+    Check 'the empty space of Network has what Explorer has there' {
+        "$(Get-Names)" -match '^View Sort by Group by (Undo .*)?Show more options$'
+    }
+    Check-MenuIcons 'the empty space of Network'
+    Check-MenuSpacing 'the empty space of Network'
+    Click-Menu 'Sort by'
+    Check 'Sort by has the columns of Network' {
+        (Find-MenuItem 'Workgroup') -and (Find-MenuItem 'Network location') -and (Find-MenuItem 'Descending')
+    }
+    Save-Screen '34-network-sort-by'
+    Send-Keys '{ESC}'
+    Click-Menu 'Group by'
+    Click-Menu '(None)'
+    Check 'Group by (None) takes the groups of Network away' { [Native]::Groups($app.MainWindowHandle) -lt 1 }
+    Click-At $x $y -Right
+    Click-Menu 'Group by'
+    Click-Menu 'Category'
+    Click-At $x $y -Right
+    Click-Menu 'View'
+    Check 'View has the views' { (Find-MenuItem 'Large icons') -and (Find-MenuItem 'Content') }
+    Click-Menu 'Tiles'
+    Click-At $x $y -Right
+    Click-Menu 'Show more options'
+    Check 'and Show more options has the rest' {
+        "$(Get-Names)" -match '^View Sort by Group by Refresh Paste( Undo .*)?$'
+    }
+    Save-Screen '34-network-empty-more'
+    Click-Menu 'Refresh'
+    Check 'Refresh stays in Network' { Test-Title 'Network -*' }
 
     # Its menu, and that of This PC.
     Click-InTree 'Network' -Right
@@ -308,7 +347,20 @@ try {
             }
             Write-Host "      $((Get-Names) -join ', ')"
             Save-Screen '34-player-menu'
+            # While that is open. The router was the first, so it has a menu of its own.
+            Click-Item 'Pretend router' -Right
+            $time = [Diagnostics.Stopwatch]::StartNew()
+            Check 'a right-click on another device opens the menu of that one' {
+                "$(Get-Names)" -eq 'View device webpage Create shortcut Properties'
+            }
+            $took = $time.ElapsedMilliseconds
+            Write-Host "      after $took ms"
+            Check 'also without a long wait' { $took -lt 2000 }
+            Click-Item 'Pretend player' -Right
+            Check 'and back again' { Find-MenuItem 'Open Media Player' }
+            Save-Screen '34-second-menu'
             Send-Keys '{ESC}'
+            Check 'Escape closes it' { -not (Get-Names) }
         }
     } else {
         Write-Host 'SKIP  a device in Network: Windows finds none'

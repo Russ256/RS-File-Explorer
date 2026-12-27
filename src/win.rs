@@ -2681,7 +2681,7 @@ impl App {
     }
 
     /// Has a process get ready for the menu of a device in Network, if there are any and none is. It
-    /// is also called after each menu, as that uses it up.
+    /// is also called after each menu, as picking something from that uses it up.
     fn get_device_menu_ready(&self) {
         if self.page_kind.get() != Page::Network
             || (self.device_menu.borrow().as_ref()).is_some_and(Ready::is_running)
@@ -3763,32 +3763,40 @@ impl App {
     fn sort_menu(&self) {
         // Finishes a name being typed, as sorting moves the items.
         unsafe { SetFocus(self.list) };
-        let (by, ascending) = self.sort.get();
-        const COLUMNS: usize = Column::ALL.len();
-        const ASCENDING: usize = COLUMNS + 1;
-        const DESCENDING: usize = COLUMNS + 2;
-        const CHOOSE: usize = 99;
-        // For grouping, the columns come after this, by number.
-        const GROUP: usize = 100;
-        const GROUP_NONE: usize = GROUP + COLUMNS;
-        const GROUP_ASCENDING: usize = GROUP + COLUMNS + 1;
-        const GROUP_DESCENDING: usize = GROUP + COLUMNS + 2;
-        let group_by = self.group_by.get();
-        // The first are Name, Date modified and Type or, for drives, Explorer's four columns. In
-        // Network there are no more than those.
-        let (columns, on_menu) = match self.page_kind.get() {
+        let picked = unsafe {
+            let menu = CreatePopupMenu();
+            self.add_sorting(menu, 0);
+            let groups = CreatePopupMenu();
+            self.add_grouping(groups, 0);
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_POPUP, groups as usize, w!("&Group by"));
+            self.drop_menu(CMD_SORT, menu)
+        };
+        self.pick_sorting(picked);
+    }
+
+    /// The columns to sort by, and how many of them are on the menu itself. The first are Name, Date
+    /// modified and Type or, for drives, Explorer's four columns. In Network there are no more than
+    /// those.
+    fn sorting_columns(&self) -> (&'static [Column], usize) {
+        match self.page_kind.get() {
             Page::Network => (&Column::FOR_NETWORK[..], 4),
             Page::Server => (&Column::FOR_SERVER[..], 3),
             Page::Drives => (&Column::FOR_DRIVES[..], 4),
             _ => (Column::choices(self.searching()), 3),
-        };
+        }
+    }
+
+    /// Adds what is on Sort by to a menu. `first` is added to the numbers that `pick_sorting` takes.
+    unsafe fn add_sorting(&self, menu: HMENU, first: usize) {
+        let (by, ascending) = self.sort.get();
+        let (columns, on_menu) = self.sorting_columns();
         let has_more = columns.len() > on_menu;
-        let picked = unsafe {
-            let menu = CreatePopupMenu();
+        unsafe {
             let more = CreatePopupMenu();
             for (i, &column) in columns.iter().enumerate() {
                 let menu = if i < on_menu { menu } else { more };
-                let id = column as usize + 1;
+                let id = first + column as usize + 1;
                 AppendMenuW(menu, MF_STRING, id, wide(self.title_of(column)).as_ptr());
             }
             if has_more {
@@ -3800,70 +3808,57 @@ impl App {
             // A column under More has a dot there, and More has one too.
             let used = columns.iter().position(|&column| column == by);
             let used = used.unwrap_or_default() as u32;
-            let first = on_menu as u32;
-            let last = first - !has_more as u32;
-            CheckMenuRadioItem(menu, 0, last, used.min(first), MF_BYPOSITION);
-            if used >= first {
-                let last = columns.len() as u32 - 1 - first;
-                CheckMenuRadioItem(more, 0, last, used - first, MF_BYPOSITION);
+            let under_more = on_menu as u32;
+            let last = under_more - !has_more as u32;
+            CheckMenuRadioItem(menu, 0, last, used.min(under_more), MF_BYPOSITION);
+            if used >= under_more {
+                let last = columns.len() as u32 - 1 - under_more;
+                CheckMenuRadioItem(more, 0, last, used - under_more, MF_BYPOSITION);
             }
             if has_more {
                 // Here it can be found in every view, as only one has headings with a menu.
                 AppendMenuW(more, MF_SEPARATOR, 0, null());
-                AppendMenuW(more, MF_STRING, CHOOSE, w!("&Choose details..."));
+                let text = w!("&Choose details...");
+                AppendMenuW(more, MF_STRING, first + CHOOSE_DETAILS, text);
             }
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, ASCENDING, w!("&Ascending"));
-            AppendMenuW(menu, MF_STRING, DESCENDING, w!("&Descending"));
-            let direction = if ascending { ASCENDING } else { DESCENDING };
+            let directions = (first + SORT_ASCENDING, first + SORT_DESCENDING);
+            add_directions(menu, directions, Some(ascending));
+        }
+    }
+
+    /// `add_sorting` for Group by.
+    unsafe fn add_grouping(&self, menu: HMENU, first: usize) {
+        let group_by = self.group_by.get();
+        let first_group = first + GROUP;
+        let none = first + GROUP_NONE;
+        unsafe {
+            for &column in self.sorting_columns().0 {
+                let id = first_group + column as usize;
+                AppendMenuW(menu, MF_STRING, id, wide(self.title_of(column)).as_ptr());
+            }
+            AppendMenuW(menu, MF_STRING, none, w!("(&None)"));
+            let used = group_by.map_or(none, |(column, _)| first_group + column as usize);
             CheckMenuRadioItem(
                 menu,
-                ASCENDING as u32,
-                DESCENDING as u32,
-                direction as u32,
+                first_group as u32,
+                none as u32,
+                used as u32,
                 MF_BYCOMMAND,
             );
-            let groups = CreatePopupMenu();
-            for &column in columns {
-                let id = GROUP + column as usize;
-                AppendMenuW(groups, MF_STRING, id, wide(self.title_of(column)).as_ptr());
-            }
-            AppendMenuW(groups, MF_STRING, GROUP_NONE, w!("(&None)"));
-            let used = group_by.map_or(GROUP_NONE, |(column, _)| GROUP + column as usize);
-            let (first, last) = (GROUP as u32, GROUP_NONE as u32);
-            CheckMenuRadioItem(groups, first, last, used as u32, MF_BYCOMMAND);
-            AppendMenuW(groups, MF_SEPARATOR, 0, null());
-            let grey = if group_by.is_none() { MF_GRAYED } else { 0 };
-            AppendMenuW(groups, MF_STRING | grey, GROUP_ASCENDING, w!("&Ascending"));
-            AppendMenuW(
-                groups,
-                MF_STRING | grey,
-                GROUP_DESCENDING,
-                w!("&Descending"),
-            );
-            if let Some((_, ascending)) = group_by {
-                let direction = if ascending {
-                    GROUP_ASCENDING
-                } else {
-                    GROUP_DESCENDING
-                };
-                CheckMenuRadioItem(
-                    groups,
-                    GROUP_ASCENDING as u32,
-                    GROUP_DESCENDING as u32,
-                    direction as u32,
-                    MF_BYCOMMAND,
-                );
-            }
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_POPUP, groups as usize, w!("&Group by"));
-            self.drop_menu(CMD_SORT, menu)
-        };
+            let directions = (first + GROUP_ASCENDING, first + GROUP_DESCENDING);
+            add_directions(menu, directions, group_by.map(|(_, ascending)| ascending));
+        }
+    }
+
+    /// Does what was picked from Sort by or Group by, if anything was.
+    fn pick_sorting(&self, picked: usize) {
+        let (by, _) = self.sort.get();
+        let group_by = self.group_by.get();
         match picked {
             0 => {}
-            ASCENDING => self.sort_by(by, true),
-            DESCENDING => self.sort_by(by, false),
-            CHOOSE => self.choose_details(),
+            SORT_ASCENDING => self.sort_by(by, true),
+            SORT_DESCENDING => self.sort_by(by, false),
+            CHOOSE_DETAILS => self.choose_details(),
             GROUP_NONE => self.set_group_by(None),
             GROUP_ASCENDING | GROUP_DESCENDING => {
                 let ascending = picked == GROUP_ASCENDING;
@@ -3880,6 +3875,90 @@ impl App {
                 let column = Column::ALL[picked - 1];
                 if column != by {
                     self.sort_by(column, !column.starts_descending());
+                }
+            }
+        }
+    }
+
+    /// The right-click menu of the empty space on the page of Network or of a computer there, which
+    /// Explorer has these for. `in_old_style` is for Show more options, which Windows has nothing for:
+    /// in Explorer it comes from the window.
+    fn network_page_menu(&self, place: POINT, in_old_style: bool) {
+        const MORE: i32 = 1;
+        const UNDO: i32 = 2;
+        const REFRESH: i32 = 3;
+        const PASTE: i32 = 4;
+        const VIEWS: usize = 100;
+        const SORTING: usize = 200;
+        let path = match self.page_kind.get() {
+            Page::Network => PathBuf::from(network::SHELL_FOLDER),
+            _ => self.current.borrow().clone(),
+        };
+        let kinds = vec![MenuItemKind::Background];
+        let extensions = Extensions::ask(vec![path], kinds, self.icon_size());
+        let undo = (self.history.borrow().last_done()).map(|last| last.menu_text());
+        let mut menu_icons = MenuIcons::new(self.icon_size());
+        let command = unsafe {
+            let menu = CreatePopupMenu();
+            let mut add_submenu = |text, glyph, fill: &dyn Fn(HMENU, &mut MenuIcons)| {
+                let submenu = CreatePopupMenu();
+                fill(submenu, &mut menu_icons);
+                let position = GetMenuItemCount(menu) as u32;
+                AppendMenuW(menu, MF_POPUP, submenu as usize, text);
+                if !in_old_style {
+                    menu_icons.add_unmarked(menu, position, MenuPicture::Glyph(glyph), true);
+                }
+            };
+            add_submenu(w!("&View"), w!("\u{E8A9}"), &|menu, menu_icons| {
+                self.add_views(menu, menu_icons, VIEWS)
+            });
+            add_submenu(w!("S&ort by"), w!("\u{E8CB}"), &|menu, _| {
+                self.add_sorting(menu, SORTING)
+            });
+            add_submenu(w!("Grou&p by"), w!("\u{F168}"), &|menu, _| {
+                self.add_grouping(menu, SORTING)
+            });
+            if in_old_style {
+                AppendMenuW(menu, MF_STRING, REFRESH as usize, w!("R&efresh"));
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, PASTE as usize, w!("&Paste"));
+            }
+            if let Some(text) = undo {
+                if in_old_style {
+                    AppendMenuW(menu, MF_STRING, UNDO as usize, text);
+                } else {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    let picture = MenuPicture::Glyph(w!("\u{E7A7}"));
+                    menu_icons.append(menu, UNDO, text, picture, true);
+                }
+            }
+            let count = GetMenuItemCount(menu);
+            extensions.add_to(menu, "", &mut || {});
+            if GetMenuItemCount(menu) > count {
+                InsertMenuW(menu, count as u32, MF_BYPOSITION | MF_SEPARATOR, 0, null());
+            }
+            if !in_old_style {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                let text = w!("&Show more options\tShift+F10");
+                let picture = MenuPicture::Glyph(w!("\u{E712}"));
+                menu_icons.append(menu, MORE, text, picture, true);
+            }
+            let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+            let command = TrackPopupMenu(menu, flags, place.x, place.y, 0, self.main, null());
+            extensions.run(command);
+            DestroyMenu(menu);
+            command
+        };
+        let above = |first: usize| usize::try_from(command).ok()?.checked_sub(first);
+        match command {
+            MORE => self.network_page_menu(place, true),
+            UNDO => self.undo(),
+            REFRESH => self.refresh(),
+            _ => {
+                if let Some(picked) = above(SORTING).filter(|&picked| picked <= GROUP_DESCENDING) {
+                    self.pick_sorting(picked);
+                } else if let Some(view) = above(VIEWS).and_then(|n| View::from_number(n as u64)) {
+                    self.set_view(view);
                 }
             }
         }
@@ -4161,6 +4240,30 @@ impl App {
         }
     }
 
+    /// Adds the views to a menu, with a dot by the one in use. `first` is added to their numbers.
+    unsafe fn add_views(&self, menu: HMENU, menu_icons: &mut MenuIcons, first: usize) {
+        let shown = self.shown_view();
+        // The Home page has only two, as in Explorer.
+        let home = [View::Tiles, View::Content];
+        let views = View::ALL.into_iter();
+        let views = views.filter(|view| !self.at_home() || home.contains(view));
+        unsafe {
+            for (view, position) in views.zip(0..) {
+                let text = wide(view.title());
+                AppendMenuW(menu, MF_STRING, first + view as usize, text.as_ptr());
+                let mark = if view == shown { Mark::Dot } else { Mark::None };
+                menu_icons.add(menu, position, &icons::for_view(view), mark);
+            }
+            CheckMenuRadioItem(
+                menu,
+                (first + View::ALL[0] as usize) as u32,
+                (first + View::ALL.len()) as u32,
+                (first + shown as usize) as u32,
+                MF_BYCOMMAND,
+            );
+        }
+    }
+
     /// The View button's menu: Explorer's views, with a dot by the one in use, and what parts
     /// of the window to show, with a tick by those that are.
     fn view_menu(&self) {
@@ -4172,27 +4275,10 @@ impl App {
             unsafe { SetFocus(self.list) };
         }
         let options = self.options.get();
-        let shown = self.shown_view();
         let mut menu_icons = MenuIcons::new(self.icon_size());
         let picked = unsafe {
             let menu = CreatePopupMenu();
-            // The Home page has only two, as in Explorer.
-            let home = [View::Tiles, View::Content];
-            let views = View::ALL.into_iter();
-            let views = views.filter(|view| !self.at_home() || home.contains(view));
-            for (view, position) in views.zip(0..) {
-                let text = wide(view.title());
-                AppendMenuW(menu, MF_STRING, view as usize, text.as_ptr());
-                let mark = if view == shown { Mark::Dot } else { Mark::None };
-                menu_icons.add(menu, position, &icons::for_view(view), mark);
-            }
-            CheckMenuRadioItem(
-                menu,
-                View::ALL[0] as u32,
-                View::ALL.len() as u32,
-                shown as u32,
-                MF_BYCOMMAND,
-            );
+            self.add_views(menu, &mut menu_icons, 0);
             let show = CreatePopupMenu();
             let ticked = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
             let tick = |on| if on { Mark::Tick } else { Mark::None };
@@ -9907,6 +9993,15 @@ impl App {
             unsafe { ClientToScreen(control, &mut pt) };
         }
 
+        if matches!(target, Target::CurrentFolder)
+            && matches!(self.page_kind.get(), Page::Network | Page::Server)
+        {
+            // As in Explorer, Shift goes straight to all the options.
+            let in_old_style = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+            self.network_page_menu(pt, in_old_style);
+            return;
+        }
+
         // In the tree, show which item the menu is for without moving the selection.
         if tree_row != 0 {
             let highlight = TVGN_DROPHILITE as usize;
@@ -10358,7 +10453,10 @@ impl App {
         let focus = unsafe { GetFocus() };
         self.classic_menu_open.set(true);
         let (message, made) = (WM_CLASSIC_MENU, WM_CLASSIC_MADE);
-        let command = classic_menu::track(self.main, message, made, prepared, place);
+        let (command, ready) = classic_menu::track(self.main, message, made, prepared, place);
+        if self.page_kind.get() == Page::Network && ready.is_some() {
+            *self.device_menu.borrow_mut() = ready;
+        }
         self.classic_menu_open.set(false);
         unsafe {
             // Being activated again put it on the tree. If a program's window is in front, that
@@ -12973,6 +13071,33 @@ fn size_buttons(toolbar: HWND, width: f32, scale: f32) {
     let button_w = (width * scale).round() as isize;
     let button_h = (BAR_HEIGHT * scale).round() as isize;
     send(toolbar, TB_SETBUTTONSIZE, 0, (button_h << 16) | button_w);
+}
+
+/// The numbers on Sort by and Group by (`App::pick_sorting`). A column to sort by has the one after its
+/// place in `Column::ALL`.
+const SORT_ASCENDING: usize = Column::ALL.len() + 1;
+const SORT_DESCENDING: usize = Column::ALL.len() + 2;
+const CHOOSE_DETAILS: usize = 99;
+/// For grouping, the columns come after this, by number.
+const GROUP: usize = 100;
+const GROUP_NONE: usize = GROUP + Column::ALL.len();
+const GROUP_ASCENDING: usize = GROUP_NONE + 1;
+const GROUP_DESCENDING: usize = GROUP_NONE + 2;
+
+/// Adds Ascending and Descending, with these numbers, to the end of a menu. They are grey if there
+/// is none in use.
+unsafe fn add_directions(menu: HMENU, numbers: (usize, usize), ascending: Option<bool>) {
+    let (up, down) = numbers;
+    unsafe {
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let grey = if ascending.is_none() { MF_GRAYED } else { 0 };
+        AppendMenuW(menu, MF_STRING | grey, up, w!("&Ascending"));
+        AppendMenuW(menu, MF_STRING | grey, down, w!("&Descending"));
+        if let Some(ascending) = ascending {
+            let used = if ascending { up } else { down };
+            CheckMenuRadioItem(menu, up as u32, down as u32, used as u32, MF_BYCOMMAND);
+        }
+    }
 }
 
 /// The words on the New, Sort, View, Search options and Close search buttons.
