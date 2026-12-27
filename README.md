@@ -2,6 +2,16 @@
 
 A small, fast file explorer for Windows, written in Rust.
 
+![The Home page, with the Quick access folders, recent files and the tree of drives](assets/screenshot.png)
+
+## Download
+
+Get `rs-file-explorer.exe` from the [latest release](https://github.com/Russ256/RS-File-Explorer/releases/latest)
+and run it. It is one small file for 64-bit Windows, with nothing to install. The program isn't
+signed, so Windows may warn about it the first time: click More info and then Run anyway.
+
+## What it looks like
+
 The window is split in two:
 
 - **Left:** Home, OneDrive if you use it, and your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. If you have the Windows Subsystem for Linux (WSL), Linux is under that, as in Explorer, with your distributions inside it. All of it scrolls as one, as in Explorer. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
@@ -211,10 +221,11 @@ merged (`.github/workflows/ci.yml`).
 
 Claude reviews each pull request when it is opened or marked ready for review
 (`claude-review.yml`), and then shows in its Reviewers list. If it is opened with conflicts, the
-review comes when they are resolved. Claude doesn't review drafts, or pull requests that change
-`claude-review.yml` itself. To have it look again after changes, comment `@claude review`. Mention
-`@claude` in any pull request or issue to ask it a question or have it change the code
-(`claude.yml`).
+review comes when they are resolved. Claude doesn't review drafts, pull requests from forks, or
+pull requests that change `claude-review.yml` itself. To have it look again after changes, comment
+`@claude review`. Mention `@claude` in a pull request or issue to ask it a question or have it change
+the code (`claude.yml`). Only people who can write to the repository can do that, and not on pull
+requests from forks.
 
 The reviews need two things set up once:
 
@@ -232,3 +243,11 @@ merged since the last release.
 
 The version in `Cargo.toml` is only for builds made by hand: the workflow uses the one typed in,
 and doesn't change the file.
+
+## Licence
+
+Copyright (C) 2026 Russell
+
+RS File Explorer is free software under the [GNU General Public License, version 3](LICENSE). You may
+use, change and share it, also for money, but whoever gets a copy or a changed version from you must
+be able to get its source code under the same licence. It comes with no warranty.
