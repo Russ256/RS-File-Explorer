@@ -24,15 +24,17 @@ use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::Common::{ITEMIDLIST, SHELLDETAILS, STRRET};
+use windows_sys::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_HIDE, WM_APP};
-use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, w};
+use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, PWSTR, w};
 
 use crate::com::{
     Com, check, create, from_wide, from_wide_ptr, get, get_text, method, shell_folder, wide,
     wide_path,
 };
 use crate::fs_model::{self, Neighbour, Sharing};
+use crate::quick::IID_ISHELLITEM2;
 use crate::registry::read_number;
 use crate::search;
 
@@ -223,25 +225,39 @@ unsafe fn describe(
         let mut found = found.str;
         text(result, &mut found).unwrap_or_default()
     };
-    let id_list = || unsafe {
-        let whole = ILCombine(network, item);
-        let bytes = std::slice::from_raw_parts(whole.cast(), ILGetSize(whole) as usize);
-        let text = fs_model::hex(bytes);
-        ILFree(whole);
-        text
-    };
     let mut neighbour = Neighbour {
         path: name(SHGDN_FORPARSING)?,
         category: detail(1),
         workgroup: detail(2),
         location: detail(3),
         icon: unsafe { icon_place(folder, item) }.unwrap_or_default(),
-        id_list: String::new(),
+        ..Neighbour::default()
     };
     if !neighbour.is_computer() {
-        neighbour.id_list = id_list();
+        unsafe {
+            let whole = ILCombine(network, item);
+            let bytes = std::slice::from_raw_parts(whole.cast(), ILGetSize(whole) as usize);
+            neighbour.id_list = fs_model::hex(bytes);
+            neighbour.page = page_of(whole).unwrap_or_default();
+            ILFree(whole);
+        }
     }
     Some(neighbour.line(&name(SHGDN_NORMAL)?))
+}
+
+/// The address of a device's own web page.
+unsafe fn page_of(device: *const ITEMIDLIST) -> Option<String> {
+    type GetString =
+        unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut PWSTR) -> HRESULT;
+    unsafe {
+        let mut key = PROPERTYKEY::default();
+        let name = w!("System.Devices.PresentationUrl");
+        check(PSGetPropertyKeyFromName(name, &mut key)).ok()?;
+        let item = get(|out| SHCreateItemFromIDList(device, &IID_ISHELLITEM2, out)).ok()?;
+        // IShellItem2::GetString
+        let text: GetString = method(item.0, 17);
+        get_text(|out| text(item.0, &key, out))
+    }
 }
 
 /// The file that has an item's icon, and the icon's number there.

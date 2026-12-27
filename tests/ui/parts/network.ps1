@@ -1,6 +1,7 @@
 # Network: the bar that says it is turned off, and the computers and shared folders in it. The only
 # computer that can be found here is this one.
 $sharedName = "rsfe$PID"
+$sharedPrinter = "printer$PID"
 $computer = $env:COMPUTERNAME
 $mapped = "$sharedName (\\$computer) (Y:)"
 $firewall = New-Object -ComObject HNetCfg.FwPolicy2
@@ -227,26 +228,52 @@ try {
     $pretend.Start()
     if (Wait-For { Find-Item 'Pretend router' } 60) {
         Click-Item 'Pretend router' -Right
-        # The shell takes about eight seconds if it has to look for the device again.
+        # Windows' own takes many seconds the first time.
         $time = [Diagnostics.Stopwatch]::StartNew()
         Wait-For { Get-Names } | Out-Null
         $took = $time.ElapsedMilliseconds
         Write-Host "      the menu of a device after $took ms"
-        Check 'the menu of a device opens soon' { $took -lt 5000 }
-        Check 'a device has the menu that Explorer has for it' {
-            $names = "$(Get-Names)"
-            $names -like '*View device webpage*Properties*' -and $names -notlike '*Copy as path*'
+        Check 'the menu of a device opens at once' { $took -lt 2000 }
+        Check 'and has what Explorer has for it' {
+            "$(Get-Names)" -eq 'View device webpage Create shortcut Properties Show more options'
         }
+        Check-MenuIcons 'a device'
         Save-Screen '34-device-menu'
         Click-Menu 'View device webpage'
         Check 'and its page can be opened from that' { $pretend.Visits -gt 0 }
         Wait-For { [Native]::GetForegroundWindow() -ne $app.MainWindowHandle } | Out-Null
         Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Focus-App
+        Click-Item 'Pretend router' -Right
+        Click-Menu 'Properties'
+        # Windows asks the device first.
+        $front = { [Native]::GetForegroundWindow() }
+        Wait-For { (& $front) -ne 0 -and (& $front) -ne $app.MainWindowHandle } 30 | Out-Null
+        Check 'its properties open' { [Native]::Title((& $front)) -like 'Pretend router*Properties' }
+        Save-Screen '34-device-properties'
+        [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+        Focus-App
+        Click-Item 'Pretend router' -Right
+        Click-Menu 'Show more options'
+        if (Wait-For { Find-MenuItem 'View device webpage' } 30) { Save-Screen '34-device-more-options' }
+        Check "and Show more options has Windows' own menu" {
+            (Find-MenuItem 'View device webpage') -and -not (Find-MenuItem 'Show more options')
+        }
+        Send-Keys '{ESC}'
     } else {
         Write-Host 'SKIP  a device in Network: Windows finds none'
         Add-Result ':heavy_minus_sign: Skipped' 'a device in Network: Windows finds none'
     }
+
+    # A shared printer.
+    Add-PrinterDriver -Name 'Generic / Text Only'
+    Add-Printer -Name $sharedPrinter -DriverName 'Generic / Text Only' -PortName 'FILE:' -Shared -ShareName $sharedPrinter
+    Send-Keys '^l'
+    Send-Keys "\\$computer{ENTER}"
+    Click-Item $sharedPrinter -Right
+    Check 'a shared printer can be connected to' { Find-MenuItem 'Connect...' }
+    Save-Screen '34-printer-menu'
+    Send-Keys '{ESC}'
 
     # A shared folder with a drive letter.
     net use Y: "\\$computer\$sharedName" /persistent:no | Out-Null
@@ -267,6 +294,7 @@ try {
     $pretend.Stop()
     if (Test-Path 'Y:\') { net use Y: /delete /y | Out-Null }
     net share $sharedName /delete /y | Out-Null
+    Remove-Printer $sharedPrinter -ErrorAction SilentlyContinue
     foreach ($was in $rulesBefore) { $firewall.EnableRuleGroup($was[0], $was[1], $was[2]) }
     foreach ($was in $servicesBefore) {
         if ($was.State -ne 'Running') { Stop-Service $was.Name -Force -ErrorAction SilentlyContinue }

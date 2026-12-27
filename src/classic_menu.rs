@@ -245,7 +245,8 @@ impl Prepared {
         (self, Some(commands))
     }
 
-    /// Runs one of those commands, in place of showing the menu.
+    /// Runs one of the menu's commands, in place of showing it. If `verb` is empty, that is the one
+    /// that a double-click does.
     pub fn run(mut self, verb: &str) {
         // It can show a window.
         unsafe { AllowSetForegroundWindow(GetProcessId(self.process.as_raw_handle())) };
@@ -441,7 +442,7 @@ pub fn run() -> ! {
 enum Wanted {
     /// Show the menu here, on the screen.
     Show(i32, i32),
-    /// Run the command that Windows has this name for.
+    /// Run the command that Windows has this name for, or the usual one if it is empty.
     Run(String),
 }
 
@@ -591,8 +592,12 @@ fn show() -> Option<()> {
                 Some(Wanted::Run(wanted)) => {
                     let own =
                         |&(place, _): &(u32, String)| GetMenuItemID(menu, place as i32) <= LAST;
+                    let usual = GetMenuDefaultItem(menu, 1, 0);
                     let mut commands = verbs(&shell_menu, menu).filter(own);
-                    let (place, _) = commands.find(|(_, verb)| verb == wanted)?;
+                    let (place, _) = commands.find(|(place, verb)| match wanted.is_empty() {
+                        true => *place == usual,
+                        false => verb == wanted,
+                    })?;
                     let command = GetMenuItemID(menu, place as i32) - FIRST;
                     SetWindowLongPtrW(window, GWLP_HWNDPARENT, app as isize);
                     end_when_done(references, references.read_volatile(), app);

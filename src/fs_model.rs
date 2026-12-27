@@ -2410,6 +2410,8 @@ pub struct Neighbour {
     /// What the shell itself calls a device, its item ID list, as `hex` has it. From the path
     /// alone, the shell would have to look for the device again, which takes many seconds.
     pub id_list: String,
+    /// The address of a device's own web page, as the device gives it.
+    pub page: String,
 }
 
 impl Neighbour {
@@ -2435,7 +2437,8 @@ impl Neighbour {
             &self.icon.0,
         ];
         let texts = texts.map(|text| clean(text)).join("\t");
-        format!("{path}\t{texts}\t{}\t{}", self.icon.1, self.id_list)
+        let page = clean(&self.page);
+        format!("{path}\t{texts}\t{}\t{}\t{page}", self.icon.1, self.id_list)
     }
 
     pub fn from_line(line: &str) -> Option<Neighbour> {
@@ -2447,8 +2450,19 @@ impl Neighbour {
             location: parts.next()?,
             icon: (parts.next()?, parts.next()?.parse().ok()?),
             id_list: parts.next()?,
+            page: parts.next()?,
         };
         parts.next().is_none().then_some(neighbour)
+    }
+
+    /// The address of its web page, if it has one. Anything on the network can say that it is a
+    /// device and give an address, so one that would open something else, such as a program, isn't
+    /// taken.
+    pub fn web_page(&self) -> Option<&str> {
+        let (kind, rest) = self.page.split_once("://")?;
+        let is_web = kind.eq_ignore_ascii_case("http") || kind.eq_ignore_ascii_case("https");
+        let is_whole = !rest.is_empty() && !self.page.contains([' ', '"', '\\']);
+        (is_web && is_whole).then_some(&self.page)
     }
 
     /// Its item in the contents pane.
@@ -3519,7 +3533,7 @@ mod tests {
             workgroup: "WORKGROUP".into(),
             location: "Network".into(),
             icon: ("C:\\imageres.dll".into(), -104),
-            id_list: String::new(),
+            ..Neighbour::default()
         };
         let line = computer.line("NAS");
         assert_eq!(Neighbour::from_line(&line).as_ref(), Some(&computer));
@@ -3531,10 +3545,12 @@ mod tests {
             path: "::{F0}\\Provider\\uuid:1".into(),
             category: "Media\tDevices".into(),
             id_list: hex(&[0, 10, 255]),
+            page: "http://10.0.0.2/".into(),
             ..Neighbour::default()
         };
         let read = Neighbour::from_line(&device.line("TV 1\\2")).unwrap();
         assert_eq!(read.id_list, "000aff");
+        assert_eq!(read.web_page(), Some("http://10.0.0.2/"));
         assert_eq!(from_hex(&read.id_list), Some(vec![0, 10, 255]));
         assert_eq!((from_hex("0"), from_hex("0g")), (None, None));
         assert_eq!(read.category, "Media Devices");
@@ -3544,6 +3560,29 @@ mod tests {
         assert_eq!(device_path("\\\\NAS"), None);
         assert_eq!(Neighbour::from_line("1111"), None);
         assert_eq!(Neighbour::from_line(""), None);
+    }
+
+    #[test]
+    fn only_web_pages_of_devices_are_opened() {
+        let device = |page: &str| Neighbour {
+            page: page.into(),
+            ..Neighbour::default()
+        };
+        for page in ["http://192.168.1.1", "HTTPS://tv.local:8443/setup?a=1"] {
+            assert_eq!(device(page).web_page(), Some(page));
+        }
+        for page in [
+            "",
+            "calc.exe",
+            "http://",
+            "file://server/share/run.exe",
+            "ms-settings://about",
+            "\\\\server\\share\\run.exe",
+            "http://tv\\..\\run.exe",
+            "http://tv/ --option",
+        ] {
+            assert_eq!(device(page).web_page(), None, "{page}");
+        }
     }
 
     #[test]
