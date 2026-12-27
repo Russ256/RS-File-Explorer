@@ -33,10 +33,17 @@ function Find-Answer([string] $name) {
     }
 }
 
+# Whether the menu that is open is Windows' own, which has no icons for these items.
+function Test-OldMenu {
+    $with, $without = [Native]::MenuIcons()
+    $with -eq 0 -and $without -gt 0
+}
+
 Add-Type -Path "$PSScriptRoot\..\PretendDevices.cs"
 $ownAddress = (Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1).IPv4Address.IPAddress
 $pretend = [PretendDevices]::new($ownAddress)
 $pretend.Add('Pretend router', 'InternetGatewayDevice:1', 'NetworkInfrastructure.Router')
+$pretend.Add('Pretend player', 'MediaServer:1', 'MediaDevices')
 
 try {
     # The part before may have left it on.
@@ -130,12 +137,21 @@ try {
         Wait-Quiet 250
         Save-Screen '32-network-details'
         Click-Item $computer -Right
-        Check 'a computer can be opened but not changed' {
-            (Find-MenuItem 'Open') -and (Find-MenuItem 'Open in new window') -and
+        Check "a computer has Windows' own menu at once, as in Explorer" {
+            $names = Get-Names
+            "$($names[0..1])" -eq 'Open Open in new window' -and $names -contains 'Pin to Quick access' -and
+                $names -contains 'Create shortcut' -and $names -notcontains 'Show more options'
+        }
+        Write-Host "      $((Get-Names) -join ', ')"
+        Check 'in the old style' { Test-OldMenu }
+        Save-Screen '32-computer-menu'
+        Send-Keys '{ESC}'
+        Click-InTree $computer -Right
+        Check "but the app's in the navigation pane" {
+            (Find-MenuItem 'Open in new window') -and (Find-MenuItem 'Show more options') -and
                 -not (Get-MenuButtons) -and -not (Find-MenuItem 'Properties')
         }
         Check-MenuIcons 'a computer'
-        Save-Screen '32-computer-menu'
         Send-Keys '{ESC}'
         Click-Item $computer
         Send-Keys '{ENTER}'
@@ -236,17 +252,22 @@ try {
     # A device, which only Windows knows the commands of.
     $pretend.Start()
     if (Wait-For { Find-Item 'Pretend router' } 60) {
+        # Windows takes many seconds for the first one, which the app has a process do beforehand.
+        # That can't be seen.
+        Start-Sleep 12
+        Get-Process $app.ProcessName | Where-Object Id -ne $app.Id | ForEach-Object {
+            Write-Host "      a process that has got ready: $([int] ($_.PrivateMemorySize64 / 1MB)) MB"
+        }
         Click-Item 'Pretend router' -Right
-        # Windows' own takes many seconds the first time.
         $time = [Diagnostics.Stopwatch]::StartNew()
-        Wait-For { Get-Names } | Out-Null
+        Wait-For { Get-Names } 30 | Out-Null
         $took = $time.ElapsedMilliseconds
         Write-Host "      the menu of a device after $took ms"
-        Check 'the menu of a device opens at once' { $took -lt 2000 }
-        Check 'and has what Explorer has for it' {
-            "$(Get-Names)" -eq 'View device webpage Create shortcut Properties Show more options'
+        Check 'the menu of a device opens without a long wait' { $took -lt 2000 }
+        Check "and is only Windows' own, as in Explorer" {
+            "$(Get-Names)" -eq 'View device webpage Create shortcut Properties'
         }
-        Check-MenuIcons 'a device'
+        Check 'in the old style too' { Test-OldMenu }
         Save-Screen '34-device-menu'
         Click-Menu 'View device webpage'
         Check 'and its page can be opened from that' { $pretend.Visits -gt 0 }
@@ -254,6 +275,7 @@ try {
         Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Focus-App
         Click-Item 'Pretend router' -Right
+        Wait-For { Get-Names } 30 | Out-Null
         Click-Menu 'Properties'
         # Windows asks the device first.
         $front = { [Native]::GetForegroundWindow() }
@@ -265,6 +287,7 @@ try {
         # As in Explorer, Windows offers the desktop, as Network can't have one.
         $deviceLink = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Pretend router*.lnk'
         Click-Item 'Pretend router' -Right
+        Wait-For { Get-Names } 30 | Out-Null
         Click-Menu 'Create shortcut'
         Wait-For { (& $front) -ne 0 -and (& $front) -ne $app.MainWindowHandle } 30 | Out-Null
         Save-Screen '34-device-shortcut'
@@ -272,13 +295,16 @@ try {
         Check 'a shortcut to it can be put on the desktop' { Test-Path $deviceLink }
         Remove-Item $deviceLink -ErrorAction SilentlyContinue
         Focus-App
-        Click-Item 'Pretend router' -Right
-        Click-Menu 'Show more options'
-        if (Wait-For { Find-MenuItem 'View device webpage' } 30) { Save-Screen '34-device-more-options' }
-        Check "and Show more options has Windows' own menu" {
-            (Find-MenuItem 'View device webpage') -and -not (Find-MenuItem 'Show more options')
+        if (Wait-For { Find-Item 'Pretend player' } 30) {
+            Click-Item 'Pretend player' -Right
+            Wait-For { Get-Names } 30 | Out-Null
+            Check 'a device that plays media has more on its menu' {
+                (Get-Names).Count -gt 3 -and (Find-MenuItem 'View device webpage')
+            }
+            Write-Host "      $((Get-Names) -join ', ')"
+            Save-Screen '34-player-menu'
+            Send-Keys '{ESC}'
         }
-        Send-Keys '{ESC}'
     } else {
         Write-Host 'SKIP  a device in Network: Windows finds none'
         Add-Result ':heavy_minus_sign: Skipped' 'a device in Network: Windows finds none'

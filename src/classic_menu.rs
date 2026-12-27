@@ -14,6 +14,9 @@
 //! there are is only known from this menu, so the process writes them first, and can run one of
 //! them in place of showing the menu.
 //!
+//! The first menu of a device in Network takes a process many seconds, and the next ones no time. So
+//! while there are devices to click, the app keeps a process that has made one (`make_ready`).
+//!
 //! Compress to is on the app's own menu, but loads as much. Such a process does that as well
 //! (`Errand`), without a menu.
 
@@ -25,8 +28,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -40,7 +43,7 @@ use windows_sys::Win32::System::Ole::{
 use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessId, INFINITE,
-    TerminateProcess,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
@@ -95,6 +98,10 @@ const COMMAND: &str = "command ";
 const LISTED: &str = "listed";
 /// What the app writes in place of where the menu is to open, to have one of them run.
 const RUN: &str = "run ";
+/// What the app writes first, and then a path, to have the process get ready for others like it.
+const GET_READY: &str = "ready";
+/// The lines that come before the paths in what the app writes for a menu.
+const LINES_BEFORE_PATHS: usize = 4;
 
 /// One of Windows' commands for a drive that the app's own menu has too.
 #[derive(Clone)]
@@ -259,6 +266,32 @@ impl Prepared {
     }
 }
 
+/// A process that waits to be told what a menu is for. It ends if this is dropped.
+pub struct Ready {
+    process: OwnedHandle,
+    input: File,
+    output: File,
+}
+
+/// Starts a process that makes the menu of an item, for those of others like it to take less time.
+pub fn make_ready(path: &Path) -> Option<Ready> {
+    let (process, mut input, output) = search::start_process(&[ARG])?;
+    let text = format!("{GET_READY}\n{}", lines_of(&[path.to_owned()]));
+    input.write_all(text.as_bytes()).ok()?;
+    Some(Ready {
+        process,
+        input,
+        output,
+    })
+}
+
+impl Ready {
+    /// Whether it hasn't crashed.
+    pub fn is_running(&self) -> bool {
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+}
+
 /// Reads up to the end of the list of commands.
 fn read_commands(output: File) -> (BufReader<File>, Vec<DriveCommand>) {
     let mut output = BufReader::new(output);
@@ -286,9 +319,12 @@ fn read_commands(output: File) -> (BufReader<File>, Vec<DriveCommand>) {
 }
 
 /// Starts getting a menu ready, which can take over a second, for `track` to show. `owner` is the
-/// app's window.
-pub fn prepare(owner: HWND, request: &Request) -> Option<Prepared> {
-    let (process, mut input, output) = search::start_process(&[ARG])?;
+/// app's window, and `ready` the process to use, if there is one.
+pub fn prepare(owner: HWND, request: &Request, ready: Option<Ready>) -> Option<Prepared> {
+    let (process, mut input, output) = match ready.filter(Ready::is_running) {
+        Some(ready) => (ready.process, ready.input, ready.output),
+        None => search::start_process(&[ARG])?,
+    };
     let flags = [
         request.background,
         request.extended,
@@ -481,8 +517,20 @@ fn wait_for_wanted() -> &'static OnceLock<Wanted> {
 }
 
 fn show() -> Option<()> {
-    let mut lines = std::io::stdin().lines().map_while(Result::ok);
-    let first = lines.next()?;
+    let mut lines = input_lines();
+    let mut first = lines.next()?;
+    let mut lines: Box<dyn Iterator<Item = String>> = Box::new(lines);
+    let mut references = None;
+    if first == GET_READY {
+        let path = PathBuf::from(lines.next()?);
+        drop(lines);
+        let mut request = unsafe {
+            references = Some(set_up());
+            get_ready(&path).into_iter()
+        };
+        first = request.next()?;
+        lines = Box::new(request);
+    }
     if let Some(&(errand, _)) = ERRANDS.iter().find(|(_, word)| *word == first) {
         return run_errand(errand, &lines.map(PathBuf::from).collect::<Vec<_>>());
     }
@@ -513,7 +561,7 @@ fn show() -> Option<()> {
     let wanted = wait_for_wanted();
 
     unsafe {
-        let references = set_up();
+        let references = references.unwrap_or_else(|| set_up());
         // Not the app's until the menu is ready: the app can't be used while a window that it owns
         // doesn't answer.
         let window = owner_window(app)?;
@@ -564,7 +612,7 @@ fn show() -> Option<()> {
             }
         }
         let after_open = (in_pane.then(|| order_in_cloud(&shell_menu, menu))).flatten();
-        if app_can.open && paths[0].is_dir() {
+        if app_can.open && (paths[0].is_dir() || fs_model::is_server(&paths[0])) {
             add_new_window(&shell_menu, menu, !instead_of_open.is_empty(), after_open);
         }
         if background && app_can.paste {
@@ -660,6 +708,45 @@ fn show() -> Option<()> {
         end_when_done(references, references.read_volatile(), app);
         invoke(picked_from, command, window, folder.as_deref(), place);
         handle_messages()
+    }
+}
+
+fn input_lines() -> impl Iterator<Item = String> {
+    std::io::stdin().lines().map_while(Result::ok)
+}
+
+/// Makes the menu of an item, which isn't shown, and then waits until the app says what one is for.
+/// Returns what it wrote. As in `wait_for_wanted`, the process ends if it closes the input instead.
+unsafe fn get_ready(path: &Path) -> Vec<String> {
+    static REQUEST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    unsafe {
+        let waiting = GetCurrentThreadId();
+        std::thread::spawn(move || {
+            let mut lines = input_lines();
+            let first = lines.next();
+            let count = first
+                .as_ref()
+                .and_then(|first| first.split(' ').nth(1)?.parse::<usize>().ok());
+            let (Some(first), Some(count)) = (first, count) else {
+                TerminateProcess(GetCurrentProcess(), 0);
+                return;
+            };
+            let rest = lines.take(LINES_BEFORE_PATHS - 1 + count);
+            let request = [first].into_iter().chain(rest).collect();
+            *REQUEST.lock().unwrap_or_else(PoisonError::into_inner) = request;
+            PostThreadMessageW(waiting, WM_NULL, 0, 0);
+        });
+        let made = make_menu(null_mut(), &[path.to_owned()], false, CMF_ITEMMENU);
+        // What it loaded has to stay loaded.
+        std::mem::forget(made);
+        loop {
+            let request =
+                std::mem::take(&mut *REQUEST.lock().unwrap_or_else(PoisonError::into_inner));
+            if !request.is_empty() {
+                return request;
+            }
+            wait_handling_messages(250);
+        }
     }
 }
 

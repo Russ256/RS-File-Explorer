@@ -50,7 +50,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, HRESULT, PCWSTR, w};
 
 use crate::archive;
-use crate::classic_menu::{self, DriveCommand, Errand, Prepared};
+use crate::classic_menu::{self, DriveCommand, Errand, Prepared, Ready};
 use crate::cloud::{self, Cloud, Keep, Statuses, WM_CLOUD_STATUS};
 use crate::com::{from_wide, from_wide_ptr, id_list_of, wide, wide_path};
 use crate::details;
@@ -348,8 +348,6 @@ const MENU_COMPRESS_MORE: i32 = 22;
 const MENU_BRANCH: i32 = 23;
 const MENU_MAP_DRIVE: i32 = 24;
 const MENU_DISCONNECT_DRIVE: i32 = 25;
-const MENU_WEB_PAGE: i32 = 26;
-const MENU_SHORTCUT: i32 = 27;
 /// The first of a drive's commands, such as Format.
 const MENU_DRIVE: i32 = 100;
 /// The row of buttons, which gives the command of the one picked instead.
@@ -740,6 +738,8 @@ struct App {
     looking: RefCell<Option<Looking>>,
     /// Whether that is only to see if anything has changed, which isn't shown.
     looking_again: Cell<bool>,
+    /// A process to show the menu of a device with, while there are any on the page.
+    device_menu: RefCell<Option<Ready>>,
     /// Whether to open Network in the tree once there is something in it.
     network_opening: Cell<bool>,
     /// How Windows is set up for them, once that is known.
@@ -2675,8 +2675,24 @@ impl App {
             self.replace_entries(self.prepare_entries(self.neighbour_entries()));
             unsafe { InvalidateRect(self.list, null(), 1) };
             send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
+            self.get_device_menu_ready();
         }
         self.update_status();
+    }
+
+    /// Has a process get ready for the menu of a device in Network, if there are any and none is. It
+    /// is also called after each menu, as that uses it up.
+    fn get_device_menu_ready(&self) {
+        if self.page_kind.get() != Page::Network
+            || (self.device_menu.borrow().as_ref()).is_some_and(Ready::is_running)
+        {
+            return;
+        }
+        let neighbours = self.neighbours.borrow();
+        let device = (neighbours.iter()).find_map(|found| fs_model::device_path(&found.path));
+        let ready =
+            device.map(|path| classic_menu::make_ready(&self.with_id_list(Path::new(path))));
+        *self.device_menu.borrow_mut() = ready.flatten();
     }
 
     /// Replaces what is known of the items that `which` holds for, by their names.
@@ -5996,6 +6012,9 @@ impl App {
         self.show_entries(Vec::new(), false);
         let look = self.looks[page as usize].get();
         let old = self.page_kind.replace(page);
+        if page != Page::Network {
+            self.device_menu.take();
+        }
         self.looks[old as usize].set(Look {
             view: self.view.replace(look.view),
             sort: self.sort.replace(look.sort),
@@ -8701,18 +8720,6 @@ impl App {
         is_share.then(|| path.to_string_lossy().into_owned())
     }
 
-    /// The name of the entry of a device in Network, if a target is one, and the only one selected.
-    fn device_at(&self, target: Target) -> Option<String> {
-        let Target::Item(index) = target else {
-            return None;
-        };
-        if send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 1 {
-            return None;
-        }
-        let name = self.entries.borrow().get(index as usize)?.name.clone();
-        fs_model::device_path(&name).is_some().then_some(name)
-    }
-
     /// Whether a target is the selected items and there is a device in Network or a shared printer
     /// among them, not only computers and folders.
     fn only_shell_knows(&self, target: Target) -> bool {
@@ -8722,6 +8729,14 @@ impl App {
                 .selected_list_items()
                 .iter()
                 .all(|&(_, is_folder)| is_folder)
+    }
+
+    /// Whether an item has no menu but Windows' own, without Show more options, as in Explorer: what
+    /// is on the page of Network, computers too, and shared printers. In the navigation pane computers
+    /// have the app's.
+    fn has_only_shell_menu(&self, target: Target) -> bool {
+        self.only_shell_knows(target)
+            || matches!(target, Target::Item(_)) && self.page_kind.get() == Page::Network
     }
 
     /// Whether the selected items are all folders that the computer being shown shares.
@@ -9910,11 +9925,10 @@ impl App {
             end_highlight();
             return;
         }
-        let device = self.device_at(target);
-        if device.is_none() && self.only_shell_knows(target) {
-            // Explorer too has no other menu for them than Windows' own.
+        if self.has_only_shell_menu(target) {
             let prepared = self.prepare_more_options(target, false, false);
             self.show_more_options(target, false, pt, prepared);
+            self.get_device_menu_ready();
             return;
         }
         let extensions = self.extensions_for(target);
@@ -9951,10 +9965,7 @@ impl App {
             None => None,
         };
         *self.new_menu.borrow_mut() = new_menu.clone();
-        let page = device.as_ref().and_then(|name| self.web_page(name));
-        let open_icon = (device.is_none())
-            .then(|| self.open_icon(target, open_with.as_deref()))
-            .flatten();
+        let open_icon = self.open_icon(target, open_with.as_deref());
         let terminal_icon = is_folder.then(|| self.terminal_icon()).flatten();
         let can_run_as_admin = self.can_run_as_admin(target, open_with.as_deref());
         let glyph = MenuPicture::Glyph;
@@ -9969,18 +9980,7 @@ impl App {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 }
             };
-            if device.is_some() {
-                // Windows' own menu for a device has the same, but can take many seconds to open.
-                if page.is_some() {
-                    let text = w!("&View device webpage\tEnter");
-                    menu_icons.append(menu, MENU_WEB_PAGE, text, glyph(w!("\u{E774}")), true);
-                    SetMenuDefaultItem(menu, MENU_WEB_PAGE as u32, 0);
-                    new_group();
-                }
-                let text = w!("Create &shortcut");
-                menu_icons.append(menu, MENU_SHORTCUT, text, glyph(w!("\u{E71B}")), true);
-                new_group();
-            } else if !matches!(target, Target::CurrentFolder) {
+            if !matches!(target, Target::CurrentFolder) {
                 // Enter does nothing in This PC, where the selected folder is already open.
                 let text = if control == self.tree && self.is_under_line(tree_row) {
                     w!("&Open")
@@ -10073,7 +10073,7 @@ impl App {
             }
             let undo = (self.history.borrow().last_done()).map(|last| last.menu_text());
             let add_undo = |menu_icons: &mut MenuIcons| {
-                if let Some(text) = undo.filter(|_| !is_home && device.is_none()) {
+                if let Some(text) = undo.filter(|_| !is_home) {
                     new_group();
                     menu_icons.append(menu, MENU_UNDO, text, glyph(w!("\u{E7A7}")), true);
                 }
@@ -10094,7 +10094,7 @@ impl App {
             if on_background {
                 add_new(&mut menu_icons);
             }
-            if !is_root && device.is_none() {
+            if !is_root {
                 let text = w!("Copy &as path\tCtrl+Shift+C");
                 let picture = MenuPicture::Drawn(&icons::COPY_PATH);
                 menu_icons.append(menu, MENU_COPY_PATH, text, picture, true);
@@ -10185,14 +10185,6 @@ impl App {
                     prepared.run(&picked.verb);
                 }
             }
-            if device.is_some() && matches!(command, MENU_SHORTCUT | MENU_PROPERTIES) {
-                let verb = if command == MENU_SHORTCUT {
-                    "link"
-                } else {
-                    "properties"
-                };
-                self.run_on_device(target, more_options.take(), verb);
-            }
             if command != MENU_MORE {
                 // It mustn't be using the items when something is done with them.
                 more_options = None;
@@ -10235,12 +10227,6 @@ impl App {
             (MENU_DISCONNECT_DRIVE, _) => network::disconnect_drive(self.main),
             (MENU_NEW_WINDOW, _) => self.open_in_new_window(target),
             (MENU_TERMINAL, _) => self.open_in_terminal(target),
-            (MENU_WEB_PAGE, _) => {
-                if let Some(page) = page {
-                    self.open_place(wide(&page).as_ptr());
-                }
-            }
-            (MENU_PROPERTIES, _) if device.is_some() => {} // done above
             (MENU_PROPERTIES, _) => self.show_properties(target),
             (MENU_DELETE, _) => self.delete(target),
             (MENU_UNDO, _) => self.undo(),
@@ -10460,7 +10446,10 @@ impl App {
             },
             paths,
         };
-        classic_menu::prepare(self.main, &request)
+        let ready = (self.has_only_shell_menu(target))
+            .then(|| self.device_menu.take())
+            .flatten();
+        classic_menu::prepare(self.main, &request, ready)
     }
 
     /// The buttons at the top or bottom of the right-click menu, in Explorer's order. As there, Paste
@@ -13685,6 +13674,7 @@ pub fn run() {
             visited: RefCell::new(Vec::new()),
             looking: RefCell::new(None),
             looking_again: Cell::new(false),
+            device_menu: RefCell::new(None),
             network_opening: Cell::new(false),
             sharing: Cell::new(None),
             notice,
