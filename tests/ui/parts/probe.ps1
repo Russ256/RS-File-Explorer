@@ -35,16 +35,10 @@ function Show-Row([string] $like, [string] $name, [switch] $Shift) {
     if ($Shift) { [Probe.Keys]::keybd_event(0x10, 0, 2, [UIntPtr]::Zero) }
     return $true
 }
-$rows = [ordered]@{ cloud = 'Pretend Cloud*'; incloud = 'Papers*'; folder = 'Alpha*'; link = 'Documents*'; thispc = 'This PC*'; drive = '*(C:)*'; home = 'Home*' }
+$rows = [ordered]@{ cloud = 'Pretend Cloud*'; incloud = 'Papers*'; folder = 'inetpub'; link = 'Documents*'; thispc = 'This PC*'; drive = '*(C:)*'; home = 'Home*' }
 foreach ($name in $rows.Keys) {
-    if (Show-Row $rows[$name] $name) {
-        Save-Screen "probe-first-$name"
-        $items = $root.FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::MenuItem)))
-        Write-Host "      EXPLORER FIRST ${name}: $(($items | ForEach-Object { $_.Current.Name }) -join ', ')"
-        # The same as Show more options.
-        Send-Keys '+{F10}'
-        Start-Sleep 3
-        Write-Host "      EXPLORER MORE ${name}: $(([Native]::MenuItems().Name) -join ', ')"
+    if (Show-Row $rows[$name] $name -Shift) {
+        Write-Host "      EXPLORER MORE ${name}: $(([Native]::MenuItems() | ForEach-Object { if ($_.Name) { $_.Name } else { '-' } }) -join ', ')"
         Save-Screen "probe-more-$name"
         Send-Keys '{ESC}'
         Send-Keys '{ESC}'
@@ -55,16 +49,20 @@ Stop-Process -Name explorer -ErrorAction SilentlyContinue
 Start-Sleep 5
 Focus-App
 Send-Keys '^l'
-Send-Keys "$cloud{ENTER}"
+Send-Keys "C:\{ENTER}"
+Send-Keys '%{UP}'
+Send-Keys '{F5}'
 Click-InTree 'Pretend Cloud'
 Send-Keys '{RIGHT}'
-foreach ($name in 'Pretend Cloud', 'Papers', 'Alpha', 'Documents') {
+Wait-For { Find-InTree 'Papers' } | Out-Null
+foreach ($name in 'Pretend Cloud', 'Papers', 'inetpub', 'Documents') {
     Click-InTree $name -Right
     Wait-For { [Native]::MenuItems() } | Out-Null
     Write-Host "      APP FIRST ${name}: $(([Native]::MenuItems().Name) -join ', ')"
     Click-Menu 'Show more options'
     Wait-For { Find-MenuItem 'Properties' } | Out-Null
     Start-Sleep 1
+    Save-Screen "probe-app-$($name -replace ' ', '-')"
     Write-Host "      APP MORE ${name}: $(([Native]::MenuItems().Name) -join ', ')"
     Send-Keys '{ESC}'
     Focus-App
