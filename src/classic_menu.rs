@@ -575,7 +575,10 @@ fn show() -> Option<()> {
     if let Some(&(errand, _)) = ERRANDS.iter().find(|(_, word)| *word == first) {
         return run_errand(errand, &lines.map(PathBuf::from).collect::<Vec<_>>());
     }
-    show_menu(&mut [first].into_iter().chain(lines), None)
+    let request = request_after(first, &mut lines)?;
+    // Another thread can't read the input while this has it.
+    drop(lines);
+    show_menu(&mut request.into_iter(), None)
 }
 
 /// Shows the menu that a request is for. This only returns something if nothing is picked and
@@ -765,6 +768,13 @@ fn show_menu(lines: &mut dyn Iterator<Item = String>, references: Option<*mut i3
     }
 }
 
+/// All that the app writes for a menu, which starts with a line that has been read.
+fn request_after(first: String, lines: &mut dyn Iterator<Item = String>) -> Option<Vec<String>> {
+    let count: usize = first.split(' ').nth(1)?.parse().ok()?;
+    let rest = lines.take(LINES_BEFORE_PATHS - 1 + count);
+    Some([first].into_iter().chain(rest).collect())
+}
+
 fn input_lines() -> impl Iterator<Item = String> {
     std::io::stdin().lines().map_while(Result::ok)
 }
@@ -778,16 +788,13 @@ unsafe fn wait_for_request(first: Option<&Path>) -> Vec<String> {
         let waiting = GetCurrentThreadId();
         std::thread::spawn(move || {
             let mut lines = input_lines();
-            let first = lines.next();
-            let count = first
-                .as_ref()
-                .and_then(|first| first.split(' ').nth(1)?.parse::<usize>().ok());
-            let (Some(first), Some(count)) = (first, count) else {
+            let request = lines
+                .next()
+                .and_then(|first| request_after(first, &mut lines));
+            let Some(request) = request else {
                 TerminateProcess(GetCurrentProcess(), 0);
                 return;
             };
-            let rest = lines.take(LINES_BEFORE_PATHS - 1 + count);
-            let request = [first].into_iter().chain(rest).collect();
             *REQUEST.lock().unwrap_or_else(PoisonError::into_inner) = request;
             PostThreadMessageW(waiting, WM_NULL, 0, 0);
         });
