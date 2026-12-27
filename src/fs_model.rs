@@ -2179,6 +2179,20 @@ pub fn wheel_step(lines: u32, row: i32, height: i32) -> i32 {
     i32::try_from(lines).map_or(page, |lines| lines.saturating_mul(row).min(page))
 }
 
+/// Where a menu `height` tall that is opened at `y` goes, on a screen that has room from `top` to
+/// `bottom`: whether it is above that point, and whether its lower end is the nearer one.
+pub fn menu_direction(y: i32, height: i32, top: i32, bottom: i32) -> (bool, bool) {
+    if y + height <= bottom {
+        (false, false)
+    } else if y - height >= top {
+        (true, true)
+    } else {
+        // It fits neither under nor above, so Windows moves it up as far as it has to.
+        let start = (bottom - height).max(top);
+        (false, bottom - y < y - start)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3558,6 +3572,21 @@ mod tests {
         // A row icon has space around it.
         let row: Vec<u32> = (0..20 * 21).collect();
         assert_eq!(centre_square(&row, 20, 16)[0], 2 * 20 + 2);
+    }
+
+    #[test]
+    fn menu_directions() {
+        // Room under it, or just enough.
+        assert_eq!(menu_direction(100, 300, 0, 1000), (false, false));
+        assert_eq!(menu_direction(700, 300, 0, 1000), (false, false));
+        // Only above it, also on a screen above the main one.
+        assert_eq!(menu_direction(701, 300, 0, 1000), (true, true));
+        assert_eq!(menu_direction(-50, 300, -1000, 0), (true, true));
+        // Neither: from 200 to 1000, with the mouse nearer to one end or the other.
+        assert_eq!(menu_direction(500, 800, 0, 1000), (false, false));
+        assert_eq!(menu_direction(700, 800, 0, 1000), (false, true));
+        // Taller than the screen.
+        assert_eq!(menu_direction(400, 1200, 0, 1000), (false, false));
     }
 
     #[test]

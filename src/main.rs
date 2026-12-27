@@ -25,6 +25,8 @@ mod jump_list;
 #[cfg(windows)]
 mod linux;
 #[cfg(windows)]
+mod menu_row;
+#[cfg(windows)]
 mod new_menu;
 #[cfg(windows)]
 mod open_with;
