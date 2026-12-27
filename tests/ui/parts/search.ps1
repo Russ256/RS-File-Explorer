@@ -108,7 +108,7 @@ Check 'a search with quotes' { (Find-Item 'drag to') -and (Find-Item 'drag 1.txt
 Wait-Search
 Click-Item 'drag 1.txt'
 Send-Keys '+{DOWN}'
-Drag-Item 'drag 1.txt' 'drag to'
+Drag-Item 'drag 1.txt' 'drag to' '13-dragging-results'
 Check 'dragging results moves them from their own folders' {
     (Test-Path "$folder\drag to\drag 1.txt") -and (Test-Path "$folder\drag to\drag 2.txt") -and
         -not (Test-Path "$folder\drag 1.txt") -and -not (Test-Path "$folder\Alpha\Inner\drag 2.txt")

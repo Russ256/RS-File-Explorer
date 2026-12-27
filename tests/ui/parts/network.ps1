@@ -262,6 +262,16 @@ try {
         Save-Screen '34-device-properties'
         [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
         Focus-App
+        # As in Explorer, Windows offers the desktop, as Network can't have one.
+        $deviceLink = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Pretend router*.lnk'
+        Click-Item 'Pretend router' -Right
+        Click-Menu 'Create shortcut'
+        Wait-For { (& $front) -ne 0 -and (& $front) -ne $app.MainWindowHandle } 30 | Out-Null
+        Save-Screen '34-device-shortcut'
+        [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        Check 'a shortcut to it can be put on the desktop' { Test-Path $deviceLink }
+        Remove-Item $deviceLink -ErrorAction SilentlyContinue
+        Focus-App
         Click-Item 'Pretend router' -Right
         Click-Menu 'Show more options'
         if (Wait-For { Find-MenuItem 'View device webpage' } 30) { Save-Screen '34-device-more-options' }

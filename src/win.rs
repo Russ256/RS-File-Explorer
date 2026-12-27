@@ -61,7 +61,7 @@ use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
     self, CloudStatus, Column, ColumnSizes, Columns, Drive, DropAction, Entry, Filters, Group,
     GroupColumns, GroupRun, Grouping, History, MenuItemKind, Neighbour, PinChoice, QuickChange,
-    SEARCH_FILTERS, Sharing, ShellCommand, ShellCommands, Space, View, Widths,
+    SEARCH_FILTERS, Sharing, ShellCommand, ShellCommands, Space, Transfer, View, Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -77,6 +77,8 @@ use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, Pins, QuickLink};
 use crate::recycle;
 use crate::search;
+use crate::shortcuts;
+use crate::transfer;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
@@ -85,8 +87,8 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Ole::{
-    CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
-    OleInitialize, RevokeDragDrop,
+    CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
+    DROPEFFECT_NONE, OleInitialize, RevokeDragDrop,
 };
 
 const ID_TREE: usize = 1;
@@ -418,6 +420,8 @@ enum UndoAction {
     /// Something made from the New menu and, once that is undone, the time (FILETIME) just
     /// before it went to the Recycle Bin.
     Create { path: PathBuf, deleted: u64 },
+    /// Shortcuts that were made, and the same time.
+    Shortcuts { paths: Vec<PathBuf>, deleted: u64 },
 }
 
 impl UndoAction {
@@ -428,6 +432,7 @@ impl UndoAction {
             UndoAction::Move { .. } => w!("&Undo Move\tCtrl+Z"),
             UndoAction::Rename { .. } => w!("&Undo Rename\tCtrl+Z"),
             UndoAction::Create { .. } => w!("&Undo New\tCtrl+Z"),
+            UndoAction::Shortcuts { .. } => w!("&Undo Create shortcut\tCtrl+Z"),
         }
     }
 }
@@ -837,6 +842,8 @@ struct App {
     /// the folder highlighted as the drop target (list index or tree item), the tree item the
     /// mouse has rested on (to open it), and when the pane last scrolled during a drag.
     drop_image: dnd::DropImage,
+    /// Whether the drag is with the right mouse button, which ends in a menu.
+    drop_right: Cell<bool>,
     drop_files: RefCell<Vec<PathBuf>>,
     /// The data being dragged over us (valid from DragEnter to DragLeave or Drop), and the
     /// "Move to ..." text last put under its picture.
@@ -9012,6 +9019,13 @@ impl App {
                 }),
                 _ => None,
             },
+            UndoAction::Shortcuts { paths, .. } => match self.recycle_again(paths) {
+                Some(UndoAction::Delete { paths, since }) => Some(UndoAction::Shortcuts {
+                    paths,
+                    deleted: since,
+                }),
+                _ => None,
+            },
         };
         if let Some(action) = undone {
             self.history.borrow_mut().undid(action);
@@ -9031,21 +9045,35 @@ impl App {
                 let restored = self.restore_deleted(std::slice::from_ref(&path), deleted);
                 (!restored.is_empty()).then_some(UndoAction::Create { path, deleted })
             }
+            UndoAction::Shortcuts { paths, deleted } => {
+                let paths = self.restore_deleted(&paths, deleted);
+                (!paths.is_empty()).then_some(UndoAction::Shortcuts { paths, deleted })
+            }
             UndoAction::Rename { from, to } => self
                 .rename_back(&from, &to)
                 .then_some(UndoAction::Rename { from, to }),
             UndoAction::Copy { mut copies } => {
                 copies.retain(can_repeat);
-                self.carry_out(copies, false)
+                self.carry_out_again(copies, false)
             }
             UndoAction::Move { mut moves } => {
                 moves.retain(can_repeat);
-                self.carry_out(moves, true)
+                self.carry_out_again(moves, true)
             }
         };
         if let Some(action) = done {
             self.history.borrow_mut().redid(action);
         }
+    }
+
+    /// Copies or moves items to the free places where they were before Undo, for Redo.
+    fn carry_out_again(&self, items: Vec<(PathBuf, PathBuf)>, cut: bool) -> Option<UndoAction> {
+        let transfer = |(from, to): (PathBuf, PathBuf)| {
+            let is_dir = from.is_dir();
+            Transfer::new(from, to, is_dir)
+        };
+        let mut items: Vec<Transfer> = items.into_iter().map(transfer).collect();
+        self.carry_out(&mut items, cut).0
     }
 
     /// Sends items that are still there to the Recycle Bin for Undo or Redo, wherever they are,
@@ -9367,7 +9395,6 @@ impl App {
     }
 
     /// Pastes files from the clipboard (copied or cut here or in Explorer) into `folder`.
-    /// Nothing is overwritten: a name that's taken gets " - Copy" added, as in Explorer.
     fn paste(&self, folder: &Path) {
         let Some((sources, cut)) = (unsafe { clipboard_get_files(self.main) }) else {
             return;
@@ -9379,11 +9406,89 @@ impl App {
         }
     }
 
+    /// Paste shortcut: makes shortcuts in `folder` to the files that were copied.
+    fn paste_shortcuts(&self, folder: &Path) {
+        if let Some((sources, false)) = unsafe { clipboard_get_files(self.main) } {
+            self.create_shortcuts(&sources, Some(folder));
+        }
+    }
+
+    /// Whether the clipboard has files that were copied. As in Explorer, there are no shortcuts to
+    /// what was cut, as it is about to be somewhere else.
+    fn has_copied_files(&self) -> bool {
+        matches!(unsafe { clipboard_get_files(self.main) }, Some((_, false)))
+    }
+
+    /// Makes a shortcut to each of some items, in `folder` or else beside the item, and records it
+    /// for Undo. Where that can't be done, as for a drive, they can go on the desktop, as in
+    /// Explorer.
+    fn create_shortcuts(&self, targets: &[PathBuf], folder: Option<&Path>) {
+        let mut made = Vec::new();
+        let mut left = Vec::new();
+        for target in targets {
+            let place = folder.or_else(|| target.parent());
+            match place.map(|place| shortcuts::make(target, place)) {
+                Some(Ok(path)) => made.push(path),
+                _ => left.push(target),
+            }
+        }
+        // Those that were made have to show behind the question.
+        if !made.is_empty() {
+            self.show_shortcuts(&made);
+        }
+        let ask = |text, how| unsafe {
+            MessageBoxW(self.main, text, w!("Shortcut"), how | MB_ICONWARNING)
+        };
+        let question = w!(
+            "Windows can't create a shortcut here.\nDo you want the shortcut to be placed on the desktop instead?"
+        );
+        if !left.is_empty() && ask(question, MB_YESNO) == IDYES {
+            let desktop = shortcuts::desktop();
+            let on_desktop: Vec<PathBuf> = left
+                .iter()
+                .filter_map(|target| shortcuts::make(target, desktop.as_deref()?).ok())
+                .collect();
+            if on_desktop.len() < left.len() {
+                ask(w!("The shortcut couldn't be created."), MB_OK);
+            }
+            if !on_desktop.is_empty() {
+                self.show_shortcuts(&on_desktop);
+                made.extend(on_desktop);
+            }
+        }
+        if !made.is_empty() {
+            self.history.borrow_mut().did(UndoAction::Shortcuts {
+                paths: made,
+                deleted: 0,
+            });
+        }
+    }
+
+    /// Updates the panes after shortcuts were made. As in Explorer, what is selected stays so.
+    fn show_shortcuts(&self, made: &[PathBuf]) {
+        let folders = made.iter().filter_map(|path| path.parent());
+        let mut folders: Vec<PathBuf> = folders.map(Path::to_path_buf).collect();
+        folders.dedup();
+        folders.iter().for_each(|folder| notify_changed(folder));
+        let current = self.current.borrow().clone();
+        if self.at_home() {
+            self.refresh();
+        } else if self.searching() {
+            self.refresh_results(&folders);
+        } else if folders.iter().any(|f| recycle::same_path(f, &current))
+            && let Ok(entries) = self.read_folder(&current, false)
+        {
+            self.sync_branch(&current, &entries);
+            self.replace_entries(self.prepare_entries(entries));
+        }
+    }
+
     /// Copies or moves files into `folder` (for paste and drop), and records it for Undo.
-    /// Nothing is overwritten: a name that's taken gets " - Copy" added, as in Explorer.
-    /// Returns false if there was nothing to do.
+    /// If a name is taken, Windows asks whether to replace what has it, but a copy into the same
+    /// folder gets " - Copy" added, as in Explorer. Returns whether anything went: not if there
+    /// was nothing to do, or the user cancelled or skipped it all.
     fn transfer(&self, sources: Vec<PathBuf>, folder: &Path, cut: bool) -> bool {
-        let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut items: Vec<Transfer> = Vec::new();
         // What is in a folder that is moved goes with it.
         let sources = if cut {
             fs_model::without_nested(sources)
@@ -9400,54 +9505,90 @@ impl App {
             } else {
                 continue;
             };
+            let beside = source
+                .parent()
+                .is_some_and(|parent| recycle::same_path(parent, folder));
             // Cutting and pasting into the same folder changes nothing.
-            if cut
-                && source
-                    .parent()
-                    .is_some_and(|parent| recycle::same_path(parent, folder))
-            {
+            if cut && beside {
                 continue;
             }
-            let dest = fs_model::unique_destination(folder, &name, source.is_dir(), |p| {
-                p.exists() || items.iter().any(|(_, to)| to == p)
-            });
-            items.push((source, dest));
+            let is_dir = source.is_dir();
+            let dest = fs_model::destination(folder, &name, is_dir, beside, &items);
+            items.push(Transfer::new(source, dest, is_dir));
         }
-        if items.is_empty() {
-            return false;
+        let (action, went) = self.carry_out(&mut items, cut);
+        let mut history = self.history.borrow_mut();
+        // Something was replaced, or added to a folder that was there.
+        if items
+            .iter()
+            .any(|item| item.landed.is_some() && item.can_undo(cut).is_none())
+        {
+            history.did_for_good();
         }
-        if let Some(action) = self.carry_out(items, cut) {
-            self.history.borrow_mut().did(action);
+        if let Some(action) = action {
+            history.did(action);
         }
-        true
+        went
     }
 
-    /// Copies or moves items, each given as (where it is, where it goes), and updates the
-    /// panes. Returns what really happened, so Undo can reverse it.
-    fn carry_out(&self, mut items: Vec<(PathBuf, PathBuf)>, cut: bool) -> Option<UndoAction> {
+    /// Copies or moves items, and updates the panes. Returns what of it Undo can reverse, and
+    /// whether anything was copied or moved at all.
+    fn carry_out(&self, items: &mut [Transfer], cut: bool) -> (Option<UndoAction>, bool) {
         if items.is_empty() {
-            return None;
+            return (None, false);
         }
-        let func = if cut { FO_MOVE } else { FO_COPY };
-        let (from, to): (Vec<_>, Vec<_>) = items.iter().cloned().unzip();
-        self.shell_op(func, &from, Some(&to), FOF_MULTIDESTFILES | FOF_ALLOWUNDO);
+        let missing = transfer::run(self.main, items, cut);
+        if !missing.is_empty() {
+            // This tells the user what is wrong with them.
+            let of = |path: fn(&Transfer) -> &PathBuf| -> Vec<PathBuf> {
+                missing.iter().map(|&i| path(&items[i]).clone()).collect()
+            };
+            let func = if cut { FO_MOVE } else { FO_COPY };
+            self.shell_op(
+                func,
+                &of(|item| &item.from),
+                Some(&of(|item| &item.to)),
+                FOF_MULTIDESTFILES | FOF_ALLOWUNDO,
+            );
+        }
 
         let parent = |path: &PathBuf| path.parent().map(Path::to_path_buf);
-        let mut changed: Vec<PathBuf> = to.iter().filter_map(parent).collect();
-        items.retain(|(was, now)| now.exists() && !(cut && was.exists()));
+        let mut changed: Vec<PathBuf> = items.iter().filter_map(|item| parent(&item.to)).collect();
+        let mut went = false;
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for item in items.iter_mut() {
+            item.look_for();
+            let left = cut && !item.from.exists();
+            went |= left || item.landed.is_some();
+            let Some(name) = &item.landed else {
+                continue;
+            };
+            if left {
+                moved.push((item.from.clone(), item.to.with_file_name(name)));
+            }
+            if let Some(now) = item.can_undo(cut)
+                && now.exists()
+                && left == cut
+            {
+                done.push((item.from.clone(), now));
+            }
+        }
         if cut {
-            changed.extend(items.iter().filter_map(|(was, _)| parent(was)));
-            self.folders_changed(changed, &items);
+            // Also those of folders that were added to others, or only in part.
+            changed.extend(items.iter().filter_map(|item| parent(&item.from)));
+            self.folders_changed(changed, &moved);
         } else {
             self.folders_changed(changed, &[]);
         }
-        if items.is_empty() {
+        let action = if done.is_empty() {
             None
         } else if cut {
-            Some(UndoAction::Move { moves: items })
+            Some(UndoAction::Move { moves: done })
         } else {
-            Some(UndoAction::Copy { copies: items })
-        }
+            Some(UndoAction::Copy { copies: done })
+        };
+        (action, went)
     }
 
     /// Updates the panes after files were added to or taken from `folders`. If the folder
@@ -10252,6 +10393,14 @@ impl App {
             Some(ShellCommand::Copy) => self.copy(target, false),
             Some(ShellCommand::CopyPath) => self.copy_as_path(target),
             Some(ShellCommand::Paste) => self.paste_into(target),
+            Some(ShellCommand::PasteShortcut) => {
+                if let Some(folder) = self.paste_destination(target) {
+                    self.paste_shortcuts(&folder);
+                }
+            }
+            Some(ShellCommand::CreateShortcut) => {
+                self.create_shortcuts(&self.menu_paths(target), None)
+            }
             Some(ShellCommand::Rename) => self.start_rename(target),
             Some(ShellCommand::Delete) => self.delete(target),
             Some(ShellCommand::Undo) => self.undo(),
@@ -10301,6 +10450,13 @@ impl App {
                 rename: self.can_rename(target),
                 copy: self.can_copy(target),
                 paste: self.paste_destination(target).is_some(),
+                paste_shortcut: self.paste_destination(target).is_some() && self.has_copied_files(),
+                // From its path the shell takes long to find a device again, but this menu has it.
+                link: !background
+                    && !is_this_pc
+                    && !is_network
+                    && !self.archived_selected()
+                    && !self.only_shell_knows(target),
             },
             paths,
         };
@@ -10729,18 +10885,33 @@ impl App {
         allowed: DROPEFFECT,
     ) -> (Option<PathBuf>, DropAction, (HWND, isize)) {
         let (folder, highlight) = self.drop_folder_at(pane, point);
-        let ctrl = keys & dnd::MK_CONTROL != 0;
-        let shift = keys & dnd::MK_SHIFT != 0;
+        let keys = fs_model::DropKeys {
+            ctrl: keys & dnd::MK_CONTROL != 0,
+            shift: keys & dnd::MK_SHIFT != 0,
+            alt: keys & dnd::MK_ALT != 0,
+        };
         let mut action = folder.as_deref().map_or(DropAction::None, |folder| {
-            fs_model::drop_action(&self.drop_files.borrow(), folder, ctrl, shift)
+            fs_model::drop_action(&self.drop_files.borrow(), folder, keys)
         });
         // Some apps' items can only be copied: then a plain drag copies.
-        if action == DropAction::Move && allowed & DROPEFFECT_MOVE == 0 && !shift {
+        if action == DropAction::Move && allowed & DROPEFFECT_MOVE == 0 && !keys.shift {
             action = DropAction::Copy;
         }
         let effect = drop_effect(action);
         if effect & allowed == 0 {
             action = DropAction::None;
+        }
+        if action == DropAction::None
+            && self.drop_right.get()
+            && let Some(folder) = &folder
+        {
+            // The menu can still have something, such as a copy beside the item itself.
+            let choices = fs_model::drop_choices(&self.drop_files.borrow(), folder);
+            if choices.copy && allowed & DROPEFFECT_COPY != 0 {
+                action = DropAction::Copy;
+            } else if choices.link && allowed & DROPEFFECT_LINK != 0 {
+                action = DropAction::Link;
+            }
         }
         let highlight = if action == DropAction::None {
             (null_mut(), -1)
@@ -10748,6 +10919,42 @@ impl App {
             highlight
         };
         (folder, action, highlight)
+    }
+
+    /// The menu of a drop with the right mouse button. `usual` is what the left one would have done.
+    fn pick_drop_action(
+        &self,
+        folder: &Path,
+        usual: DropAction,
+        allowed: DROPEFFECT,
+        place: POINT,
+    ) -> DropAction {
+        let choices = fs_model::drop_choices(&self.drop_files.borrow(), folder);
+        let items = [
+            (DropAction::Copy, w!("&Copy here"), choices.copy),
+            (DropAction::Move, w!("&Move here"), choices.cut),
+            (DropAction::Link, w!("Create &shortcuts here"), choices.link),
+        ];
+        unsafe {
+            let menu = CreatePopupMenu();
+            for (id, (action, text, can)) in (1..).zip(items) {
+                let enabled = can && allowed & drop_effect(action) != 0;
+                let state = if enabled { MF_ENABLED } else { MF_GRAYED };
+                AppendMenuW(menu, MF_STRING | state, id, text);
+                if action == usual {
+                    SetMenuDefaultItem(menu, id as u32, 0);
+                }
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, items.len() + 1, w!("Cancel"));
+            // The items can come from another program, whose window is in front then.
+            SetForegroundWindow(self.main);
+            let how = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+            let picked = TrackPopupMenu(menu, how, place.x, place.y, 0, self.main, null());
+            DestroyMenu(menu);
+            let picked = usize::try_from(picked - 1).ok();
+            (picked.and_then(|index| items.get(index))).map_or(DropAction::None, |item| item.0)
+        }
     }
 
     /// Puts "Move to Documents" or "Copy to Documents" under the drag picture, as Explorer
@@ -10761,6 +10968,7 @@ impl App {
         let (image, message) = match action {
             DropAction::Copy => (dnd::DROPIMAGE_COPY, "Copy to %1"),
             DropAction::Move => (dnd::DROPIMAGE_MOVE, "Move to %1"),
+            DropAction::Link => (dnd::DROPIMAGE_LINK, "Create link in %1"),
             DropAction::None => (dnd::DROPIMAGE_NONE, ""),
         };
         if changed {
@@ -10794,6 +11002,7 @@ impl App {
                 *self.drop_files.borrow_mut() = unsafe { dnd::dropped_files(data) };
                 self.drop_hover.set((0, None));
                 self.drop_data.set(data);
+                self.drop_right.set(keys & dnd::MK_RBUTTON != 0);
                 // Unset, so the first text is always sent.
                 *self.drop_text.borrow_mut() = (DropAction::None, PathBuf::from("?"));
                 let (folder, action, highlight) = self.drop_plan(pane, keys, point, allowed);
@@ -10832,10 +11041,17 @@ impl App {
                 point,
                 allowed,
             } => {
-                let (folder, action, _) = self.drop_plan(pane, keys, point, allowed);
+                let (folder, mut action, _) = self.drop_plan(pane, keys, point, allowed);
                 self.set_drop_highlight((null_mut(), -1));
                 self.clear_drop_text();
                 self.drop_image.drop(data, point, drop_effect(action));
+                if self.drop_right.replace(false)
+                    && action != DropAction::None
+                    && let Some(folder) = &folder
+                {
+                    // `drop_files` keeps the list as it is while this is open.
+                    action = self.pick_drop_action(folder, action, allowed, point);
+                }
                 let files = std::mem::take(&mut *self.drop_files.borrow_mut());
                 match (folder, action) {
                     (Some(folder), DropAction::Copy) => {
@@ -10847,6 +11063,10 @@ impl App {
                         // The move is done here, so the app the files came from must not
                         // delete them itself (an "optimised move").
                         DROPEFFECT_NONE
+                    }
+                    (Some(folder), DropAction::Link) => {
+                        self.create_shortcuts(&files, Some(&folder));
+                        DROPEFFECT_LINK
                     }
                     _ => DROPEFFECT_NONE,
                 }
@@ -11300,12 +11520,12 @@ impl App {
                 self.request_status_update();
                 Some(0)
             }
-            (ID_LIST, LVN_BEGINDRAG) => {
+            (ID_LIST, LVN_BEGINDRAG | LVN_BEGINRDRAG) => {
                 let nm = unsafe { &*(hdr as *const NMLISTVIEW) };
                 self.begin_drag(Target::Item(nm.iItem));
                 Some(0)
             }
-            (ID_TREE, TVN_BEGINDRAGW) => {
+            (ID_TREE, TVN_BEGINDRAGW | TVN_BEGINRDRAGW) => {
                 let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
                 if let Some(target @ Target::Tree(_)) = self.target_of(nm.itemNew.hItem) {
                     self.begin_drag(target);
@@ -12376,6 +12596,7 @@ fn drop_effect(action: DropAction) -> DROPEFFECT {
         DropAction::None => DROPEFFECT_NONE,
         DropAction::Copy => DROPEFFECT_COPY,
         DropAction::Move => DROPEFFECT_MOVE,
+        DropAction::Link => DROPEFFECT_LINK,
     }
 }
 
@@ -12524,7 +12745,8 @@ unsafe fn clipboard_put_files(owner: HWND, paths: &[PathBuf], cut: bool) -> bool
         *e = if cut {
             DROPEFFECT_MOVE
         } else {
-            DROPEFFECT_COPY
+            // As Explorer's. Its Paste shortcut needs the second.
+            DROPEFFECT_COPY | DROPEFFECT_LINK
         };
         GlobalUnlock(effect);
 
@@ -13518,6 +13740,7 @@ pub fn run() {
             history: RefCell::new(History::default()),
             cut: RefCell::new(Vec::new()),
             drop_image: dnd::DropImage::new(),
+            drop_right: Cell::new(false),
             drop_files: RefCell::new(Vec::new()),
             drop_data: Cell::new(null_mut()),
             drop_text: RefCell::new((DropAction::None, PathBuf::new())),

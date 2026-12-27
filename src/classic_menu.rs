@@ -32,9 +32,11 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
+use windows_sys::Win32::System::DataExchange::{GetClipboardOwner, IsClipboardFormatAvailable};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Ole::{DROPEFFECT_COPY, OleFlushClipboard, OleInitialize};
+use windows_sys::Win32::System::Ole::{
+    CF_HDROP, DROPEFFECT_COPY, OleFlushClipboard, OleInitialize,
+};
 use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessId, INFINITE,
@@ -72,6 +74,9 @@ const FOLDER_FIRST: u32 = LAST + 1;
 const FOLDER_LAST: u32 = 0x7FFF;
 /// The app's own command, which Windows only has in Explorer: Open in new window.
 const NEW_WINDOW: u32 = FOLDER_LAST + 1;
+/// Two more of the app's own, for empty space.
+const PASTE: u32 = NEW_WINDOW + 1;
+const PASTE_SHORTCUT: u32 = NEW_WINDOW + 2;
 const NEW_WINDOW_TEXT: PCWSTR = w!("@windows.storage.dll,-8517");
 
 /// How long to wait for the commands of app packages. Windows gets them ready on threads of its
@@ -293,6 +298,8 @@ pub fn prepare(owner: HWND, request: &Request) -> Option<Prepared> {
         request.app_can.rename,
         request.app_can.copy,
         request.app_can.paste,
+        request.app_can.paste_shortcut,
+        request.app_can.link,
     ];
     let flags = flags.map(|flag| if flag { "1" } else { "0" }).join(" ");
     let count = request.paths.len();
@@ -491,6 +498,8 @@ fn show() -> Option<()> {
         rename: flag()?,
         copy: flag()?,
         paste: flag()?,
+        paste_shortcut: flag()?,
+        link: flag()?,
     };
     let instead_of_open = lines.next()?;
     let mut classes = || {
@@ -558,6 +567,9 @@ fn show() -> Option<()> {
         if app_can.open && paths[0].is_dir() {
             add_new_window(&shell_menu, menu, !instead_of_open.is_empty(), after_open);
         }
+        if background && app_can.paste {
+            add_paste(menu, app_can.paste_shortcut);
+        }
         if !instead_of_open.is_empty() {
             replace_open(&shell_menu, menu, &instead_of_open);
         }
@@ -623,11 +635,12 @@ fn show() -> Option<()> {
             _ => (&shell_menu, picked.checked_sub(FIRST)),
         };
         let is_folders = !std::ptr::eq(picked_from, &shell_menu);
-        let for_app = if picked == NEW_WINDOW {
-            Some(ShellCommand::NewWindow)
-        } else {
-            command
-                .and_then(|command| ShellCommand::from_verb(&verb(picked_from, command), app_can))
+        let for_app = match picked {
+            NEW_WINDOW => Some(ShellCommand::NewWindow),
+            PASTE => Some(ShellCommand::Paste),
+            PASTE_SHORTCUT => Some(ShellCommand::PasteShortcut),
+            _ => command
+                .and_then(|command| ShellCommand::from_verb(&verb(picked_from, command), app_can)),
         };
         let for_app = for_app
             .and_then(|command| ShellCommand::ALL.iter().position(|&known| known == command));
@@ -1031,6 +1044,24 @@ unsafe fn add_new_window(shell_menu: &Com, menu: HMENU, at_end: bool, after_open
                 place += 1;
             }
             InsertMenuW(menu, place, flags, NEW_WINDOW as usize, text.as_ptr());
+        }
+    }
+}
+
+/// Puts Paste and Paste shortcut first on the menu of empty space, greyed if they can't be used.
+/// In Explorer they come from its window, not from the folder, so Windows leaves them out here.
+unsafe fn add_paste(menu: HMENU, can_link: bool) {
+    unsafe {
+        let can_paste = IsClipboardFormatAvailable(CF_HDROP as u32) != 0;
+        let items = [
+            (PASTE, w!("&Paste"), can_paste),
+            (PASTE_SHORTCUT, w!("Paste &shortcut"), can_link),
+        ];
+        InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, null());
+        for (place, (command, text, enabled)) in items.into_iter().enumerate() {
+            let state = if enabled { MF_ENABLED } else { MF_GRAYED };
+            let flags = MF_BYPOSITION | MF_STRING | state;
+            InsertMenuW(menu, place as u32, flags, command as usize, text);
         }
     }
 }
