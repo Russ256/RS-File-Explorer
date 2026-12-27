@@ -225,7 +225,8 @@ function Get-Boxes { "$('Index', 'System', 'Archives', 'Contents' | ForEach-Obje
 New-Item -ItemType Directory "$folder\packing\In zebraword" | Out-Null
 Set-Content "$folder\packing\In zebraword\zebraword packed.txt" 'packed'
 Set-Content "$folder\packing\zebraword run.bat" '@echo ran'
-Compress-Archive "$folder\packing\*" "$folder\pack.zip"
+# Not with Compress-Archive, which puts \ in the names here. Windows can't delete such files.
+& "$env:SystemRoot\System32\tar.exe" -a -c -f "$folder\pack.zip" -C "$folder\packing" 'In zebraword' 'zebraword run.bat'
 Remove-Item -Recurse "$folder\packing"
 Set-Content "$folder\pack.zip" -Stream 'Zone.Identifier' "[ZoneTransfer]`r`nZoneId=3"
 Set-Content "$folder\zebraword plain.txt" 'plain'
@@ -259,6 +260,22 @@ Check 'but not deleted, renamed or cut' {
     -not (Get-MenuButtons)
 }
 Save-Screen '13-search-in-zip-menu'
+Click-Menu 'Show more options'
+Check 'Show more options opens for what is in a ZIP file' {
+    (Find-MenuItem 'Properties') -and -not (Find-MenuItem 'Show more options')
+}
+Save-Screen '13-search-in-zip-more-options'
+[System.Windows.Forms.Clipboard]::Clear()
+Click-Menu 'Copy'
+Check 'and Copy there, which the app leaves to Windows, copies the file' {
+    [System.Windows.Forms.Clipboard]::ContainsData('Shell IDList Array')
+}
+Start-Sleep 12
+Check 'which can still be pasted after a while' {
+    [System.Windows.Forms.Clipboard]::ContainsData('FileContents')
+}
+[System.Windows.Forms.Clipboard]::Clear()
+Click-Item 'zebraword packed.txt' -Right
 Click-Menu 'Properties'
 Start-Sleep 1
 Save-Screen '13-search-in-zip-properties'
@@ -295,6 +312,31 @@ Check 'Open file location goes to the ZIP file' {
 }
 Send-Keys '%{LEFT}'
 Check 'Back searches again' { Find-Item 'zebraword packed.txt' }
+# What the app leaves to Windows on the menu with all the options.
+Click-Item 'zebraword packed.txt' -Right
+Click-Menu 'Show more options'
+Click-Menu 'Cut'
+Check 'Cut there cuts a file in a ZIP file' {
+    [System.Windows.Forms.Clipboard]::ContainsData('FileContents') -and (Test-Cut)
+}
+[System.Windows.Forms.Clipboard]::Clear()
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$inZip = {
+    $zip = [System.IO.Compression.ZipFile]::OpenRead("$folder\pack.zip")
+    try { $zip.Entries.Name -contains 'zebraword packed.txt' } finally { $zip.Dispose() }
+}
+Check 'the file is in the ZIP file' $inZip
+Click-Item 'zebraword packed.txt' -Right
+Click-Menu 'Show more options'
+Click-Menu 'Delete'
+# Looking in the ZIP file meanwhile would keep Windows from changing it.
+$length = (Get-Item "$folder\pack.zip").Length
+$smaller = { (Get-Item "$folder\pack.zip").Length -lt $length }
+Confirm-Delete $smaller '13-delete-in-zip-question'
+Wait-For $smaller | Out-Null
+Check 'and Delete there deletes it' { -not (& $inZip) }
+Focus-App
+Check 'the processes that did that have ended' { Wait-For { @(Get-Process $appName).Count -eq 1 } 25 }
 Open-Options 'Search'
 Check 'the Search tab remembers it' { (Get-Boxes) -eq '0 1 1 0' }
 Click-OptionButton $boxes.Archives

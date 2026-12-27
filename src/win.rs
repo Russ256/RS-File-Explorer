@@ -50,14 +50,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, PCWSTR, w};
 
 use crate::archive;
+use crate::classic_menu::{self, DriveCommand, Errand, Prepared};
 use crate::cloud::{self, Cloud, Keep, Statuses, WM_CLOUD_STATUS};
 use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
 use crate::dnd::{self, DropEvent};
+use crate::extensions::Extensions;
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
     self, CloudStatus, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group,
-    GroupColumns, GroupRun, Grouping, History, PinChoice, QuickChange, SEARCH_FILTERS, View,
-    Widths,
+    GroupColumns, GroupRun, Grouping, History, MenuItemKind, PinChoice, QuickChange,
+    SEARCH_FILTERS, ShellCommand, ShellCommands, View, Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -116,6 +118,13 @@ const CLOUD_CHANGED_EVERY: u32 = 1000;
 const TIMER_TREE_STATES: usize = 10;
 /// Runs until there is a good moment to say that `App::keep_on_device` failed.
 const TIMER_KEEP_FAILED: usize = 11;
+/// Runs from when a drive came or went until there is a good moment to show that.
+const TIMER_DRIVES_CHANGED: usize = 12;
+/// How long to wait first, in ms: Windows tells of it before it has the drive's name, and a disk
+/// can have several.
+const DRIVES_CHANGED_DELAY: u32 = 500;
+/// The same after a drive was renamed here.
+const DRIVE_RENAMED_DELAY: u32 = 2000;
 const TREE_STATES_EVERY: u32 = 10_000;
 /// How long to wait after a change before updating, in ms, so a burst (many files being
 /// copied in, say) is one update. Folders that are slow to read are left longer.
@@ -275,6 +284,10 @@ const WM_NEW_ITEM: u32 = WM_APP + 14;
 /// Posted by the thread of `App::keep_on_device` if it failed. (The numbers up to it are in
 /// options.rs and cloud.rs.)
 const WM_KEEP_FAILED: u32 = WM_APP + 18;
+/// What happens to "Show more options" (see `classic_menu::track`), and that something was made
+/// from the New menu on it.
+const WM_CLASSIC_MENU: u32 = WM_APP + 19;
+const WM_CLASSIC_MADE: u32 = WM_APP + 20;
 
 // The right-click menu's commands. "Open with" has its own, from 1000 up, and New from 2000.
 const MENU_OPEN: i32 = 1;
@@ -293,6 +306,15 @@ const MENU_LOCATION: i32 = 13;
 const MENU_RUN_AS_ADMIN: i32 = 14;
 const MENU_ALWAYS_KEEP: i32 = 15;
 const MENU_FREE_UP: i32 = 16;
+const MENU_MORE: i32 = 18;
+const MENU_ZIP: i32 = 19;
+const MENU_7Z: i32 = 20;
+const MENU_TAR: i32 = 21;
+const MENU_COMPRESS_MORE: i32 = 22;
+/// Expand or Collapse, in the tree.
+const MENU_BRANCH: i32 = 23;
+/// The first of a drive's commands, such as Format.
+const MENU_DRIVE: i32 = 100;
 /// The row of buttons, which gives the command of the one picked instead.
 const MENU_ROW: i32 = 17;
 /// The space above and below the icons of menus, which sets their items apart.
@@ -681,6 +703,10 @@ struct App {
     /// When that list was last closed.
     filter_closed: Cell<Option<Instant>>,
     kinds: RefCell<Vec<Kind>>,
+    /// The size and program that `terminal_icon` is for.
+    terminal_icon_for: RefCell<(i32, String)>,
+    /// What `App::terminal_icon` found last.
+    terminal_icon: RefCell<Option<Vec<u32>>>,
     kind_by_ext: RefCell<HashMap<String, u32>>,
     /// Icons of items that have their own (see `App::own_icon`) in the folder being
     /// shown, by name, looked up as their rows are first drawn.
@@ -732,10 +758,16 @@ struct App {
     open_with: RefCell<Option<Rc<OpenWith>>>,
     /// The New menu, while it or the right-click menu is open: it is sent the menu's messages.
     new_menu: RefCell<Option<Rc<NewMenu>>>,
+    /// Whether "Show more options" is open, which is a menu of another process.
+    classic_menu_open: Cell<bool>,
     /// The pictures that `space_menu` made for the menu that was open last.
     menu_pictures: RefCell<Vec<HBITMAP>>,
     /// What was last made from it, until the window shows it, and whether to ask for its name.
     new_item: RefCell<Option<(PathBuf, bool)>>,
+    /// The folder whose menu in the navigation pane was last used, which can have made something.
+    new_in: RefCell<Option<PathBuf>>,
+    /// Windows' commands for each drive, by its root, as last seen. It takes a while to find out.
+    drive_commands: RefCell<HashMap<String, Vec<DriveCommand>>>,
     /// The shell's change notifications for the folder being shown and the one holding it
     /// (0 if there are none).
     watches: Cell<[u32; 2]>,
@@ -958,6 +990,23 @@ fn tree_set_faded(tree: HWND, item: HTREEITEM, faded: bool) {
     tv.hItem = item;
     tv.stateMask = TVIS_CUT;
     tv.state = if faded { TVIS_CUT } else { 0 };
+    send(tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
+}
+
+fn tree_has_children(tree: HWND, item: HTREEITEM) -> bool {
+    let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+    tv.mask = TVIF_CHILDREN;
+    tv.hItem = item;
+    send(tree, TVM_GETITEMW, 0, &raw mut tv as isize);
+    tv.cChildren as i32 != 0
+}
+
+fn tree_set_text(tree: HWND, item: HTREEITEM, text: &str) {
+    let mut text = wide(text);
+    let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+    tv.mask = TVIF_TEXT;
+    tv.hItem = item;
+    tv.pszText = text.as_mut_ptr();
     send(tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
 }
 
@@ -2300,6 +2349,43 @@ impl App {
         tree_set_has_children(self.tree, this_pc, after != TVI_FIRST);
     }
 
+    /// Shows that a drive came or went. Called when `TIMER_DRIVES_CHANGED` goes off, which it does
+    /// again if this returns early.
+    fn update_drives(&self) {
+        if self.items_in_use() || self.options_open.get() {
+            return;
+        }
+        unsafe { KillTimer(self.main, TIMER_DRIVES_CHANGED) };
+        // Another disk may have its letter now.
+        self.drive_commands.borrow_mut().clear();
+        let current = self.current.borrow().clone();
+        let mask = unsafe { GetLogicalDrives() };
+        if fs_model::is_on_missing_drive(&current, mask) {
+            // Not recorded for Back, which would only lead to the missing drive.
+            let moving = self.moving_through_history.replace(true);
+            self.go_to(Path::new(""));
+            self.moving_through_history.set(moving);
+        }
+        self.show_drives();
+    }
+
+    /// Brings the drives up to date in both panes, without going anywhere.
+    fn show_drives(&self) {
+        // Removing the selected item from the tree would select, and show, another one.
+        self.quiet_select.set(true);
+        self.sync_drives();
+        self.quiet_select.set(false);
+        if self.showing_this_pc() && !self.searching() {
+            self.replace_entries(self.prepare_entries(self.drive_entries()));
+            // The names aren't in the entries.
+            unsafe { InvalidateRect(self.list, null(), 1) };
+        }
+        // They can have the name of a drive that was renamed.
+        self.set_crumbs();
+        self.update_title();
+        self.rows_changed();
+    }
+
     /// Notes a drive's icon and type name for the contents pane. Each drive has its own.
     fn set_drive_kind(&self, root: String, info: &SHFILEINFOW) {
         let kind = Kind {
@@ -2705,19 +2791,22 @@ impl App {
         let in_folder = !self.showing_roots();
         // Nothing can be put in the results of a search, or among the files on the Home page.
         let gathered = self.gathered();
-        // Drives can't be cut, copied, renamed or deleted.
-        // Nor can what is in a ZIP file.
+        // Drives can't be cut or deleted. Nor can what is in a ZIP file, or be copied or renamed.
         let selected = in_folder
             && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0
             && !self.archived_selected();
+        let can_copy = selected
+            || self.showing_this_pc()
+                && !self.searching()
+                && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0;
         let can_paste =
             in_folder && !gathered && unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0;
         for (command, enabled) in [
             (CMD_NEW, in_folder && !gathered),
             (CMD_CUT, selected),
-            (CMD_COPY, selected),
+            (CMD_COPY, can_copy),
             (CMD_PASTE, can_paste),
-            (CMD_RENAME, selected),
+            (CMD_RENAME, can_copy),
             (CMD_DELETE, selected),
             (CMD_SORT, in_folder && !self.at_home()),
         ] {
@@ -2937,7 +3026,7 @@ impl App {
     fn show_new_menu(&self) {
         // Finishes a name being typed.
         unsafe { SetFocus(self.list) };
-        let Some(new_menu) = self.new_menu_for(Target::CurrentFolder) else {
+        let Some(new_menu) = self.new_menu_here() else {
             return;
         };
         unsafe {
@@ -2954,17 +3043,17 @@ impl App {
         }
     }
 
-    /// Windows' New menu, if the target is somewhere to make things: a folder being shown.
-    fn new_menu_for(&self, target: Target) -> Option<Rc<NewMenu>> {
-        if !matches!(target, Target::CurrentFolder) || self.gathered() {
+    /// Windows' New menu for the folder being shown, if things can be made there.
+    fn new_menu_here(&self) -> Option<Rc<NewMenu>> {
+        if self.gathered() {
             return None;
         }
-        NewMenu::new(&self.target_path(target)?, on_new_item).map(Rc::new)
+        NewMenu::new(&self.target_path(Target::CurrentFolder)?, on_new_item).map(Rc::new)
     }
 
     /// Ctrl+Shift+N: makes a folder in the one being shown.
     fn new_folder(&self) {
-        if let Some(new_menu) = self.new_menu_for(Target::CurrentFolder) {
+        if let Some(new_menu) = self.new_menu_here() {
             new_menu.make_folder(self.main);
         }
     }
@@ -2985,10 +3074,15 @@ impl App {
                 deleted: 0,
             });
         }
-        let folder = self.current.borrow().clone();
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return;
         };
+        let made_in = self.new_in.take();
+        if made_in.is_some_and(|folder| recycle::same_path(&folder, parent)) {
+            // It was made from that folder's menu in the tree, perhaps while showing another folder.
+            self.go_to(parent);
+        }
+        let folder = self.current.borrow().clone();
         if !recycle::same_path(&folder, parent) {
             return;
         }
@@ -4169,7 +4263,8 @@ impl App {
     /// Shows the links and files that were read, if they changed. Called when
     /// `TIMER_QUICK_LINKS` goes off.
     fn show_quick_links(&self) {
-        if self.at_home() && self.items_in_use() {
+        // Rows that come or go in the tree would end the naming of one there.
+        if self.at_home() && self.items_in_use() || self.naming_in_tree() {
             unsafe { SetTimer(self.main, TIMER_QUICK_LINKS, FOLDER_CHANGED_DELAY, None) };
             return;
         }
@@ -5528,12 +5623,7 @@ impl App {
             unsafe { InvalidateRect(self.list, null(), 1) };
         }
         if was.hide_empty_drives != now.hide_empty_drives {
-            self.quiet_select.set(true);
-            self.sync_drives();
-            self.quiet_select.set(false);
-            if self.current.borrow().as_os_str().is_empty() && !self.searching() {
-                self.replace_entries(self.prepare_entries(self.drive_entries()));
-            }
+            self.show_drives();
         }
         if was.hidden_items() == now.hidden_items() {
             return;
@@ -7226,6 +7316,52 @@ impl App {
         }
     }
 
+    /// The root (`C:\`) of the one drive that a target is, if it is one.
+    fn drive_root(&self, target: Target) -> Option<String> {
+        if matches!(target, Target::Item(_)) {
+            return self.drive_of(target);
+        }
+        let path = self.target_path(target)?.to_string_lossy().into_owned();
+        fs_model::is_drive_root(&path).then_some(path)
+    }
+
+    /// What Explorer has in place of Open for something in the tree with a branch, which a click
+    /// opens anyway.
+    fn branch_command(&self, target: Target) -> Option<&'static str> {
+        let item = self.branch_of(target)?;
+        let has_branch =
+            tree_next(self.tree, TVGN_CHILD, item) != 0 || tree_has_children(self.tree, item);
+        has_branch.then(|| match tree_is_open(self.tree, item) {
+            true => "Collapse",
+            false => "Expand",
+        })
+    }
+
+    /// The item in the tree that a target is, if it can have a branch.
+    fn branch_of(&self, target: Target) -> Option<HTREEITEM> {
+        match target {
+            Target::Tree(item) => Some(item),
+            Target::Cloud(index) => Some(self.root(CLOUD_LINK - index as isize)),
+            _ => None,
+        }
+    }
+
+    /// The folder or drive that something in the navigation pane is. As in Explorer, its menu there
+    /// also has New, and the rest of what is on that of its empty space.
+    fn pane_folder(&self, target: Target, control: HWND) -> Option<PathBuf> {
+        if control != self.tree || self.is_linux(target) {
+            return None;
+        }
+        let path = self.target_path(target)?;
+        // A server may be out of reach, which takes long to find out, and a Linux distribution may
+        // have to be started first.
+        let is_near = match fs_model::linux_path(&path) {
+            Some((_, names)) => !names.is_empty(),
+            None => !path.to_string_lossy().starts_with(r"\\"),
+        };
+        is_near.then_some(path)
+    }
+
     /// The folder or drive a target is, if it is one (not a file).
     fn folder_of(&self, target: Target) -> Option<PathBuf> {
         match target {
@@ -7287,6 +7423,30 @@ impl App {
         };
     }
 
+    /// The icon of what "Open in Terminal" starts, as on Explorer's menu. It is only looked up
+    /// again after a change of size or program.
+    fn terminal_icon(&self) -> Option<Vec<u32>> {
+        let (program, is_terminal) = terminal_program();
+        let wanted = (self.icon_size(), program);
+        if *self.terminal_icon_for.borrow() == wanted {
+            return self.terminal_icon.borrow().clone();
+        }
+        // An app execution alias has no icon of its own.
+        let names = if is_terminal {
+            TERMINAL_APPS.map(str::to_owned).to_vec()
+        } else {
+            vec![wanted.1.clone()]
+        };
+        let pixels = open_with::opener_icon(&names, wanted.0).and_then(|icon| {
+            let pixels = self.menu_pixels(icon);
+            unsafe { DeleteObject(icon) };
+            pixels
+        });
+        *self.terminal_icon_for.borrow_mut() = wanted;
+        *self.terminal_icon.borrow_mut() = pixels.clone();
+        pixels
+    }
+
     /// "Open in Terminal": starts Windows Terminal in the folder or drive or, on a computer
     /// without it, Windows PowerShell.
     ///
@@ -7297,14 +7457,8 @@ impl App {
         let Some(folder) = self.folder_of(target) else {
             return;
         };
-        let terminal = expand_environment("%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe");
-        // It is an app execution alias, a kind of link that `Path::exists` can't follow.
-        let (program, arg) = if std::fs::symlink_metadata(&terminal).is_ok() {
-            (terminal, w!("-d ."))
-        } else {
-            let powershell = "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-            (expand_environment(powershell), null())
-        };
+        let (program, is_terminal) = terminal_program();
+        let arg = if is_terminal { w!("-d .") } else { null() };
         let program = wide(&program);
         let folder = wide_path(&folder);
         unsafe {
@@ -7338,6 +7492,21 @@ impl App {
             }
             Target::Quick(_) | Target::Cloud(_) | Target::CurrentFolder | Target::Home => false,
         }
+    }
+
+    /// Whether a target can be copied: also OneDrive and the Quick access links.
+    fn can_copy(&self, target: Target) -> bool {
+        self.can_rename(target) || matches!(target, Target::Quick(_) | Target::Cloud(_))
+    }
+
+    /// Whether a target can be renamed: what can be deleted, and drives.
+    fn can_rename(&self, target: Target) -> bool {
+        self.can_delete(target)
+            || match target {
+                Target::Tree(_) => self.drive_root(target).is_some(),
+                Target::Item(_) => self.showing_this_pc() && !self.searching(),
+                _ => false,
+            }
     }
 
     /// Paths of every selected item in the list.
@@ -7575,7 +7744,7 @@ impl App {
 
     /// Starts editing a name in place (F2, or Rename in the right-click menu).
     fn start_rename(&self, target: Target) {
-        if !self.can_delete(target) {
+        if !self.can_rename(target) {
             return;
         }
         match target {
@@ -7595,6 +7764,25 @@ impl App {
     /// Renames `path` to the name the user typed, after checking it. Returns quietly if the
     /// name didn't change or the user backed out.
     fn rename(&self, path: &Path, typed: &str, is_dir: bool) {
+        let root = path.to_string_lossy();
+        if fs_model::is_drive_root(&root) {
+            // Windows says so itself if it is too long or the like. An empty one takes the name off.
+            let typed = typed.trim();
+            let was = classic_menu::drive_name(&root);
+            if typed != was && classic_menu::rename_drive(self.main, &root, typed) {
+                // Windows may give the old name for a moment, so its own is only read a bit later.
+                let item = self.find_tree_item(path);
+                let shown = tree_item(self.tree, item).0;
+                if let Some(name) = fs_model::renamed_drive(&shown, &was, typed) {
+                    tree_set_text(self.tree, item, &name);
+                }
+                unsafe {
+                    InvalidateRect(self.list, null(), 1);
+                    SetTimer(self.main, TIMER_DRIVES_CHANGED, DRIVE_RENAMED_DELAY, None);
+                }
+            }
+            return;
+        }
         let old_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -7672,16 +7860,8 @@ impl App {
     fn after_rename(&self, from: &Path, to: &Path) {
         // Rename the folder in the tree, if it's there, and keep its siblings in order.
         for item in self.find_items(from) {
-            let mut text = wide(
-                &to.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            );
-            let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
-            tv.mask = TVIF_TEXT;
-            tv.hItem = item;
-            tv.pszText = text.as_mut_ptr();
-            send(self.tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
+            let name = to.file_name().unwrap_or_default().to_string_lossy();
+            tree_set_text(self.tree, item, &name);
             // Not the clouds, or what else is beside them.
             let parent = tree_next(self.tree, TVGN_PARENT, item);
             if parent != 0 {
@@ -7766,13 +7946,16 @@ impl App {
     /// Paths to copy or cut: the selected list items, or a folder in the tree.
     fn paths_for_clipboard(&self, target: Target) -> Vec<PathBuf> {
         match target {
-            Target::Tree(item) if self.can_delete(target) => vec![self.item_path(item)],
-            Target::Item(_) if self.can_delete(target) => self.selected_list_paths(),
-            _ => Vec::new(),
+            _ if !self.can_copy(target) => Vec::new(),
+            Target::Item(_) => self.selected_list_paths(),
+            _ => self.target_path(target).into_iter().collect(),
         }
     }
 
     fn copy(&self, target: Target, cut: bool) {
+        if cut && !self.can_delete(target) {
+            return;
+        }
         let paths = self.paths_for_clipboard(target);
         if !paths.is_empty() && unsafe { clipboard_put_files(self.main, &paths, cut) } {
             self.set_cut(if cut { paths } else { Vec::new() });
@@ -7858,7 +8041,13 @@ impl App {
             sources
         };
         for source in sources {
-            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            let root = source.to_string_lossy();
+            let name = if fs_model::is_drive_root(&root) && !cut {
+                // A whole drive is copied into a folder with its name.
+                fs_model::drive_copy_name(&tree_item(self.tree, self.find_tree_item(&source)).0)
+            } else if let Some(name) = source.file_name() {
+                name.to_string_lossy().into_owned()
+            } else {
                 continue;
             };
             // Cutting and pasting into the same folder changes nothing.
@@ -8201,6 +8390,37 @@ impl App {
             let highlight = TVGN_DROPHILITE as usize;
             send(self.tree, TVM_SELECTITEM, highlight, tree_row);
         }
+        let end_highlight = || {
+            if control == self.tree {
+                send(self.tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
+            }
+        };
+        let pane_folder = self.pane_folder(target, control);
+        *self.new_in.borrow_mut() = pane_folder.clone();
+        // As in Explorer, Shift goes straight to all the options.
+        if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 && !is_home && !is_linux {
+            self.show_more_options(target, pane_folder.is_some(), pt, None);
+            end_highlight();
+            return;
+        }
+        let extensions = self.extensions_for(target);
+        let drive = self.drive_root(target);
+        let mut more_options = None;
+        let mut drive_commands = Vec::new();
+        if let Some(drive) = &drive
+            && let Some(prepared) = self.prepare_more_options(target, pane_folder.is_some(), false)
+        {
+            let known = self.drive_commands.borrow().get(drive).cloned();
+            // Only the first menu of each drive has to wait for them, usually for half a second.
+            let longest = Duration::from_millis(if known.is_some() { 0 } else { 4000 });
+            let (prepared, found) = {
+                let _busy = BusyCursor::new();
+                prepared.drive_commands(longest)
+            };
+            drive_commands = found.or(known).unwrap_or_default();
+            more_options = Some(prepared);
+        }
+        let branch_command = self.branch_command(target);
         let pin_choice = self.pin_choice(target);
         let cloud_items = self.cloud_items(target);
         let attributes: Vec<u32> = cloud_items.iter().map(|&(_, a)| a).collect();
@@ -8211,15 +8431,27 @@ impl App {
             && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) == 1;
         let open_with = self.open_with_for(target).map(Rc::new);
         *self.open_with.borrow_mut() = open_with.clone();
-        let new_menu = self.new_menu_for(target);
+        let new_menu = match &pane_folder {
+            Some(folder) => NewMenu::new(folder, on_new_item).map(Rc::new),
+            None if matches!(target, Target::CurrentFolder) => self.new_menu_here(),
+            None => None,
+        };
         *self.new_menu.borrow_mut() = new_menu.clone();
         let open_icon = self.open_icon(target, open_with.as_deref());
+        let terminal_icon = is_folder.then(|| self.terminal_icon()).flatten();
         let can_run_as_admin = self.can_run_as_admin(target, open_with.as_deref());
         let glyph = MenuPicture::Glyph;
         let mut menu_icons = MenuIcons::new(self.icon_size());
         let command = unsafe {
             let menu = CreatePopupMenu();
-            let terminal = (w!("Open in T&erminal"), glyph(w!("\u{E756}")));
+            // The order and the lines are those of Explorer's. A line before a group, if it isn't
+            // the first.
+            let new_group = || {
+                let count = GetMenuItemCount(menu);
+                if count > 0 && GetMenuItemID(menu, count - 1) != 0 {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                }
+            };
             if !matches!(target, Target::CurrentFolder) {
                 // Enter does nothing in This PC, where the selected folder is already open.
                 let text = if control == self.tree && self.is_under_line(tree_row) {
@@ -8227,12 +8459,21 @@ impl App {
                 } else {
                     w!("&Open\tEnter")
                 };
-                let open_file = glyph(w!("\u{E8E5}"));
-                menu_icons.append(menu, MENU_OPEN, text, open_file, true);
-                if let Some(pixels) = open_icon {
-                    menu_icons.set(menu, 0, &pixels);
+                if let Some(command) = branch_command {
+                    let (text, picture) = match command {
+                        "Expand" => (w!("&Expand"), w!("\u{E70D}")),
+                        _ => (w!("Co&llapse"), w!("\u{E70E}")),
+                    };
+                    menu_icons.append(menu, MENU_BRANCH, text, glyph(picture), true);
+                    new_group();
+                } else {
+                    let open_file = glyph(w!("\u{E8E5}"));
+                    menu_icons.append(menu, MENU_OPEN, text, open_file, true);
+                    if let Some(pixels) = open_icon {
+                        menu_icons.set(menu, 0, &pixels);
+                    }
+                    SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
                 }
-                SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
                 if let Some(open_with) = &open_with {
                     open_with.add_to(menu, 1);
                     // It adds nothing for some files.
@@ -8253,21 +8494,81 @@ impl App {
                     let text = w!("Open in new &window");
                     menu_icons.append(menu, MENU_NEW_WINDOW, text, glyph(w!("\u{E8A7}")), true);
                 }
-                if is_folder {
-                    menu_icons.append(menu, MENU_TERMINAL, terminal.0, terminal.1, true);
+                for (command, found) in (MENU_DRIVE..).zip(&drive_commands) {
+                    let picture = match found.verb.as_str() {
+                        "eject" => w!("\u{F847}"),
+                        "format" => w!("\u{EDA2}"), // a drive
+                        _ => w!("\u{E72E}"),        // BitLocker's: a lock
+                    };
+                    let text = wide(&found.text);
+                    menu_icons.append(menu, command, text.as_ptr(), glyph(picture), true);
                 }
                 if let Some(choice) = &pin_choice {
                     let (text, picture) = pin_text(choice);
                     menu_icons.append(menu, MENU_PIN, text, glyph(picture), true);
                 }
-                if !is_home {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                if self.can_copy(target) && drive.is_none() {
+                    let picture = glyph(w!("\u{F012}"));
+                    if classic_menu::has_other_archives() {
+                        let kinds = CreatePopupMenu();
+                        for (command, text) in [
+                            (MENU_ZIP, w!("&ZIP File")),
+                            (MENU_7Z, w!("&7z File")),
+                            (MENU_TAR, w!("&TAR File")),
+                            (MENU_COMPRESS_MORE, w!("&Additional options")),
+                        ] {
+                            if command == MENU_COMPRESS_MORE {
+                                AppendMenuW(kinds, MF_SEPARATOR, 0, null());
+                            }
+                            AppendMenuW(kinds, MF_STRING, command as usize, text);
+                        }
+                        let position = GetMenuItemCount(menu) as u32;
+                        AppendMenuW(menu, MF_POPUP, kinds as usize, w!("Compre&ss to..."));
+                        menu_icons.add_unmarked(menu, position, picture, true);
+                    } else {
+                        let text = w!("Compre&ss to ZIP file");
+                        menu_icons.append(menu, MENU_ZIP, text, picture, true);
+                    }
                 }
-            } else if is_folder {
-                menu_icons.append(menu, MENU_TERMINAL, terminal.0, terminal.1, true);
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            let undo = (self.history.borrow().last_done()).map(|last| last.menu_text());
+            let add_undo = |menu_icons: &mut MenuIcons| {
+                if let Some(text) = undo.filter(|_| !is_home) {
+                    new_group();
+                    menu_icons.append(menu, MENU_UNDO, text, glyph(w!("\u{E7A7}")), true);
+                }
+            };
+            let on_background = matches!(target, Target::CurrentFolder);
+            if on_background {
+                add_undo(&mut menu_icons);
+                new_group();
+            }
+            let add_new = |menu_icons: &mut MenuIcons| {
+                if let Some(new_menu) = &new_menu {
+                    let position = GetMenuItemCount(menu) as u32;
+                    new_menu.add_to(menu, position);
+                    // The toolbar's icon for it.
+                    menu_icons.add_unmarked(menu, position, glyph(w!("\u{ECC8}")), true);
+                }
+            };
+            if on_background {
+                add_new(&mut menu_icons);
+            }
+            if !is_root {
+                let text = w!("Copy &as path\tCtrl+Shift+C");
+                let picture = MenuPicture::Drawn(&icons::COPY_PATH);
+                menu_icons.append(menu, MENU_COPY_PATH, text, picture, true);
+            }
+            if !on_background {
+                add_new(&mut menu_icons);
+            }
+            if !is_home {
+                let text = w!("P&roperties\tAlt+Enter");
+                let picture = glyph(w!("\u{E90F}"));
+                menu_icons.append(menu, MENU_PROPERTIES, text, picture, !is_linux);
             }
             if !cloud_items.is_empty() {
+                new_group();
                 let tick = if always_kept { "\u{E73E}" } else { "\u{E930}" };
                 let tick = wide(tick);
                 let text = w!("Always &keep on this device");
@@ -8280,34 +8581,36 @@ impl App {
                     let text = w!("&Free up space");
                     menu_icons.append(menu, MENU_FREE_UP, text, glyph(w!("\u{E753}")), true);
                 }
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
-            if !is_root {
-                let text = w!("Copy &as path\tCtrl+Shift+C");
-                let picture = MenuPicture::Drawn(&icons::COPY_PATH);
-                menu_icons.append(menu, MENU_COPY_PATH, text, picture, true);
+            if !on_background {
+                add_undo(&mut menu_icons);
             }
-            if !is_root {
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            new_group();
+            let mut add_terminal = || {
+                if is_folder {
+                    let text = w!("Open in T&erminal");
+                    menu_icons.append(menu, MENU_TERMINAL, text, glyph(w!("\u{E756}")), true);
+                    if let Some(pixels) = &terminal_icon {
+                        let position = GetMenuItemCount(menu) - 1;
+                        menu_icons.set(menu, position as u32, pixels);
+                    }
+                }
+            };
+            match &extensions {
+                Some(extensions) if !is_home && !is_linux => {
+                    extensions.add_to(menu, "Terminal", &mut add_terminal);
+                }
+                _ => add_terminal(),
             }
-            if let Some(last) = self.history.borrow().last_done()
-                && !is_home
-            {
-                let undo = glyph(w!("\u{E7A7}"));
-                menu_icons.append(menu, MENU_UNDO, last.menu_text(), undo, true);
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            if !is_home && !is_linux {
+                new_group();
+                let text = w!("&Show more options\tShift+F10");
+                menu_icons.append(menu, MENU_MORE, text, glyph(w!("\u{E712}")), true);
             }
-            if let Some(new_menu) = &new_menu {
-                let position = GetMenuItemCount(menu) as u32;
-                new_menu.add_to(menu, position);
-                // The toolbar's icon for it.
-                menu_icons.add_unmarked(menu, position, glyph(w!("\u{ECC8}")), true);
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            }
-            if !is_home {
-                let text = w!("P&roperties\tAlt+Enter");
-                let picture = glyph(w!("\u{E90F}"));
-                menu_icons.append(menu, MENU_PROPERTIES, text, picture, !is_linux);
+            let last = GetMenuItemCount(menu) - 1;
+            if GetMenuItemID(menu, last) == 0 {
+                // No group came after it.
+                DeleteMenu(menu, last as u32, MF_BYPOSITION);
             }
             let fonts = self.fonts.get();
             let style = menu_row::Style {
@@ -8320,7 +8623,32 @@ impl App {
                 text_height: fonts.text_h,
             };
             let buttons = self.menu_buttons(target);
+            if !is_home && !is_linux && more_options.is_none() {
+                more_options = self.prepare_more_options(target, pane_folder.is_some(), false);
+            }
             let command = menu_row::track(menu, MENU_ROW, buttons, style, pt, self.main);
+            if let Some(drive) = &drive {
+                if let Some(prepared) = more_options.take() {
+                    let (prepared, found) = prepared.drive_commands(Duration::ZERO);
+                    if let Some(found) = found {
+                        // What there is now, for the next menu.
+                        self.drive_commands
+                            .borrow_mut()
+                            .insert(drive.clone(), found);
+                    }
+                    more_options = Some(prepared);
+                }
+                let picked = usize::try_from(command - MENU_DRIVE).ok();
+                if let Some(picked) = picked.and_then(|index| drive_commands.get(index))
+                    && let Some(prepared) = more_options.take()
+                {
+                    prepared.run(&picked.verb);
+                }
+            }
+            if command != MENU_MORE {
+                // It mustn't be using the items when something is done with them.
+                more_options = None;
+            }
             if let Some(open_with) = &open_with {
                 open_with.run(self.main, command);
             }
@@ -8329,24 +8657,22 @@ impl App {
                 new_menu.run(self.main, command.max(0) as usize);
             }
             self.new_menu.take();
+            if let Some(extensions) = &extensions {
+                extensions.run(command);
+            }
             DestroyMenu(menu);
             command
         };
-        if control == self.tree {
-            send(self.tree, TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
+        if command == MENU_MORE {
+            self.show_more_options(target, pane_folder.is_some(), pt, more_options);
         }
+        end_highlight();
 
         match (command, target) {
-            (MENU_OPEN, Target::Tree(item)) if !self.is_under_line(item) => {
-                self.go_in_panel(&self.item_path(item))
-            }
-            (MENU_OPEN, Target::Tree(item)) => self.select_tree_item(item),
-            (MENU_OPEN, Target::Item(index)) => self.activate(index),
+            (MENU_OPEN, _) => self.open_target(target),
+            (MENU_BRANCH, _) => self.toggle_branch(target),
             (MENU_RUN_AS_ADMIN, _) => self.run_as_admin(target),
             (MENU_LOCATION, Target::Item(index)) => self.open_location(index),
-            (MENU_OPEN, Target::Quick(index)) => self.open_quick_link(index),
-            (MENU_OPEN, Target::Cloud(index)) => self.open_cloud(index),
-            (MENU_OPEN, Target::Home) => self.go_home(),
             (MENU_PIN, _) => {
                 if let Some(choice) = pin_choice {
                     self.change_pins(choice);
@@ -8366,13 +8692,196 @@ impl App {
             (MENU_COPY, _) => self.copy(target, false),
             (MENU_RENAME, _) => self.start_rename(target),
             (MENU_COPY_PATH, _) => self.copy_as_path(target),
-            (MENU_PASTE, _) => {
-                if let Some(folder) = self.paste_destination(target) {
-                    self.paste(&folder);
-                }
-            }
+            (MENU_PASTE, _) => self.paste_into(target),
+            (MENU_ZIP, _) => self.send_on(target, Errand::CompressToZip),
+            (MENU_7Z, _) => self.send_on(target, Errand::CompressTo7z),
+            (MENU_TAR, _) => self.send_on(target, Errand::CompressToTar),
+            (MENU_COMPRESS_MORE, _) => self.send_on(target, Errand::CompressMore),
             _ => {}
         }
+    }
+
+    /// Expand or Collapse on the right-click menu.
+    fn toggle_branch(&self, target: Target) {
+        if let Some(item) = self.branch_of(target) {
+            send(self.tree, TVM_EXPAND, TVE_TOGGLE as usize, item);
+            self.rows_changed();
+        }
+    }
+
+    /// Open on the right-click menu.
+    fn open_target(&self, target: Target) {
+        match target {
+            Target::Tree(item) if !self.is_under_line(item) => {
+                self.go_in_panel(&self.item_path(item))
+            }
+            Target::Tree(item) => self.select_tree_item(item),
+            Target::Item(index) => self.activate(index),
+            Target::Quick(index) => self.open_quick_link(index),
+            Target::Cloud(index) => self.open_cloud(index),
+            Target::Home => self.go_home(),
+            Target::CurrentFolder => {}
+        }
+    }
+
+    /// Has Windows do something with what the menu was for.
+    fn send_on(&self, target: Target, errand: Errand) {
+        let paths = self.menu_paths(target);
+        if !paths.is_empty() {
+            classic_menu::send_on(self.main, WM_CLASSIC_MADE, errand, &paths);
+        }
+    }
+
+    fn menu_paths(&self, target: Target) -> Vec<PathBuf> {
+        match target {
+            Target::Item(_) => self.selected_list_paths(),
+            _ => self.target_path(target).into_iter().collect(),
+        }
+    }
+
+    fn paste_into(&self, target: Target) {
+        if let Some(folder) = self.paste_destination(target) {
+            self.paste(&folder);
+        }
+    }
+
+    /// What other programs have for the right-click menu of a target, which they are asked for
+    /// while the rest of the menu is made.
+    fn extensions_for(&self, target: Target) -> Option<Extensions> {
+        let (paths, kinds) = self.extended_items(target)?;
+        Some(Extensions::ask(paths, kinds, self.icon_size()))
+    }
+
+    /// What those are for: the items and each kind of item that there is among them.
+    fn extended_items(&self, target: Target) -> Option<(Vec<PathBuf>, Vec<MenuItemKind>)> {
+        let kind = |path: &Path, is_folder: bool| {
+            let path = path.to_string_lossy();
+            if fs_model::is_drive_root(&path) {
+                MenuItemKind::Drive
+            } else if is_folder {
+                MenuItemKind::Folder
+            } else {
+                let name = path.rsplit('\\').next().unwrap_or_default();
+                MenuItemKind::File(fs_model::dotted_extension(name).to_string())
+            }
+        };
+        let mut paths = Vec::new();
+        // Each kind once, as thousands of items can be selected.
+        let mut kinds = Vec::new();
+        match target {
+            // They couldn't do anything with what is in a ZIP file.
+            Target::Item(_) if self.archived_selected() => return None,
+            Target::Item(_) => {
+                for (path, is_folder) in self.selected_list_items() {
+                    let kind = kind(&path, is_folder);
+                    if !kinds.contains(&kind) {
+                        kinds.push(kind);
+                    }
+                    paths.push(path);
+                }
+            }
+            Target::CurrentFolder => {
+                paths.push(self.target_path(target)?);
+                kinds.push(MenuItemKind::Background);
+            }
+            _ => {
+                let path = self.target_path(target)?;
+                kinds.push(kind(&path, true));
+                paths.push(path);
+            }
+        }
+        (!paths.is_empty()).then_some((paths, kinds))
+    }
+
+    /// "Show more options": Windows' whole menu for a target, with everything that other programs
+    /// have added to it. `extended` is for also having what is only there with Shift held.
+    /// `prepared` is that menu if it was already started on, with the same target.
+    fn show_more_options(
+        &self,
+        target: Target,
+        in_pane: bool,
+        place: POINT,
+        prepared: Option<Prepared>,
+    ) {
+        if self.classic_menu_open.get() {
+            return;
+        }
+        let Some(prepared) = prepared.or_else(|| self.prepare_more_options(target, in_pane, true))
+        else {
+            return;
+        };
+        let focus = unsafe { GetFocus() };
+        self.classic_menu_open.set(true);
+        let (message, made) = (WM_CLASSIC_MENU, WM_CLASSIC_MADE);
+        let command = classic_menu::track(self.main, message, made, prepared, place);
+        self.classic_menu_open.set(false);
+        unsafe {
+            // Being activated again put it on the tree. If a program's window is in front, that
+            // is to keep it.
+            if GetForegroundWindow() == self.main {
+                SetFocus(focus);
+            } else {
+                SendMessageW(self.main, WM_NCACTIVATE, 0, 0);
+            }
+        }
+        match command {
+            Some(ShellCommand::Open) if self.branch_command(target).is_some() => {
+                self.toggle_branch(target)
+            }
+            Some(ShellCommand::Open) => self.open_target(target),
+            Some(ShellCommand::NewWindow) => self.open_in_new_window(target),
+            Some(ShellCommand::Cut) => self.copy(target, true),
+            Some(ShellCommand::Copy) => self.copy(target, false),
+            Some(ShellCommand::CopyPath) => self.copy_as_path(target),
+            Some(ShellCommand::Paste) => self.paste_into(target),
+            Some(ShellCommand::Rename) => self.start_rename(target),
+            Some(ShellCommand::Delete) => self.delete(target),
+            Some(ShellCommand::Undo) => self.undo(),
+            None => {}
+        }
+    }
+
+    /// Starts a process that gets that menu ready. `in_pane` is for `pane_folder`, and `extended` for Shift.
+    fn prepare_more_options(
+        &self,
+        target: Target,
+        in_pane: bool,
+        extended: bool,
+    ) -> Option<Prepared> {
+        // The empty space of This PC has the menu of This PC itself, as it does here.
+        let is_this_pc = self.is_this_pc(target);
+        let paths = match target {
+            _ if is_this_pc => vec![PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")],
+            _ => self.menu_paths(target),
+        };
+        if paths.is_empty() {
+            return None;
+        }
+        let background = matches!(target, Target::CurrentFolder) && !is_this_pc;
+        let instead_of_open = self.branch_command(target);
+        let packaged = (self.extended_items(target))
+            .map_or(Vec::new(), |(_, kinds)| Extensions::classes(&kinds));
+        let in_pane = in_pane.then(|| Extensions::classes(&[MenuItemKind::Background]));
+        let request = classic_menu::Request {
+            background,
+            extended,
+            packaged,
+            in_pane,
+            instead_of_open,
+            app_can: ShellCommands {
+                // Windows' own Open for what is in a ZIP file only works in Explorer.
+                open: instead_of_open.is_some()
+                    || !background
+                        && paths.len() == 1
+                        && (self.folder_of(target).is_some() || self.archived_selected()),
+                change: self.can_delete(target),
+                rename: self.can_rename(target),
+                copy: self.can_copy(target),
+                paste: self.paste_destination(target).is_some(),
+            },
+            paths,
+        };
+        classic_menu::prepare(self.main, &request)
     }
 
     /// The buttons at the top or bottom of the right-click menu, in Explorer's order. As there, Paste
@@ -8387,16 +8896,22 @@ impl App {
         let can_paste = self.paste_destination(target).is_some()
             && unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0;
         let can_change = self.can_delete(target);
+        let can_copy = self.can_copy(target);
+        let can_rename = self.can_rename(target);
         let mut buttons = Vec::new();
         if can_change {
             buttons.push(button(MENU_CUT, w!("\u{E8C6}"), w!("Cut"), b't'));
+        }
+        if can_copy {
             buttons.push(button(MENU_COPY, w!("\u{E8C8}"), w!("Copy"), b'c'));
         }
         if can_paste {
             buttons.push(button(MENU_PASTE, w!("\u{E77F}"), w!("Paste"), b'p'));
         }
-        if can_change {
+        if can_rename {
             buttons.push(button(MENU_RENAME, w!("\u{E8AC}"), w!("Rename"), b'm'));
+        }
+        if can_change {
             buttons.push(button(MENU_DELETE, w!("\u{E74D}"), w!("Delete"), b'd'));
         }
         buttons
@@ -9207,8 +9722,14 @@ impl App {
             (ID_TREE, TVN_BEGINLABELEDITW) => {
                 let nm = unsafe { &*(hdr as *const NMTVDISPINFOW) };
                 let target = self.target_of(nm.item.hItem);
-                // Drives and links can't be renamed here; returning 1 cancels the edit.
-                Some(!target.is_some_and(|target| self.can_delete(target)) as isize)
+                // Links can't be renamed here; returning 1 cancels the edit.
+                let Some(target) = target.filter(|&target| self.can_rename(target)) else {
+                    return Some(1);
+                };
+                if let Some(root) = self.drive_root(target) {
+                    name_drive_only(send(self.tree, TVM_GETEDITCONTROL, 0, 0) as HWND, &root);
+                }
+                Some(0)
             }
             (ID_TREE, TVN_ENDLABELEDITW) => {
                 let nm = unsafe { &*(hdr as *const NMTVDISPINFOW) };
@@ -9222,8 +9743,16 @@ impl App {
             }
             (ID_LIST, LVN_BEGINLABELEDITW) => {
                 let nm = unsafe { &*(hdr as *const NMLVDISPINFOW) };
-                if !self.can_delete(Target::Item(nm.item.iItem)) {
+                if !self.can_rename(Target::Item(nm.item.iItem)) {
                     return Some(1);
+                }
+                if let Some(root) = self.target_path(Target::Item(nm.item.iItem))
+                    && fs_model::is_drive_root(&root.to_string_lossy())
+                {
+                    let edit = send(self.list, LVM_GETEDITCONTROL, 0, 0) as HWND;
+                    self.place_rename_box(edit, nm.item.iItem);
+                    name_drive_only(edit, &root.to_string_lossy());
+                    return Some(0);
                 }
                 // Select the name without its extension, as Explorer does.
                 let stem = self.entries.borrow().get(nm.item.iItem as usize).map(|e| {
@@ -9369,6 +9898,15 @@ impl App {
                 }
             }
             WM_NEW_ITEM => self.show_new_item(),
+            WM_CLASSIC_MADE => {
+                let path = unsafe { Box::from_raw(lparam as *mut PathBuf) };
+                *self.new_item.borrow_mut() = Some((*path, true));
+                self.show_new_item();
+            }
+            // A window doesn't look inactive while one of its menus is open.
+            WM_NCACTIVATE if wparam == 0 && self.classic_menu_open.get() => {
+                return Some(unsafe { DefWindowProcW(hwnd, msg, 1, lparam) });
+            }
             WM_OPTIONS_PICKED => {
                 if let Some(saved) = options::save_searching(wparam as isize, lparam) {
                     if !saved {
@@ -9396,6 +9934,15 @@ impl App {
             WM_CLOUD_STATUS => self.show_statuses(),
             WM_KEEP_FAILED => unsafe {
                 SetTimer(hwnd, TIMER_KEEP_FAILED, 50, None);
+            },
+            // Windows tells every window of volumes, without being asked to.
+            WM_DEVICECHANGE
+                if matches!(wparam as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE)
+                    && lparam != 0
+                    && unsafe { (*(lparam as *const DEV_BROADCAST_HDR)).dbch_devicetype }
+                        == DBT_DEVTYP_VOLUME =>
+            unsafe {
+                SetTimer(hwnd, TIMER_DRIVES_CHANGED, DRIVES_CHANGED_DELAY, None);
             },
             WM_TIMER if wparam == TIMER_CLOUD_CHANGED => self.check_cloud_folder(),
             // Back from another app, which may have saved a file. That doesn't change its folder,
@@ -10032,6 +10579,24 @@ fn build_crumbs(path: &Path) -> Vec<Crumb> {
     crumbs
 }
 
+/// Windows Terminal, and its preview, as the shell names them.
+const TERMINAL_APPS: [&str; 2] = [
+    "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+    "shell:AppsFolder\\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe!App",
+];
+
+/// The program for "Open in Terminal", and whether it is Windows Terminal. A computer without
+/// that has Windows PowerShell.
+fn terminal_program() -> (String, bool) {
+    let terminal = expand_environment("%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe");
+    // It is an app execution alias, a kind of link that `Path::exists` can't follow.
+    if std::fs::symlink_metadata(&terminal).is_ok() {
+        return (terminal, true);
+    }
+    let powershell = "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    (expand_environment(powershell), false)
+}
+
 /// Expands environment variables in typed text, e.g. %USERPROFILE%\Documents.
 fn expand_environment(text: &str) -> String {
     let source = wide(text);
@@ -10264,16 +10829,28 @@ fn linux_entries() -> Vec<Entry> {
     linux::distributions().into_iter().map(entry).collect()
 }
 
+/// Has the box in which a drive is renamed hold only its name, without its letter.
+fn name_drive_only(edit: HWND, root: &str) {
+    if !edit.is_null() {
+        let name = wide(&classic_menu::drive_name(root));
+        unsafe { SetWindowTextW(edit, name.as_ptr()) };
+        send(edit, EM_SETSEL, 0, -1);
+    }
+}
+
 /// Shows that the app is busy, until dropped.
 struct BusyCursor(HCURSOR);
 
 impl BusyCursor {
+    fn new() -> BusyCursor {
+        BusyCursor(unsafe { SetCursor(LoadCursorW(null_mut(), IDC_WAIT)) })
+    }
+
     /// For reading a folder, if that is a Linux distribution's: Windows may first have to start
     /// it, which takes a few seconds.
     fn for_folder(path: &Path) -> Option<BusyCursor> {
         let (_, names) = fs_model::linux_path(path)?;
-        let wait = || unsafe { SetCursor(LoadCursorW(null_mut(), IDC_WAIT)) };
-        (!names.is_empty()).then(|| BusyCursor(wait()))
+        (!names.is_empty()).then(BusyCursor::new)
     }
 }
 
@@ -11278,6 +11855,8 @@ pub fn run() {
             filter_choices: RefCell::new(Vec::new()),
             filter_closed: Cell::new(None),
             kinds: RefCell::new(Vec::new()),
+            terminal_icon_for: RefCell::new((0, String::new())),
+            terminal_icon: RefCell::new(None),
             kind_by_ext: RefCell::new(HashMap::new()),
             file_icons: RefCell::new(HashMap::new()),
             sort: Cell::new((Column::Name, true)),
@@ -11307,8 +11886,11 @@ pub fn run() {
             dragged_out: RefCell::new(Vec::new()),
             open_with: RefCell::new(None),
             new_menu: RefCell::new(None),
+            classic_menu_open: Cell::new(false),
             menu_pictures: RefCell::new(Vec::new()),
             new_item: RefCell::new(None),
+            new_in: RefCell::new(None),
+            drive_commands: RefCell::new(HashMap::new()),
             watches: Cell::new([0; 2]),
             cloud_change: Cell::new(None),
             update_waiting: Cell::new(false),
@@ -11400,6 +11982,7 @@ pub fn run() {
                         | TIMER_QUICK_LINKS
                         | TIMER_SEARCH
                         | TIMER_KEEP_FAILED
+                        | TIMER_DRIVES_CHANGED
                 )
             {
                 APP.with(|cell| match cell.get() {
@@ -11407,6 +11990,7 @@ pub fn run() {
                     Some(app) if msg.wParam == TIMER_SEARCH => app.update_search(),
                     Some(app) if msg.wParam == TIMER_QUICK_LINKS => app.show_quick_links(),
                     Some(app) if msg.wParam == TIMER_KEEP_FAILED => app.say_keep_failed(),
+                    Some(app) if msg.wParam == TIMER_DRIVES_CHANGED => app.update_drives(),
                     Some(app) => app.load_options(),
                     None => {}
                 });

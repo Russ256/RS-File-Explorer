@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::recycle;
 
@@ -682,7 +683,7 @@ pub fn cloud_crumbs(cloud: &str, folder: &Path, names: Vec<String>) -> Vec<(Stri
     crumbs
 }
 
-fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
+pub fn cmp_ignore_case(a: &str, b: &str) -> Ordering {
     // Most names are plain letters, which are much faster to compare as bytes. The rest, from
     // the first character that isn't, goes the long way.
     let ascii = |(x, y): &(u8, u8)| x.is_ascii() && y.is_ascii();
@@ -1965,6 +1966,18 @@ pub fn without_nested(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths.iter().filter(alone).cloned().collect()
 }
 
+/// Whether a folder is on a drive that isn't there, by the drives there are: a bit for each letter,
+/// the lowest for A.
+pub fn is_on_missing_drive(folder: &Path, drives: u32) -> bool {
+    let folder = folder.to_string_lossy();
+    match folder.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+            drives & (1 << (letter.to_ascii_uppercase() - b'A')) == 0
+        }
+        _ => false,
+    }
+}
+
 /// Whether a path is a drive's root, such as "C:\\".
 pub fn is_drive_root(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', b'\\'] if letter.is_ascii_alphabetic())
@@ -2190,6 +2203,275 @@ pub fn menu_direction(y: i32, height: i32, top: i32, bottom: i32) -> (bool, bool
         // It fits neither under nor above, so Windows moves it up as far as it has to.
         let start = (bottom - height).max(top);
         (false, bottom - y < y - start)
+    }
+}
+
+// ---- Other programs' items on the right-click menu ----
+
+/// One of an app's commands for the right-click menu, as the app's manifest declares it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuExtension {
+    /// The id, in its package, of the app that it belongs to.
+    pub app: String,
+    /// The file with that app's picture, in the package.
+    pub logo: String,
+    /// What it is for: "*" (files), ".txt", "Directory", "Directory\\Background" or "Drive".
+    pub kinds: Vec<String>,
+    /// The COM class that does it, without braces.
+    pub class: String,
+}
+
+/// What a right-click menu is for, as far as these commands go.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuItemKind {
+    /// With its extension, with the dot.
+    File(String),
+    Folder,
+    Drive,
+    /// The folder being shown, from its empty space.
+    Background,
+}
+
+impl MenuExtension {
+    /// Whether it is for all of these items.
+    pub fn suits(&self, items: &[MenuItemKind]) -> bool {
+        let has = |wanted: &str| self.kinds.iter().any(|k| k.eq_ignore_ascii_case(wanted));
+        !items.is_empty()
+            && items.iter().all(|item| match item {
+                MenuItemKind::File(extension) => {
+                    has("*") || !extension.is_empty() && has(extension)
+                }
+                MenuItemKind::Folder => has("Directory"),
+                MenuItemKind::Drive => has("Drive"),
+                MenuItemKind::Background => has("Directory\\Background"),
+            })
+    }
+}
+
+/// The commands for the right-click menu in a package's manifest, in its order.
+///
+/// Not a full XML reader: it goes through the tags by name, whatever their namespaces.
+pub fn menu_extensions(manifest: &str) -> Vec<MenuExtension> {
+    let mut found: Vec<MenuExtension> = Vec::new();
+    let mut app = String::new();
+    let mut logo = String::new();
+    let mut kind = None;
+    let mut rest = manifest;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            rest = comment.split_once("-->").map_or("", |(_, after)| after);
+            continue;
+        }
+        let Some((tag, after)) = rest.split_once('>') else {
+            break;
+        };
+        rest = after;
+        let name = tag.split(|c: char| c.is_whitespace()).next();
+        // The end of an item type sets `kind` back too, as it has no attributes. Other parts of a
+        // manifest have verbs of another sort.
+        let name = name.unwrap_or_default().trim_matches('/');
+        match name.rsplit(':').next().unwrap_or_default() {
+            "Application" => app = xml_attribute(tag, "Id").unwrap_or_default(),
+            // Before the app's extensions. Its end tag has no attributes.
+            "VisualElements" => {
+                if let Some(file) = xml_attribute(tag, "Square44x44Logo") {
+                    logo = file;
+                }
+            }
+            "ItemType" => kind = xml_attribute(tag, "Type"),
+            "Verb" => {
+                let (Some(kind), Some(class)) = (&kind, xml_attribute(tag, "Clsid")) else {
+                    continue;
+                };
+                let class = class.trim_matches(['{', '}']).to_ascii_uppercase();
+                match (found.iter_mut()).find(|e| e.class == class && e.app == app) {
+                    Some(extension) => extension.kinds.push(kind.clone()),
+                    None => found.push(MenuExtension {
+                        app: app.clone(),
+                        logo: logo.clone(),
+                        kinds: vec![kind.clone()],
+                        class,
+                    }),
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The value of an attribute in an XML tag.
+fn xml_attribute(tag: &str, name: &str) -> Option<String> {
+    let mut rest = tag;
+    loop {
+        // The value before each quote that opens one ends in the name and "=".
+        let start = rest.find(['"', '\''])?;
+        let quote = &rest[start..=start];
+        let (value, after) = rest[start + 1..].split_once(quote)?;
+        let before = rest[..start].trim_end().strip_suffix('=')?.trim_end();
+        if before.rsplit(char::is_whitespace).next() == Some(name) {
+            return Some(value.to_owned());
+        }
+        rest = after;
+    }
+}
+
+/// The family name of a package, which its apps' ids start with, from its full name:
+/// "Name_1.0.0.0_x64__publisher" is of "Name_publisher".
+pub fn package_family(full_name: &str) -> Option<String> {
+    let (name, rest) = full_name.split_once('_')?;
+    let (_, publisher) = rest.rsplit_once('_')?;
+    Some(format!("{name}_{publisher}"))
+}
+
+/// Whether the process that showed "Show more options" can end after what was picked there, given
+/// how long ago it last had a window or something on the clipboard, and how long ago an extension
+/// last held on to it. It stays for a while after either, for extensions that go on working
+/// without telling Windows, as they can in Explorer. But some never let go, and the program's file
+/// can't be deleted or replaced while the process is there, so that only counts for a minute.
+pub fn menu_process_is_done(last_used: Duration, last_held: Duration) -> bool {
+    const LINGER: Duration = Duration::from_secs(10);
+    const LONGEST_HELD: Duration = Duration::from_secs(60);
+    last_used >= LINGER && (last_held >= LINGER || last_used >= LONGEST_HELD)
+}
+
+/// Whether one of Windows' commands for a drive is on the first right-click menu too, as in
+/// Explorer: those of BitLocker (such as "encrypt-bde-elev" and "manage-bde"), Format and Eject.
+pub fn is_drive_command(verb: &str) -> bool {
+    let verb = verb.to_ascii_lowercase();
+    matches!(verb.as_str(), "format" | "eject") || verb.split('-').any(|part| part == "bde")
+}
+
+/// Whether Windows has put the commands of app packages on a menu, which it does some time after a
+/// process first made one. `expected` are the classes of those that are for such items; `verbs` are
+/// Windows' names for the commands on the menu, which for these are their classes. In a cloud's
+/// folders some with a class are there at once, such as Manage devices, but none of the expected.
+pub fn has_packaged(verbs: &[String], expected: &[String]) -> bool {
+    expected.is_empty()
+        || verbs.iter().any(|verb| {
+            let class = verb.trim_matches(['{', '}']);
+            expected
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(class))
+        })
+}
+
+/// What `order_in_cloud` goes by for each item of a menu.
+#[derive(Default)]
+pub struct ClassicItem {
+    /// Windows' name for it, if it has one.
+    pub verb: String,
+    pub is_line: bool,
+    pub has_submenu: bool,
+}
+
+/// The places of the items that Explorer's navigation pane has right after the first one, for a
+/// cloud and the folders in it: the other programs' commands, which Windows itself puts under those
+/// of the cloud. Other submenus than those of app packages stay there. None if the second group
+/// doesn't have the commands of a cloud.
+pub fn order_in_cloud(items: &[ClassicItem]) -> Option<Vec<usize>> {
+    let mut groups = items.split(|item| item.is_line);
+    let (first, clouds) = (groups.next()?, groups.next()?);
+    let is_clouds = |item: &ClassicItem| {
+        let verbs = ["MakeAvailableOffline", "MakeAvailableOnline"];
+        (verbs.iter()).any(|verb| item.verb.eq_ignore_ascii_case(verb))
+    };
+    if !clouds.iter().any(is_clouds) {
+        return None;
+    }
+    let start = first.len() + clouds.len() + 2;
+    let moved = (groups.next().unwrap_or_default().iter().enumerate())
+        .filter(|(_, item)| !item.has_submenu || item.verb.starts_with('{'))
+        .map(|(place, _)| start + place);
+    Some(moved.collect())
+}
+
+/// Which items of a folder's own menu, the one of its empty space, are put on the menu of its item
+/// in the navigation pane, as in Explorer. `known` is what is there already. Each item is its text
+/// and Windows' name for it.
+pub fn is_added_in_pane(text: &str, verb: &str, known: &[String]) -> bool {
+    // Those are for what the item menu has, or for the pane with the files.
+    let left_out = ["paste", "pastelink", "undo", "redo"];
+    !left_out.iter().any(|left| left.eq_ignore_ascii_case(verb))
+        && !known.contains(&text.replace('&', ""))
+}
+
+/// The name for the folder that a copy of a whole drive makes, from the drive's name, such as
+/// "Dev (D:)". It can't have the colon.
+pub fn drive_copy_name(shown: &str) -> String {
+    let name: String = (shown.chars())
+        .filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c))
+        .collect();
+    name.trim().to_owned()
+}
+
+/// How a drive that was renamed is shown, from how it was: "Dev (D:)" becomes "Work (D:)". None if
+/// only Windows can tell, as for a drive that has no name any more.
+pub fn renamed_drive(shown: &str, was: &str, name: &str) -> Option<String> {
+    let known = !was.is_empty() && !name.is_empty() && shown.contains(was);
+    known.then(|| shown.replacen(was, name, 1))
+}
+
+/// What the app does itself when it is picked from "Show more options", which has Windows' own
+/// commands. It does them in its own window, can undo them, and shows what was cut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShellCommand {
+    Open,
+    NewWindow,
+    Cut,
+    Copy,
+    CopyPath,
+    Paste,
+    Rename,
+    Delete,
+    Undo,
+}
+
+/// Which of those the app can do with what the menu is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShellCommands {
+    /// It is one item that the app opens itself, such as a folder.
+    pub open: bool,
+    /// Cut and Delete. Not for a drive, say, or what is in a ZIP file.
+    pub change: bool,
+    /// For drives too.
+    pub rename: bool,
+    /// For OneDrive and the Quick access links too.
+    pub copy: bool,
+    pub paste: bool,
+}
+
+impl ShellCommand {
+    pub const ALL: [ShellCommand; 9] = [
+        ShellCommand::Open,
+        ShellCommand::NewWindow,
+        ShellCommand::Cut,
+        ShellCommand::Copy,
+        ShellCommand::CopyPath,
+        ShellCommand::Paste,
+        ShellCommand::Rename,
+        ShellCommand::Delete,
+        ShellCommand::Undo,
+    ];
+
+    /// The command with one of Windows' own names for them. None for what is left to Windows and
+    /// to other programs.
+    pub fn from_verb(verb: &str, can: ShellCommands) -> Option<ShellCommand> {
+        Some(match verb.to_ascii_lowercase().as_str() {
+            "open" | "explore" if can.open => ShellCommand::Open,
+            "opennewwindow" | "opennewprocess" | "opennewtab" if can.open => {
+                ShellCommand::NewWindow
+            }
+            "cut" if can.change => ShellCommand::Cut,
+            "copy" if can.copy => ShellCommand::Copy,
+            "copyaspath" => ShellCommand::CopyPath,
+            "paste" if can.paste => ShellCommand::Paste,
+            "rename" if can.rename => ShellCommand::Rename,
+            "delete" if can.change => ShellCommand::Delete,
+            "undo" => ShellCommand::Undo,
+            _ => return None,
+        })
     }
 }
 
@@ -3596,5 +3878,252 @@ mod tests {
         assert_eq!(dotted_extension("a.tar.gz"), ".gz");
         assert_eq!(dotted_extension("README"), "");
         assert_eq!(dotted_extension("odd."), "");
+    }
+
+    #[test]
+    fn menu_extensions_in_a_manifest() {
+        let manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="x"><Identity Name="A" Version="1.0.0.0"/>
+ <Applications>
+  <Application Id="App" Executable="a.exe">
+   <uap:VisualElements DisplayName="A" Square44x44Logo="Assets\Logo.png"><uap:DefaultTile/></uap:VisualElements>
+   <Extensions>
+    <uap:Extension Category="windows.fileTypeAssociation">
+     <uap3:Verb Id="print">Print</uap3:Verb>
+    </uap:Extension>
+    <desktop4:Extension Category="windows.fileExplorerContextMenus">
+     <desktop4:FileExplorerContextMenus>
+      <desktop4:ItemType Type="*">
+       <desktop4:Verb Id="One" Clsid="01234567-89ab-cdef-0123-456789abcdef" />
+      </desktop4:ItemType>
+      <!-- <desktop4:ItemType Type="Drive"><desktop4:Verb Id="No" Clsid="0"/></desktop4:ItemType> -->
+      <desktop5:ItemType Type="Directory\Background">
+       <desktop5:Verb Clsid = '01234567-89AB-CDEF-0123-456789ABCDEF'
+         Id='One'/>
+       <desktop5:Verb Id="Two" Clsid="{AAAAAAAA-89AB-CDEF-0123-456789ABCDEF}"/>
+      </desktop5:ItemType>
+     </desktop4:FileExplorerContextMenus>
+    </desktop4:Extension>
+    <uap3:Verb Id="other" Clsid="1">Other</uap3:Verb>
+   </Extensions>
+  </Application>
+ </Applications>
+</Package>"#;
+        let extension = |class: &str, kinds: &[&str]| MenuExtension {
+            app: "App".into(),
+            logo: "Assets\\Logo.png".into(),
+            kinds: kinds.iter().map(|k| k.to_string()).collect(),
+            class: format!("{class}-89AB-CDEF-0123-456789ABCDEF"),
+        };
+        assert_eq!(
+            menu_extensions(manifest),
+            [
+                extension("01234567", &["*", "Directory\\Background"]),
+                extension("AAAAAAAA", &["Directory\\Background"]),
+            ]
+        );
+        assert_eq!(menu_extensions("<Package><Applications/>"), []);
+        assert_eq!(menu_extensions("<ItemType Type=\"*"), []);
+        assert_eq!(menu_extensions("<ItemType Type><Verb Clsid=1></x"), []);
+    }
+
+    #[test]
+    fn menu_extensions_have_to_suit_every_item() {
+        use MenuItemKind::*;
+        let extension = |kinds: &[&str]| MenuExtension {
+            app: String::new(),
+            logo: String::new(),
+            kinds: kinds.iter().map(|k| k.to_string()).collect(),
+            class: String::new(),
+        };
+        let files = extension(&["*"]);
+        assert!(files.suits(&[File(".txt".into()), File("".into())]));
+        assert!(!files.suits(&[File(".txt".into()), Folder]));
+        assert!(!files.suits(&[Background]));
+        assert!(!files.suits(&[]));
+        let pictures = extension(&[".JPG", ".png", "Directory"]);
+        assert!(pictures.suits(&[File(".jpg".into()), File(".PNG".into()), Folder]));
+        assert!(!pictures.suits(&[File(".jpg".into()), File(".txt".into())]));
+        assert!(!pictures.suits(&[File("".into())]));
+        // A drive isn't a folder to Windows, nor is the folder being shown.
+        assert!(!pictures.suits(&[Drive]) && !pictures.suits(&[Background]));
+        assert!(extension(&["drive"]).suits(&[Drive]));
+        assert!(extension(&["Directory\\Background"]).suits(&[Background]));
+    }
+
+    #[test]
+    fn package_families() {
+        let full = "Microsoft.WindowsNotepad_11.2510.14.0_x64__8wekyb3d8bbwe";
+        let family = Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe".to_owned());
+        assert_eq!(package_family(full), family);
+        // With a resource id.
+        assert_eq!(package_family("A_1.0_x86_en_p"), Some("A_p".to_owned()));
+        assert_eq!(package_family("A"), None);
+    }
+
+    #[test]
+    fn renamed_drives() {
+        let renamed = |shown, was, name| renamed_drive(shown, was, name);
+        assert_eq!(renamed("Dev (D:)", "Dev", "Work").unwrap(), "Work (D:)");
+        // With the letters first, which is a setting of Windows.
+        assert_eq!(renamed("(D:) Dev", "Dev", "Work").unwrap(), "(D:) Work");
+        assert_eq!(renamed("Local Disk (D:)", "", "Work"), None);
+        assert_eq!(renamed("Dev (D:)", "Dev", ""), None);
+        assert_eq!(renamed("Old (D:)", "Dev", "Work"), None);
+    }
+
+    #[test]
+    fn missing_drives() {
+        // C and D.
+        let missing = |folder: &str| is_on_missing_drive(Path::new(folder), 0b1100);
+        assert!(!missing("C:\\"));
+        assert!(!missing("d:\\Photos"));
+        assert!(missing("E:\\"));
+        assert!(missing("e:\\Photos\\2024"));
+        // This PC, Home, and what isn't on a drive.
+        assert!(!missing(""));
+        assert!(!missing(HOME));
+        assert!(!missing("\\\\server\\share"));
+    }
+
+    #[test]
+    fn waits_for_the_commands_of_packages() {
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let expected = names(&["9F156763-7844-4DC4-B2B1-901F640F5155"]);
+        let at_first = names(&["open", "{753CD44D-2A35-4C71-AD74-307E0FB0D345}"]);
+        assert!(!has_packaged(&at_first, &expected));
+        let later = names(&["open", "{9f156763-7844-4dc4-b2b1-901f640f5155}"]);
+        assert!(has_packaged(&later, &expected));
+        // There is nothing to wait for.
+        assert!(has_packaged(&at_first, &[]));
+    }
+
+    #[test]
+    fn orders_the_menu_of_a_cloud() {
+        let menu = |verbs: &[&str]| -> Vec<ClassicItem> {
+            let items = verbs.iter().map(|verb| ClassicItem {
+                verb: verb.trim_end_matches('>').to_owned(),
+                is_line: *verb == "|",
+                has_submenu: verb.ends_with('>'),
+            });
+            items.collect()
+        };
+        let onedrive = menu(&[
+            "open",
+            "pintohome",
+            "|",
+            "MakeAvailableOffline",
+            "MakeAvailableOnline",
+            "{753CD44D}",
+            "|",
+            "{9F156763}",
+            "{AAF1E27D}>",
+            "git_gui",
+            "SevenZip>",
+            "|",
+            "Backup",
+        ]);
+        assert_eq!(order_in_cloud(&onedrive), Some(vec![7, 8, 9]));
+        // No other programs have commands for it.
+        let alone = menu(&["open", "|", "MakeAvailableOnline"]);
+        assert_eq!(order_in_cloud(&alone), Some(Vec::new()));
+        // Not in a cloud.
+        let folder = menu(&["open", "pintohome", "|", "sharing>", "|", "git_gui"]);
+        assert_eq!(order_in_cloud(&folder), None);
+        assert_eq!(order_in_cloud(&[]), None);
+    }
+
+    #[test]
+    fn drive_commands() {
+        for verb in ["format", "Eject", "encrypt-bde-elev", "manage-bde"] {
+            assert!(is_drive_command(verb), "{verb}");
+        }
+        for verb in ["", "open", "properties", "PowerShell7x64", "formatted"] {
+            assert!(!is_drive_command(verb), "{verb}");
+        }
+    }
+
+    #[test]
+    fn items_added_in_the_navigation_pane() {
+        let known = ["Give access to", "Properties"].map(str::to_owned);
+        assert!(is_added_in_pane("Open in &Terminal", "{9F156763}", &known));
+        assert!(is_added_in_pane("Ne&w", "New", &known));
+        assert!(!is_added_in_pane(
+            "&Give access to",
+            "Windows.Share",
+            &known
+        ));
+        assert!(!is_added_in_pane("&Paste", "paste", &known));
+    }
+
+    #[test]
+    fn names_for_copies_of_drives() {
+        assert_eq!(drive_copy_name("Dev (D:)"), "Dev (D)");
+        assert_eq!(drive_copy_name("a/b (E:)"), "ab (E)");
+    }
+
+    #[test]
+    fn menu_process_ends() {
+        let done =
+            |used, held| menu_process_is_done(Duration::from_secs(used), Duration::from_secs(held));
+        assert!(!done(0, 0));
+        assert!(!done(9, 9));
+        assert!(done(10, 10));
+        // An extension still works without a window, or has just finished.
+        assert!(!done(30, 0));
+        assert!(!done(30, 5));
+        assert!(done(30, 10));
+        // It never lets go.
+        assert!(done(60, 0));
+        // But a window can stay open for as long as it likes.
+        assert!(!done(0, 600));
+    }
+
+    #[test]
+    fn shell_commands_by_verb() {
+        let all = ShellCommands {
+            open: true,
+            change: true,
+            rename: true,
+            copy: true,
+            paste: true,
+        };
+        let command = |verb| ShellCommand::from_verb(verb, all);
+        assert_eq!(command("Rename"), Some(ShellCommand::Rename));
+        assert_eq!(command("delete"), Some(ShellCommand::Delete));
+        assert_eq!(command("open"), Some(ShellCommand::Open));
+        // Files are opened by Windows, as are several folders.
+        let files = ShellCommands { open: false, ..all };
+        assert_eq!(ShellCommand::from_verb("open", files), None);
+        assert_eq!(command("paste"), Some(ShellCommand::Paste));
+        // What the app can't do is left to Windows, which may be able to.
+        let none = ShellCommands {
+            open: false,
+            change: false,
+            rename: false,
+            copy: false,
+            paste: false,
+        };
+        // A drive.
+        let drive = ShellCommands {
+            rename: true,
+            copy: true,
+            ..none
+        };
+        assert_eq!(ShellCommand::from_verb("rename", drive), command("rename"));
+        assert_eq!(ShellCommand::from_verb("copy", drive), command("copy"));
+        assert_eq!(ShellCommand::from_verb("delete", drive), None);
+        // OneDrive in the navigation pane.
+        let cloud = ShellCommands { copy: true, ..none };
+        assert_eq!(ShellCommand::from_verb("copy", cloud), command("copy"));
+        assert_eq!(ShellCommand::from_verb("rename", cloud), None);
+        for verb in ["open", "cut", "copy", "paste", "rename", "delete"] {
+            assert_eq!(ShellCommand::from_verb(verb, none), None);
+        }
+        let path = Some(ShellCommand::CopyPath);
+        assert_eq!(ShellCommand::from_verb("copyaspath", none), path);
+        // Other programs' commands often have no name.
+        assert_eq!(command(""), None);
+        assert_eq!(command("properties"), None);
     }
 }

@@ -28,7 +28,7 @@ use windows_sys::core::{GUID, HRESULT};
 
 use crate::com::{Com, IID_IUNKNOWN, get, method, release, same_guid, wide_path};
 
-const IID_IDROPTARGET: GUID = GUID::from_u128(0x00000122_0000_0000_c000_000000000046);
+pub const IID_IDROPTARGET: GUID = GUID::from_u128(0x00000122_0000_0000_c000_000000000046);
 pub const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
 const CLSID_DRAGDROPHELPER: GUID = GUID::from_u128(0x4657278a_411b_11d2_839a_00c04fd918d0);
 const IID_IDROPTARGETHELPER: GUID = GUID::from_u128(0x4657278b_411b_11d2_839a_00c04fd918d0);
@@ -97,6 +97,25 @@ pub unsafe fn dropped_files(data: *mut c_void) -> Vec<PathBuf> {
 /// puts on a drag, so other apps (Explorer, mail, editors) accept it. None if a path can't be
 /// found.
 pub fn data_object_for(paths: &[PathBuf]) -> Option<Com> {
+    bind(&shell_items(paths)?, &BHID_DataObject, &IID_IDATAOBJECT)
+}
+
+/// Has an IShellItemArray make something for its items, of the kind that both ids name.
+pub fn bind(items: &Com, handler: &GUID, kind: &GUID) -> Option<Com> {
+    // IShellItemArray::BindToHandler
+    type Bind = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const GUID,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    let bind: Bind = unsafe { method(items.0, 3) };
+    get(|out| unsafe { bind(items.0, null_mut(), handler, kind, out) }).ok()
+}
+
+/// The items at some paths, as an IShellItemArray. None if any of them can't be found.
+pub fn shell_items(paths: &[PathBuf]) -> Option<Com> {
     let mut pidls: Vec<*const ITEMIDLIST> = Vec::new();
     for path in paths {
         let mut pidl: *mut ITEMIDLIST = null_mut();
@@ -107,24 +126,16 @@ pub fn data_object_for(paths: &[PathBuf]) -> Option<Com> {
         }
         pidls.push(pidl);
     }
-    let data = (!paths.is_empty() && pidls.len() == paths.len()).then(|| unsafe {
-        let items =
-            get(|out| SHCreateShellItemArrayFromIDLists(pidls.len() as u32, pidls.as_ptr(), out))?;
-        // IShellItemArray::BindToHandler
-        let bind: unsafe extern "system" fn(
-            *mut c_void,
-            *mut c_void,
-            *const GUID,
-            *const GUID,
-            *mut *mut c_void,
-        ) -> HRESULT = method(items.0, 3);
-        get(|out| bind(items.0, null_mut(), &BHID_DataObject, &IID_IDATAOBJECT, out))
+    let items = (!paths.is_empty() && pidls.len() == paths.len()).then(|| {
+        get(|out| unsafe {
+            SHCreateShellItemArrayFromIDLists(pidls.len() as u32, pidls.as_ptr(), out)
+        })
     });
-    // The data object keeps copies of the IDs.
+    // The array keeps copies of the IDs.
     for pidl in pidls {
         unsafe { ILFree(pidl) };
     }
-    data?.ok()
+    items?.ok()
 }
 
 /// Runs a drag of `data`, which is for the items at `paths`, until the mouse is released, showing

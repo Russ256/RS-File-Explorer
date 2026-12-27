@@ -33,6 +33,20 @@ it with Left and Right and press Enter.
 The items of the right-click menus have icons and, on their right, the keys that do the same.
 The icon of Open is that of the app that will open the file. Every menu has the same spacing.
 
+On the left, the menu starts with Expand or Collapse in place of Open for what has a branch, as a
+click opens it anyway, and every folder and drive on this computer also has New. OneDrive and the
+Quick access links can be copied, but not cut, renamed or deleted there. A drive has Windows' own
+commands for it, such as Turn on BitLocker, Format and Eject. The first time you right-click a drive, they can take a moment.
+
+Compress to makes a ZIP, 7z or TAR file of what is selected, beside it, which can then be named.
+Additional options opens Windows' own window for it, with more kinds. Versions of Windows whose
+Explorer only makes ZIP files have Compress to ZIP file instead.
+
+Other programs can add to the menu, as in Windows 11's Explorer. The commands of apps made for
+Windows 11's menu are on it, near the end; an app with several has them on a submenu under its
+name. Show more options, the last item, opens Windows' whole older menu with everything that is
+installed (shell extensions).
+
 The window fits itself to the scaling of the monitor it is on, and does so again when it is
 moved to another or the scaling is changed. A new window is never larger than the screen.
 
@@ -52,7 +66,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Keep files as favourites | Right-click a file, or several, anywhere on the right and pick Add to Favourites. The Favourites button on the Home page lists them, and there they can be opened, renamed, copied and so on like any other files. To take one off the list, right-click it, there or in its folder, and pick Remove from Favourites; the file itself stays where it is. Both are also under ⋯ on the toolbar. The list is Windows' own, so File Explorer has the same favourites, and a change made in either shows in both. A favourite that is renamed in the app stays one. As in File Explorer, folders can't be favourites: pin them to Quick access instead. Windows 10 has no favourites, so the app has none there either |
 | Choose where the app opens | Click ⋯ on the toolbar, pick Options and then, at the top of the General tab, Home or This PC. It is Home unless changed. File Explorer has this option too, but the two are separate. A folder to show, given when the app is started, goes before it |
 | Choose what is shown of what you used | Click ⋯ on the toolbar, pick Options and, under Privacy on the General tab, untick Show recently used files or Show frequently used folders. The first are on Home, which has only the favourites without them, and the second on Home and after the pinned folders in Quick access. File Explorer has these two options too, but the app's are separate and change nothing there. The lists themselves are Windows' own, the same that File Explorer shows, so Clear empties them at once in both, and so does Clear in File Explorer. It can't be undone. Pinned folders and favourites stay, and what you use after that is listed again. What is turned off in File Explorer isn't shown in the app either, as Windows then doesn't list it |
-| See the drives | Click This PC at the top of the tree, or go up from a drive. The ⟳ button or F5 looks for drives that were plugged in or removed |
+| See the drives | Click This PC at the top of the tree, or go up from a drive. Drives that are plugged in or removed come and go by themselves, and the ⟳ button or F5 looks for them again |
 | See the computer's properties | Right-click This PC and pick Properties (or press Alt+Enter): opens the About page in Windows' Settings, as Explorer does |
 | See your Linux files | Click Linux at the bottom of the tree and pick a distribution, or type its path (`\\wsl.localhost\Ubuntu`). In a Linux folder, a typed path such as `/etc` works too. Windows starts the distribution if it isn't running, which can take a few seconds, during which the window waits. Linux is only there if a distribution is installed, and not if you have taken it out of Explorer's navigation pane; F5 on This PC or Linux looks again. Windows doesn't report every change made inside Linux, so press F5 if something is missing. There is no Recycle Bin for Linux files: deleting them is for good, and Windows asks first |
 | See your OneDrive files | Click OneDrive, under Home at the top on the left, or expand it to see its folders. Work accounts and other clouds that add themselves to Explorer's navigation pane are there too, under the names they have in Explorer, but a phone that Windows adds there isn't. It isn't there if you aren't signed in to it, or have taken it out of Explorer's navigation pane; F5 looks again. Its folders have a Status column in the details view, with icons like Explorer's: a cloud for what is online only, a tick in a green ring for what is on this device, a solid green one for what is always kept on it, and arrows for what is waiting to be uploaded or downloaded. Opening an online file downloads it; listing it doesn't |
@@ -64,7 +78,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Keep quick links apart from the tree | Clicking a folder's quick link also opens the tree to that folder and highlights it there. To leave the tree as it is and highlight only the link, click ⋯ on the toolbar, pick Options and untick Show a clicked link's folder in the tree too. On unless unticked, and remembered |
 | Open in a new window | Right-click a folder or drive (in the tree or the list) and pick Open in new window. The app can also be started with a folder to show, e.g. `rs-file-explorer.exe "D:\Photos"` |
 | Open a terminal in a folder | Right-click a folder or drive (in the tree, the list or Quick access), or empty space on the right for the folder being shown, and pick Open in Terminal. It opens Windows Terminal or, on a computer without it, Windows PowerShell |
-| Make a folder or file | Click New on the toolbar, or right-click empty space on the right and point at New, and pick Folder, Shortcut or a kind of file. The list is Windows' own, with the same kinds as in Explorer. Then type a name and press Enter. Ctrl+Shift+N makes a folder straight away. Undo sends a new folder or file, but not a shortcut, to the Recycle Bin |
+| Make a folder or file | Click New on the toolbar, or right-click empty space on the right, or a folder or drive on the left, and point at New, and pick Folder, Shortcut or a kind of file. The list is Windows' own, with the same kinds as in Explorer. Then type a name and press Enter. Ctrl+Shift+N makes a folder straight away. Undo sends a new folder or file, but not a shortcut, to the Recycle Bin |
 | Open every folder in its own window | Click ⋯ on the toolbar, pick Options and then, under Browse folders on the General tab, Open each folder in its own window. A folder or drive opened on the right (double-click, Enter or Open) then gets a new window. The tree, Quick access, the address bar and the arrows stay in the same one. File Explorer has this option too, with the same pictures beside it, but the two are separate |
 | Open a file | Double-click it, or press Enter; it opens in its usual app |
 | Open with a single click | Click ⋯ on the toolbar, pick Options and then, under Click items as follows on the General tab, Single-click to open an item. A click on the right then opens a file, folder or drive, and pointing at one for a moment selects it. Hold Ctrl or Shift while clicking to select several, and press F2 to rename. Items are underlined only when pointed at or, with the other choice under it, always, as the browser underlines links (Underline links in Windows' Internet Options). As with Browse folders, File Explorer has the same options, but they are separate |
@@ -88,12 +102,14 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options. The Folder Options box has General, View and Search tabs, as in File Explorer. OK applies what was changed and closes the box, Apply leaves it open. Most of them are [shared with File Explorer](#settings-shared-with-file-explorer) |
 | See the app's version | Click ⋯ at the end of the toolbar and pick About |
 | Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
-| Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the buttons on the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut |
+| Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the buttons on the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut. A drive can be copied, into a folder with its name, but not cut |
 | Copy as path | Right-click and pick Copy as path, click ⋯ on the toolbar and pick Copy path, or press Ctrl+Shift+C: puts the full path in quotes on the clipboard, one line per item, as Explorer does |
+| Make a ZIP file | Right-click what is to be in it, point at Compress to and pick ZIP File, 7z File or TAR File, then type a name or press Enter. Undo deletes it again |
 | Drag and drop | Drag files and folders onto a folder in the tree or list, onto OneDrive or a Quick access link, into the folder being shown, or to and from Explorer and other apps. As in Explorer, it moves within a drive and copies between drives; hold Ctrl to copy or Shift to move. The drag shows large icons with "Move to" or "Copy to" and the folder name under them. Hovering on a closed tree folder opens it, and dragging near the top or bottom edge scrolls. Undo reverses a drop made here |
-| Rename | F2, the Rename button on the right-click menu, or click the name of a selected item; type the new name and press Enter (Esc cancels) |
+| Rename | F2, the Rename button on the right-click menu, or click the name of a selected item; type the new name and press Enter (Esc cancels). Drives can be renamed too, but Undo doesn't change that back |
 | Undo | Ctrl+Z, or Undo in the right-click menu or under ⋯ on the toolbar: reverses the last delete, copy, move, rename or new item, one at a time |
 | Redo | Ctrl+Y, or Redo under ⋯ on the toolbar: does again what was last undone, one at a time, until something new is done |
+| Use other programs' commands | Right-click an item, or empty space on the right for the folder being shown. Those of apps made for Windows 11's menu are under Properties. For all the others, pick Show more options, press Shift+F10, or hold Shift while right-clicking: with Shift, it also has the commands that Windows usually leaves out. On that menu, Open, Cut, Copy, Paste, Rename, Delete and Undo do the same as elsewhere in the app, and can be undone in the same way. The extensions run outside the app, so they take up none of its memory, and one that crashes doesn't take the app with it |
 | See Properties | Right-click a file, folder or drive and pick Properties (or press Alt+Enter). Properties is also under ⋯ on the toolbar |
 | Clean up or optimize a drive | Select it under This PC, or go to it and select nothing, then click ⋯ on the toolbar and pick Cleanup or Optimize. They open Windows' own Disk Cleanup, for that drive, and Optimize Drives, which lists them all. Network drives and discs have neither, and USB sticks and cards only Optimize |
 | Go back / forward | The ← and → buttons, Alt+Left / Alt+Right, or the mouse's back and forward buttons |
@@ -135,8 +151,8 @@ The nine settings are:
 - **Always show icons, never thumbnails**, in the views with big pictures.
 - **Decrease space between items (compact view)**, which is also under View, Show.
 - **Display the full path in the title bar**, in place of the folder's name.
-- **Hide empty drives**, such as a card reader with no card in it. After
-  putting one in, press F5 to show the drive.
+- **Hide empty drives**, such as a card reader with no card in it. If
+  the drive doesn't show after putting one in, press F5.
 - **Hide extensions for known file types**. Windows has this on until it is turned off. The types
   are those Windows says; some, such as `.dll`, always show their extension, and shortcuts never
   do. Renaming a file whose extension is hidden keeps the extension.

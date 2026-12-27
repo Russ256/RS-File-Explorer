@@ -9,11 +9,15 @@
 #[cfg(windows)]
 mod archive;
 #[cfg(windows)]
+mod classic_menu;
+#[cfg(windows)]
 mod cloud;
 #[cfg(windows)]
 mod com;
 #[cfg(windows)]
 mod dnd;
+#[cfg(windows)]
+mod extensions;
 #[cfg(windows)]
 mod filter;
 mod fs_model;
@@ -53,6 +57,7 @@ fn main() {
             search::run(&text.to_string_lossy(), folder.as_ref(), subfolders)
         }
         [_, arg] if arg == quick::ARG => quick::run(),
+        [_, arg] if arg == classic_menu::ARG => classic_menu::run(),
         _ => win::run(),
     }
 }

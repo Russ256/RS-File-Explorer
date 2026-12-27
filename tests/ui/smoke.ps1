@@ -8,7 +8,7 @@ param(
     [switch] $LogShots,
     # Which of the files in the parts folder to run, separated by commas. Each starts and ends with the
     # app showing the test folder, except home, which is last, so any of them can be left out.
-    [string] $Parts = 'files,linux,cloud,menus,search,taskbar,settings,clicks,home'
+    [string] $Parts = 'files,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +17,7 @@ Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Text;
 using Accessibility;
 
@@ -54,6 +55,31 @@ public static class Native {
     [DllImport("kernel32.dll")] static extern bool QueryProcessCycleTime(IntPtr process, out ulong cycles);
     [DllImport("user32.dll")]
     static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint wait, out IntPtr result);
+
+    [DllImport("ole32.dll")]
+    static extern int OleGetClipboard([MarshalAs(UnmanagedType.Interface)] out IDataObject data);
+    [DllImport("ole32.dll")] static extern void ReleaseStgMedium(ref STGMEDIUM medium);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int RegisterClipboardFormatW(string name);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr memory);
+    [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr memory);
+
+    // What a paste is to do: 2 to move, and 1 or 5 to copy. 0 if the clipboard doesn't say. .NET's own
+    // Clipboard can't be asked: items in a ZIP file have this, but don't list it.
+    public static int ClipboardEffect() {
+        IDataObject data;
+        if (OleGetClipboard(out data) < 0) return 0;
+        FORMATETC format = new FORMATETC();
+        format.cfFormat = (short)RegisterClipboardFormatW("Preferred DropEffect");
+        format.dwAspect = DVASPECT.DVASPECT_CONTENT;
+        format.lindex = -1;
+        format.tymed = TYMED.TYMED_HGLOBAL;
+        STGMEDIUM medium;
+        try { data.GetData(ref format, out medium); } catch (COMException) { return 0; }
+        int effect = Marshal.ReadInt32(GlobalLock(medium.unionmember));
+        GlobalUnlock(medium.unionmember);
+        ReleaseStgMedium(ref medium);
+        return effect;
+    }
 
     // Windows takes the keyboard from the app for a moment during a file operation, even if it shows
     // nothing. Keys typed then are lost.
@@ -111,7 +137,9 @@ public static class Native {
 
     // Whether a name is being typed in the list.
     public static bool Naming(IntPtr main) {
-        return IsWindowVisible(SendMessageW(List(main), 0x1018 /* LVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero));
+        if (IsWindowVisible(SendMessageW(List(main), 0x1018 /* LVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero))) return true;
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        return IsWindowVisible(SendMessageW(tree, 0x110F /* TVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero));
     }
 
     [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO {
@@ -558,6 +586,14 @@ public static class Native {
         ShowRow(tree, Accessible(tree), SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
     }
 
+    // Whether the branch of an item in the navigation pane is open.
+    public static bool IsOpen(IntPtr main, string name) {
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        IntPtr item = FindRow(tree, Accessible(tree), SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
+        // TVM_GETITEMSTATE, TVIS_EXPANDED
+        return item != IntPtr.Zero && ((int)SendMessageW(tree, 0x1127, item, (IntPtr)0x20) & 0x20) != 0;
+    }
+
     // The same for the list in the Options dialog.
     public static void ShowOption(string name) {
         IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Folder Options");
@@ -569,17 +605,20 @@ public static class Native {
         }
     }
 
-    static bool ShowRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
+    static void ShowRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
+        item = FindRow(tree, all, item, name);
+        if (item != IntPtr.Zero) SendMessageW(tree, 0x1114, IntPtr.Zero, item);
+    }
+
+    static IntPtr FindRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
         for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1, item)) {
             List<Part> row = new List<Part>();
             AddPart(all, (int)SendMessageW(tree, 0x112B, item, IntPtr.Zero), row);
-            if (row.Count > 0 && string.Equals(row[0].Name, name, StringComparison.OrdinalIgnoreCase)) {
-                SendMessageW(tree, 0x1114, IntPtr.Zero, item);
-                return true;
-            }
-            if (ShowRow(tree, all, SendMessageW(tree, 0x110A, (IntPtr)4, item), name)) return true;
+            if (row.Count > 0 && string.Equals(row[0].Name, name, StringComparison.OrdinalIgnoreCase)) return item;
+            IntPtr inside = FindRow(tree, all, SendMessageW(tree, 0x110A, (IntPtr)4, item), name);
+            if (inside != IntPtr.Zero) return inside;
         }
-        return false;
+        return IntPtr.Zero;
     }
 
     // A place near the bottom right of the list, where a short folder has nothing.
@@ -896,6 +935,9 @@ function Find-MenuItem([string] $name) {
     [Native]::MenuItems() | Where-Object Name -eq $name | Select-Object -First 1
 }
 
+# What is on the menu, without the row of buttons, whose name starts with a no-break space.
+function Get-Names { @([Native]::MenuItems().Name | Where-Object { $_ -and $_[0] -ne [char] 0xA0 }) }
+
 # Clicks an item of an open menu, or opens its submenu.
 function Click-Menu([string] $name) {
     if (-not (Wait-For { Find-MenuItem $name } 4)) {
@@ -904,6 +946,17 @@ function Click-Menu([string] $name) {
     }
     $item = Find-MenuItem $name
     Click-At ($item.Left + $item.Width / 2) ($item.Top + $item.Height / 2)
+}
+
+# Whether what is on the clipboard was cut, not copied.
+function Test-Cut { [Native]::ClipboardEffect() -eq 2 }
+
+# Waits until something that was told to be deleted is gone, and says yes if Windows asks first.
+function Confirm-Delete([scriptblock] $gone, [string] $shot) {
+    if (-not (Wait-For $gone 3)) {
+        Save-Screen $shot
+        Send-Keys '{ENTER}'
+    }
 }
 
 # The buttons on the right-click menu that is open. They are one item to Windows,

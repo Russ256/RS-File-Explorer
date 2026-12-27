@@ -138,10 +138,75 @@ Save-Screen '22-cloud-deeper'
 Send-Keys '{DELETE}'
 Check 'a folder under a cloud is deleted' { -not (Test-Path "$cloud\Papers\Renamed") -and -not (Find-InTree 'Renamed') }
 Check 'its parent is shown then' { Find-Item 'paper.txt' }
+
+# The menus of the cloud itself and of a folder in it, as Explorer's navigation pane has them.
+$cloudMenu = 'Open in new window, Pin to Quick access, Compress to..., Copy as path, New, Properties, ' +
+    'Always keep on this device, Free up space, *Open in Terminal*, Show more options'
 Click-InTree 'Pretend Cloud' -Right
-Check 'a cloud itself can be opened but not deleted' { (Find-MenuItem 'Open') -and -not (Get-MenuButtons) }
+Check "a cloud's menu is Explorer's" { ((Get-Names) -join ', ') -like "Collapse, $cloudMenu" }
+Check 'it can be copied, but not cut, renamed or deleted' { (@((Get-MenuButtons).Name) -join ', ') -eq 'Copy' }
 Check-MenuIcons 'a cloud'
-Send-Keys '{ESC}'
+Save-Screen '22-cloud-menu'
+Click-Menu 'Collapse'
+Check 'Collapse closes a cloud' { -not [Native]::IsOpen($app.MainWindowHandle, 'Pretend Cloud') }
+Click-InTree 'Pretend Cloud' -Right
+Click-Menu 'Expand'
+Check 'and Expand opens it' { Find-InTree 'Papers' }
+Click-InTree 'Pretend Cloud' -Right
+Click-MenuButton 'Copy'
+Check 'Copy there is of its folder' {
+    [System.Windows.Forms.Clipboard]::GetFileDropList() -contains $cloud -and -not (Test-Cut)
+}
+[System.Windows.Forms.Clipboard]::Clear()
+Click-InTree 'Papers' -Right
+Check "so is that of a folder in a cloud" {
+    (((Get-Names) -replace '^Collapse$', 'Expand') -join ', ') -like "Expand, $cloudMenu"
+}
+Click-Menu 'New'
+Click-Menu 'Folder'
+Wait-Naming
+Send-Keys 'From menu{ENTER}'
+Check 'New there makes a folder in it, and shows it' {
+    (Test-Path "$cloud\Papers\From menu") -and (Find-Item 'From menu')
+}
+
+# All the options, with the commands of another program and of an app package: Terminal, if there.
+$classicCommand = 'HKCU\Software\Classes\Directory\shell\RsfeCloud'
+reg.exe add $classicCommand /ve /d 'Cloud test command' /f | Out-Null
+reg.exe add "$classicCommand\command" /ve /d 'cmd.exe /c exit' /f | Out-Null
+$hasTerminal = [bool] (Get-AppxPackage Microsoft.WindowsTerminal)
+foreach ($name in 'Pretend Cloud', 'Papers') {
+    Click-InTree $name -Right
+    Click-Menu 'Show more options'
+    Check "all the options of $name are in Explorer's order" {
+        $names = Get-Names
+        $script:shown = $names -join ', '
+        $at = { param($wanted) [array]::IndexOf($names, $wanted) }
+        $own = & $at 'Cloud test command'
+        $window = & $at 'Open in new window'
+        $names[0] -in 'Expand', 'Collapse' -and $own -gt 0 -and $own -lt $window -and
+            $window -eq (& $at 'Pin to Quick access') - 1 -and
+            $window -lt (& $at 'Always keep on this device') -and
+            $names -notcontains 'Create shortcut' -and ($names[-2..-1] -join ', ') -eq 'New, Properties'
+    }
+    Write-Host "      $script:shown"
+    if ($hasTerminal) { Check "with those of app packages, for $name" { Find-MenuItem 'Open in Terminal' } }
+    Check "and none of them twice, for $name" { -not (Get-Names | Group-Object | Where-Object Count -gt 1) }
+    Check "and one line at a time between them, for $name" {
+        $items = @([Native]::MenuItems() | Where-Object Name)
+        $far = foreach ($i in 1..($items.Count - 1)) {
+            $above = $items[$i - 1]
+            if ($items[$i].Top - $above.Top - $above.Height -gt 0.65 * $above.Height) { $items[$i].Name }
+        }
+        $script:far = $far -join ', '
+        $items.Count -gt 5 -and -not $far
+    }
+    if ($script:far) { Write-Host "      too far down: $script:far" }
+    Save-Screen "22-more-options-$($name -replace ' ', '-')"
+    Send-Keys '{ESC}'
+    Focus-App
+}
+reg.exe delete $classicCommand /f | Out-Null
 
 Send-Keys '^l'
 Send-Keys "$folder{ENTER}"

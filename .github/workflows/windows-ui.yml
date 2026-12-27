@@ -62,9 +62,9 @@ jobs:
           - name: files
             parts: files,linux,cloud,menus
           - name: search
-            parts: search,home
+            parts: search,home,drives
           - name: settings
-            parts: taskbar,settings,clicks
+            parts: extensions,taskbar,settings,clicks
     name: ui (${{ matrix.name }})
     runs-on: windows-2025
     timeout-minutes: 10

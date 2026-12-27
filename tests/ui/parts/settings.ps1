@@ -54,8 +54,9 @@ Save-Screen '17-compact-no-status-bar'
 
 # Then changed here, with File Explorer open at the same folder.
 Start-Process explorer.exe $folder
-Check 'File Explorer opens' { Get-ExplorerNames | Where-Object { $_ -eq 'one' } }
-Write-Host "      $(@(Get-ExplorerNames) -join ', ')"
+# Only read inside Check, which tries again if Explorer changes its window meanwhile: that is an error.
+Check 'File Explorer opens' { ($script:shown = @(Get-ExplorerNames)) -contains 'one' }
+Write-Host "      $($script:shown -join ', ')"
 Focus-App
 Pick-Options -shot '17-options' @(
     'Hide extensions for known file types', 'Show hidden files, folders, and drives',
@@ -75,10 +76,10 @@ Check 'the app follows them' {
 }
 Save-Screen '17-shared-settings'
 Check 'and so does the open File Explorer window' {
-    $names = @(Get-ExplorerNames)
-    $names -contains 'one.txt' -and $names -contains 'hidden.txt'
+    $script:shown = @(Get-ExplorerNames)
+    $script:shown -contains 'one.txt' -and $script:shown -contains 'hidden.txt'
 }
-Write-Host "      $(@(Get-ExplorerNames) -join ', ')"
+Write-Host "      $($script:shown -join ', ')"
 $shell = New-Object -ComObject Shell.Application
 $shell.Windows() | ForEach-Object { $_.Left = 0; $_.Top = 0; $_.Width = 900; $_.Height = 700 }
 Start-Sleep 1

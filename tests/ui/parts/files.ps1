@@ -52,7 +52,10 @@ Undo-Last
 Check 'undo a delete' { (Find-Item 'two.txt') -and (Test-Path "$folder\two.txt") }
 
 Click-Item 'Alpha'
-Send-Keys '+{F10}'
+# The menu key.
+[Native]::keybd_event(0x5D, 0, 0, [UIntPtr]::Zero)
+[Native]::keybd_event(0x5D, 0, 2, [UIntPtr]::Zero)
+Check 'the menu key opens the right-click menu' { Find-MenuItem 'Show more options' }
 Save-Screen '3-right-click-menu'
 Send-Keys '{ESC}'
 
