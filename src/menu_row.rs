@@ -6,6 +6,7 @@
 //! Windows selects and picks the item as any other, and this keeps which of its buttons is meant.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 
@@ -22,6 +23,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, HRESULT, PCWSTR, w};
 
 use crate::com::{self, from_wide_ptr, method, wide};
+
+/// The row among the parts of the menu's window that screen readers know: the first.
+const CHILD: u32 = 1;
 
 const IID_IACCPROPSERVICES: GUID = GUID::from_u128(0x6e26e776_04f0_495d_80e4_3330352e3169);
 
@@ -63,6 +67,8 @@ struct Row {
     /// Whether the row is the menu's selected item, and the button that is highlighted then.
     selected: Cell<bool>,
     hot: Cell<Option<usize>>,
+    /// Whether screen readers are given a button's name for the row.
+    announced: Cell<bool>,
 }
 
 thread_local! {
@@ -97,6 +103,7 @@ pub fn track(
         window: Cell::new(null_mut()),
         selected: Cell::new(false),
         hot: Cell::new(None),
+        announced: Cell::new(false),
     });
     let picture = row.add_to_menu();
     ROW.set(Some(row.clone()));
@@ -109,6 +116,8 @@ pub fn track(
         UnhookWindowsHookEx(input);
         picked
     };
+    // Windows may give another menu the same handle.
+    row.forget_announced();
     ROW.set(None);
     unsafe { DeleteObject(picture) };
     if picked != command {
@@ -129,6 +138,7 @@ pub fn handle(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
             row.selected.set(selected);
             if !selected {
                 row.set_hot(None);
+                row.forget_announced();
             } else if flags & MF_MOUSESELECT != 0 {
                 row.set_hot(row.button_at(cursor()));
             } else if row.hot.get().is_none() {
@@ -275,24 +285,41 @@ impl Row {
         if window.is_null() {
             return;
         }
-        // The row is the first child.
-        const CHILD: u32 = 1;
         if let Ok(names) = com::create(&CLSID_AccPropServices, &IID_IACCPROPSERVICES) {
             unsafe {
-                // IAccPropServices::SetHwndPropStr
+                // IAccPropServices::SetHmenuPropStr. A menu's items aren't known by its window.
                 let set: unsafe extern "system" fn(
-                    *mut core::ffi::c_void,
-                    HWND,
-                    u32,
+                    *mut c_void,
+                    HMENU,
                     u32,
                     GUID,
                     PCWSTR,
-                ) -> HRESULT = method(names.0, 7);
-                let menu = OBJID_CLIENT as u32;
-                set(names.0, window, menu, CHILD, PROPID_ACC_NAME, button.label);
+                ) -> HRESULT = method(names.0, 13);
+                set(names.0, self.menu, CHILD, PROPID_ACC_NAME, button.label);
             }
+            self.announced.set(true);
         }
         unsafe { NotifyWinEvent(EVENT_OBJECT_FOCUS, window, OBJID_CLIENT, CHILD as i32) };
+    }
+
+    /// Gives the row its own name again, after `announce`.
+    fn forget_announced(&self) {
+        if !self.announced.take() {
+            return;
+        }
+        if let Ok(names) = com::create(&CLSID_AccPropServices, &IID_IACCPROPSERVICES) {
+            unsafe {
+                // IAccPropServices::ClearHmenuProps
+                let clear: unsafe extern "system" fn(
+                    *mut c_void,
+                    HMENU,
+                    u32,
+                    *const GUID,
+                    i32,
+                ) -> HRESULT = method(names.0, 15);
+                clear(names.0, self.menu, CHILD, &PROPID_ACC_NAME, 1);
+            }
+        }
     }
 
     /// Draws the row on the menu's window.

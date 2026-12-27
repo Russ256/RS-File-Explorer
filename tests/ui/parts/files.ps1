@@ -196,6 +196,9 @@ Click-Item 'one.txt' -Right
 Send-Keys '{DOWN}{RIGHT}'
 Check 'the keyboard moves along the buttons, and screen readers are told' { Find-MenuItem 'Copy' }
 Save-Screen '15-button-by-keyboard'
+Send-Keys '{DOWN}'
+Check 'the row has its own name again after that' { (Get-MenuButtons) -and -not (Find-MenuItem 'Copy') }
+Send-Keys '{UP}{RIGHT}'
 Send-Keys '{LEFT}{LEFT}{ENTER}'
 if (-not (Wait-For { -not (Test-Path "$folder\one.txt") } 3)) { Send-Keys '{ENTER}' }
 Check 'the Delete button deletes' { -not (Test-Path "$folder\one.txt") }
