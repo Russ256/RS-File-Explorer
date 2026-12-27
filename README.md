@@ -232,3 +232,11 @@ merged since the last release.
 
 The version in `Cargo.toml` is only for builds made by hand: the workflow uses the one typed in,
 and doesn't change the file.
+
+## Licence
+
+Copyright (C) 2026 Russell
+
+RS File Explorer is free software under the [GNU General Public License, version 3](LICENSE). You may
+use, change and share it, also for money, but whoever gets a copy or a changed version from you must
+be able to get its source code under the same licence. It comes with no warranty.

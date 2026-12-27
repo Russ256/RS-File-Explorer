@@ -3,7 +3,7 @@ name = "rs-file-explorer"
 version = "0.1.0"
 edition = "2024"
 description = "A simple, lightweight file explorer for Windows, written in Rust"
-license-file = "LICENSE"
+license = "GPL-3.0-only"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.101"
