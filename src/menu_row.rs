@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Accessibility::{
     CLSID_AccPropServices, NotifyWinEvent, PROPID_ACC_NAME,
 };
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RETURN, VK_RIGHT};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, HRESULT, PCWSTR, w};
@@ -273,6 +273,8 @@ impl Row {
                 }
                 in_row && button.is_none()
             }
+            // Nor does Enter with the mouse there.
+            WM_KEYDOWN if msg.wParam as u16 == VK_RETURN => self.hot.get().is_none(),
             WM_KEYDOWN if matches!(msg.wParam as u16, VK_LEFT | VK_RIGHT) => {
                 let count = self.buttons.len();
                 let next = match (self.hot.get(), msg.wParam as u16) {
