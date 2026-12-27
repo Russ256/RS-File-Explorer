@@ -2472,6 +2472,14 @@ pub fn quick_access_file(path: &str) -> Option<QuickChange> {
     }
 }
 
+/// The two values that a pointer from Windows leads to, or None if it leads nowhere.
+///
+/// # Safety
+/// Unless `first` is null, there must be two values there.
+pub unsafe fn read_pair<T: Copy>(first: *const T) -> Option<[T; 2]> {
+    unsafe { first.cast::<[T; 2]>().as_ref().copied() }
+}
+
 /// How many rows it takes to lay out `count` tiles in a space, at least one to a row.
 pub fn tile_rows(count: usize, tile: i32, space: i32) -> i32 {
     let across = (space / tile.max(1)).max(1);
@@ -3236,6 +3244,12 @@ mod tests {
             Some(PinChoice::Pin(vec!["C:\\b.txt".into()]))
         );
         assert_eq!(choice(&[file("C:\\b.txt"), folder("C:\\New")]), None);
+    }
+
+    #[test]
+    fn a_pair_is_only_read_if_there_is_one() {
+        assert_eq!(unsafe { read_pair([1, 2].as_ptr()) }, Some([1, 2]));
+        assert_eq!(unsafe { read_pair(std::ptr::null::<i32>()) }, None);
     }
 
     #[test]

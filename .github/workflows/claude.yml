@@ -42,17 +42,35 @@ jobs:
       NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
       KIND: ${{ (github.event.pull_request || github.event.issue.pull_request) && 'pull request' || 'issue' }}
     steps:
-      - name: Refuse a pull request from a fork
+      # A push after the comment might hold something that whoever wrote it hasn't seen. GitHub
+      # noted the time of the push, while a commit's own date is whatever its author says.
+      # .github/claude-checkout-test.sh tests this step and the one that checks out.
+      - name: Refuse a fork, or a push after the comment
+        id: checked
         if: env.KIND == 'pull request'
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMENTED_AT: ${{ github.event.comment.created_at || github.event.review.submitted_at }}
         run: |
-          fork=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" \
-            --jq '.head.repo.full_name != .base.repo.full_name')
-          if [ "$fork" != false ]; then
+          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER")
+          if [ "$(jq '.head.repo.full_name != .base.repo.full_name' <<< "$pull")" != false ]; then
             echo "::error::Claude doesn't work on pull requests from forks."
             exit 1
           fi
+          branch=$(jq -r .head.ref <<< "$pull")
+          push=$(gh api -X GET "repos/$GITHUB_REPOSITORY/activity" -f ref="refs/heads/$branch" -f per_page=1)
+          pushed_at=$(jq -r '.[0].timestamp // empty' <<< "$push")
+          if [ -z "$pushed_at" ] || [ -z "$COMMENTED_AT" ]; then
+            echo "::error::Can't tell whether the branch has changed since the comment."
+            exit 1
+          fi
+          pushed=$(date -d "$pushed_at" +%s)
+          commented=$(date -d "$COMMENTED_AT" +%s)
+          if [ "$pushed" -ge "$commented" ]; then
+            echo "::error::The branch has changed since the comment. Comment again to use it as it is now."
+            exit 1
+          fi
+          echo "commit=$(jq -r '.[0].after' <<< "$push")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v7
 
@@ -60,7 +78,13 @@ jobs:
         if: env.KIND == 'pull request'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh pr checkout "$NUMBER"
+          COMMIT: ${{ steps.checked.outputs.commit }}
+        run: |
+          gh pr checkout "$NUMBER"
+          if [ "$(git rev-parse HEAD)" != "$COMMIT" ]; then
+            echo "::error::The branch has just changed. Comment again to use it as it is now."
+            exit 1
+          fi
 
       # build.rs compiles the Windows resources with llvm-rc.
       - name: Get what Clippy needs for Windows

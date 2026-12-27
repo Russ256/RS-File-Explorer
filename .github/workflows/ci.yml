@@ -36,6 +36,9 @@ jobs:
       - name: Test what decides when Windows is used
         run: bash .github/windows-ui-plan-test.sh
 
+      - name: Test what Claude may check out
+        run: bash .github/claude-checkout-test.sh
+
       - name: Unit tests
         shell: bash # so that it fails when cargo does, although tee doesn't
         run: cargo test --locked | tee "$RUNNER_TEMP/tests.txt"
