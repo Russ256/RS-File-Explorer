@@ -51,18 +51,93 @@ Save-Screen '20-home'
 [Native]::AddRecent("$folder\page.html")
 Check 'a file that is used appears there' { @([Native]::Rows($app.MainWindowHandle).Name)[0] -eq 'page.html' }
 
-foreach ($recent in $true, $false) {
-    $what = if ($recent) { 'Recent' } else { 'Quick access' }
-    $x, $y = [Native]::HomeHeading($app.MainWindowHandle, $recent)
+# Favourites, which are Windows' own, so its list has to have them too.
+function Get-Favourites { @([Native]::Favourites($app.MainWindowHandle).Name) }
+function Get-WindowsFavourites {
+    $items = (New-Object -ComObject Shell.Application).NameSpace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items()
+    @($items | Where-Object { $_.ExtendedProperty('System.Home.IsPinned') -and $_.Path -like "$folder*" } |
+        ForEach-Object { Split-Path -Leaf $_.Path })
+}
+function Click-Favourite([string] $name, [switch] $Right) {
+    if (-not (Wait-For { (Get-Favourites) -contains $name })) { throw "$name is not a favourite" }
+    Wait-Quiet 250
+    $row = [Native]::Favourites($app.MainWindowHandle) | Where-Object Name -eq $name | Select-Object -First 1
+    Click-At ($row.Left + 40) ($row.Top + $row.Height / 2) -Right:$Right
+}
+Check 'Home has no favourites at first, but room for them' {
+    [Native]::HasFavourites($app.MainWindowHandle) -and -not (Get-Favourites)
+}
+Click-Item 'one.txt' -Right
+Click-Menu 'Add to Favourites'
+Check 'a recent file becomes a favourite' { "$(Get-Favourites)" -eq 'one.txt' }
+Check 'for Windows too' { "$(Get-WindowsFavourites)" -eq 'one.txt' }
+Check 'it is still a recent file' { Find-Item 'one.txt' }
+Click-Favourite 'one.txt'
+Wait-Quiet 250
+Save-Screen '24-home-favourite'
+Send-Keys '{F2}'
+Wait-Naming
+Save-Screen '24-home-favourite-naming'
+Send-Keys '^a'
+Send-Keys 'fav.txt{ENTER}'
+Check 'rename a favourite' { (Test-Path "$folder\fav.txt") -and "$(Get-Favourites)" -eq 'fav.txt' }
+Check 'which Windows then has by its new name' { "$(Get-WindowsFavourites)" -eq 'fav.txt' }
+Start-Sleep 1
+Check 'and it stays a favourite' { "$(Get-Favourites)" -eq 'fav.txt' }
+Undo-Last
+Check 'undo that rename of a favourite' {
+    (Test-Path "$folder\one.txt") -and "$(Get-Favourites)" -eq 'one.txt' -and "$(Get-WindowsFavourites)" -eq 'one.txt'
+}
+Click-Favourite 'one.txt' -Right
+Check-MenuIcons 'a favourite'
+Check 'a favourite can be taken off' {
+    (Find-MenuItem 'Remove from Favourites') -and -not (Find-MenuItem 'Add to Favourites')
+}
+Click-Menu 'Open file location'
+Check 'a favourite leads to its folder' {
+    $app.Refresh()
+    $app.MainWindowTitle -like '*rsfe-test-*' -and (Find-Item 'Alpha')
+}
+Click-Item 'Alpha' -Right
+Check 'a folder can be pinned but not be a favourite' {
+    (Find-MenuItem 'Pin to Quick access') -and -not (Find-MenuItem 'Add to Favourites')
+}
+Send-Keys '{ESC}'
+Click-Item 'picture.png'
+Click-Button 'See more'
+Click-Menu 'Add to Favourites'
+Check 'a file in a folder becomes a favourite from See more' {
+    (Get-WindowsFavourites) -contains 'picture.png'
+}
+Click-Item 'one.txt' -Right
+Check 'the menu knows a favourite in its folder' { Find-MenuItem 'Remove from Favourites' }
+Send-Keys '{ESC}'
+Send-Keys '%{LEFT}'
+Check 'Home has both favourites, in the order they were added' {
+    "$(Get-Favourites)" -eq 'one.txt picture.png'
+}
+Click-Favourite 'one.txt' -Right
+Click-Menu 'Remove from Favourites'
+Check 'the first is taken off' { "$(Get-Favourites)" -eq 'picture.png' }
+Check 'by Windows too' { "$(Get-WindowsFavourites)" -eq 'picture.png' }
+Check 'and is still on the disk' { Test-Path "$folder\one.txt" }
+Wait-Quiet 250
+Save-Screen '24-home-other-favourite'
+
+foreach ($what in 'Recent', 'Favourites', 'Quick access') {
+    $x, $y = [Native]::HomeHeading($app.MainWindowHandle, $what)
     Click-At $x $y
     Check "a click on $what closes it" {
-        if ($recent) { -not [Native]::HasList($app.MainWindowHandle) }
-        else { -not [Native]::Tiles($app.MainWindowHandle) }
+        switch ($what) {
+            'Recent' { -not [Native]::HasList($app.MainWindowHandle) }
+            'Favourites' { -not [Native]::HasFavourites($app.MainWindowHandle) }
+            default { -not [Native]::Tiles($app.MainWindowHandle) }
+        }
     }
     Save-Screen "20-home-without-$($what -replace '\W+', '-')"
     Click-At $x $y
     Check "and another opens $what" {
-        [Native]::HasList($app.MainWindowHandle) -and [Native]::Tiles($app.MainWindowHandle)
+        [Native]::HasList($app.MainWindowHandle) -and [Native]::Tiles($app.MainWindowHandle) -and (Get-Favourites)
     }
 }
 
@@ -130,7 +205,7 @@ Send-Keys '%{LEFT}'
 Check 'Home again' { $app.Refresh(); $app.MainWindowTitle -like 'Home - *' }
 Check 'with the recent files in sight' {
     $row = Find-Item 'one.txt'
-    $x, $y = [Native]::HomeHeading($app.MainWindowHandle, $true)
+    $x, $y = [Native]::HomeHeading($app.MainWindowHandle, 'Recent')
     $row.Top -gt $y -and $row.Top -lt $y + 200
 }
 Click-Button 'View'
@@ -231,12 +306,17 @@ Check 'the app remembers not to show them' {
 Check 'Home is then without recent files' {
     -not [Native]::HasList($app.MainWindowHandle) -and [Native]::Tiles($app.MainWindowHandle).Name -contains 'Documents'
 }
+Check 'but still has the favourites' { "$(Get-Favourites)" -eq 'picture.png' }
 Save-Screen '22-home-without-recent-files'
 Open-Options 'General'
 Click-OptionButton $recentBox
 Click-OptionButton $oftenBox
 Send-Keys '{ENTER}'
 Check 'and has them again' { (Get-Recent) -contains 'one.txt' }
+# Windows would go on listing it as a recent file as well.
+Click-Favourite 'picture.png' -Right
+Click-Menu 'Remove from Favourites'
+Check 'the last favourite is taken off' { -not (Get-Favourites) -and -not (Get-WindowsFavourites) }
 Open-Options 'General'
 Click-OptionButton '&Clear'
 Check 'Clear empties the recent files at once' {

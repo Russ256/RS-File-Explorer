@@ -2104,18 +2104,23 @@ impl<A> History<A> {
 
 // ---- Quick access ----
 
-/// What the right-click menu offers to do with the folders it is for.
+/// What the right-click menu offers to do with the folders, or the files, it is for.
 #[derive(Debug, PartialEq)]
 pub enum PinChoice {
     Pin(Vec<PathBuf>),
     Unpin(Vec<PathBuf>),
 }
 
-/// Offers to pin the folders that aren't yet, or to unpin them all if they are. `items` are
-/// (path, whether it is a folder). None if there are files among them: as in Explorer, only
-/// folders and drives can be pinned.
-pub fn pin_choice(items: Vec<(PathBuf, bool)>, pinned: &[PathBuf]) -> Option<PinChoice> {
-    if items.is_empty() || items.iter().any(|&(_, is_dir)| !is_dir) {
+/// Offers to pin the items that aren't yet, or to unpin them all if they are. `items` are
+/// (path, whether it is a folder). None if they aren't all `folders`, or all files if that is
+/// false: as in Explorer, only folders and drives can be pinned to Quick access, and only files
+/// can be favourites.
+pub fn pin_choice(
+    items: Vec<(PathBuf, bool)>,
+    pinned: &[PathBuf],
+    folders: bool,
+) -> Option<PinChoice> {
+    if items.is_empty() || items.iter().any(|&(_, is_dir)| is_dir != folders) {
         return None;
     }
     let (already, new): (Vec<_>, Vec<_>) = items
@@ -2129,14 +2134,14 @@ pub fn pin_choice(items: Vec<(PathBuf, bool)>, pinned: &[PathBuf]) -> Option<Pin
     })
 }
 
-/// Whether a path is of the file Windows keeps the pinned folders in or, if `recent`, the one it
-/// keeps the recent files in. Their names are hashes, the same on every computer. The path may
-/// be followed by nulls.
-pub fn is_quick_access_file(path: &str, recent: bool) -> bool {
+/// Whether a path is of the file Windows keeps the pinned folders in, or the one it keeps the
+/// recent files and the favourites in. Their names are hashes, the same on every computer. The
+/// path may be followed by nulls.
+pub fn is_quick_access_file(path: &str) -> bool {
     let path = path.split('\0').next().unwrap_or_default();
     let name = path.rsplit('\\').next().unwrap_or_default();
     name.eq_ignore_ascii_case("f01b4d95cf55d32a.automaticDestinations-ms")
-        || recent && name.eq_ignore_ascii_case("5f7b5f1e01b83767.automaticDestinations-ms")
+        || name.eq_ignore_ascii_case("5f7b5f1e01b83767.automaticDestinations-ms")
 }
 
 /// How many rows it takes to lay out `count` tiles in a space, at least one to a row.
@@ -2592,7 +2597,7 @@ mod tests {
         let folder = |p: &str| (PathBuf::from(p), true);
         let file = |p: &str| (PathBuf::from(p), false);
         let pinned = [PathBuf::from("C:\\Work")];
-        let choice = |items: &[(PathBuf, bool)]| pin_choice(items.to_vec(), &pinned);
+        let choice = |items: &[(PathBuf, bool)]| pin_choice(items.to_vec(), &pinned, true);
 
         // Paths match whatever their case.
         assert_eq!(
@@ -2608,23 +2613,31 @@ mod tests {
         assert_eq!(choice(&[file("C:\\b")]), None);
         assert_eq!(choice(&[folder("C:\\New"), file("C:\\b")]), None);
         assert_eq!(choice(&[]), None);
+        // Files can be favourites, and folders can't.
+        let favourites = [PathBuf::from("C:\\a.txt")];
+        let choice = |items: &[(PathBuf, bool)]| pin_choice(items.to_vec(), &favourites, false);
+        assert_eq!(
+            choice(&[file("c:\\A.txt")]),
+            Some(PinChoice::Unpin(vec!["c:\\A.txt".into()]))
+        );
+        assert_eq!(
+            choice(&[file("C:\\a.txt"), file("C:\\b.txt")]),
+            Some(PinChoice::Pin(vec!["C:\\b.txt".into()]))
+        );
+        assert_eq!(choice(&[file("C:\\b.txt"), folder("C:\\New")]), None);
     }
 
     #[test]
     fn the_quick_access_file_is_known_by_name() {
         let folder = "C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Windows\\Recent";
         let ours = "F01B4D95CF55D32A.automaticDestinations-ms";
-        assert!(is_quick_access_file(&format!("{folder}\\{ours}"), false));
-        assert!(is_quick_access_file(
-            &format!("{folder}\\{ours}\0\0"),
-            false
-        ));
+        assert!(is_quick_access_file(&format!("{folder}\\{ours}")));
+        assert!(is_quick_access_file(&format!("{folder}\\{ours}\0\0")));
         let recent = format!("{folder}\\5f7b5f1e01b83767.automaticDestinations-ms");
-        assert!(is_quick_access_file(&recent, true));
-        assert!(!is_quick_access_file(&recent, false));
+        assert!(is_quick_access_file(&recent));
         let other = format!("{folder}\\9b9cdc69c1c24e2b.automaticDestinations-ms");
-        assert!(!is_quick_access_file(&other, true));
-        assert!(!is_quick_access_file("", true));
+        assert!(!is_quick_access_file(&other));
+        assert!(!is_quick_access_file(""));
     }
 
     #[test]
