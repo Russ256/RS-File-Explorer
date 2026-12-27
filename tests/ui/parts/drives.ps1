@@ -104,8 +104,23 @@ try {
     Click-MenuButton 'Rename'
     Wait-Naming
     Save-Screen '21-drive-renaming'
+    # A new link adds a row to the tree, which mustn't end the naming.
+    $shell = New-Object -ComObject Shell.Application
+    $shell.NameSpace("$folder\Zulu").Self.InvokeVerb('pintohome')
+    Start-Sleep 2 # nothing shows that it was noticed
+    Check 'a new link does not end the naming of a drive' { [Native]::Naming($app.MainWindowHandle) }
     Send-Keys 'RENAMED{ENTER}'
-    Check 'a drive can be renamed' { (Get-Label) -eq 'RENAMED' -and (Find-InTree 'RENAMED (T:)') }
+    Check 'a drive can be renamed' { (Get-Label) -eq 'RENAMED' }
+    Check 'and has its new name in the tree' { Find-InTree 'RENAMED (T:)' }
+    $isZulu = { $_.Name -eq 'Zulu' }
+    Check 'the link shows afterwards' {
+        @([Native]::TreeRows($app.MainWindowHandle) | Where-Object $isZulu).Count -eq 2
+    }
+    $shell.NameSpace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | Where-Object $isZulu |
+        ForEach-Object { $_.InvokeVerb('unpinfromhome') }
+    Check 'and goes again' {
+        @([Native]::TreeRows($app.MainWindowHandle) | Where-Object $isZulu).Count -eq 1
+    }
     Click-InTree 'RENAMED (T:)' -Right
     Click-Menu 'Show more options'
     Click-Menu 'Rename'

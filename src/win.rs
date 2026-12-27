@@ -4255,7 +4255,8 @@ impl App {
     /// Shows the links and files that were read, if they changed. Called when
     /// `TIMER_QUICK_LINKS` goes off.
     fn show_quick_links(&self) {
-        if self.at_home() && self.items_in_use() {
+        // Rows that come or go in the tree would end the naming of one there.
+        if self.at_home() && self.items_in_use() || self.naming_in_tree() {
             unsafe { SetTimer(self.main, TIMER_QUICK_LINKS, FOLDER_CHANGED_DELAY, None) };
             return;
         }
