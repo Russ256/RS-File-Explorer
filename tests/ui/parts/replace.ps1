@@ -169,6 +169,32 @@ Send-Keys '^z'
 Start-Sleep 1
 Check 'undo leaves the folder that was there' { (Get-Content "$there\Both\old.txt") -eq 'old' }
 
+# Dropping on a mapped network drive, in the navigation pane.
+New-Item -ItemType Directory "$there\Share" | Out-Null
+$share = "\\localhost\$("$there\Share" -replace ':', '$')"
+net.exe use R: $share /persistent:no | Out-Host
+try {
+    $drive = { [Native]::TreeRows($app.MainWindowHandle).Name | Where-Object { $_ -like '*(R:)' } | Select-Object -First 1 }
+    Check 'the mapped drive is in the tree' { & $drive }
+    Set-Content "$folder\mapped.txt" 'new'
+    Set-Content 'R:\mapped.txt' 'old'
+    Check 'the file to drop is listed' { Find-Item 'mapped.txt' }
+    foreach ($choice in $skip, $replace) {
+        Drag-Item 'mapped.txt' (& $drive) -InTree
+        Click-Choice $choice '22-mapped-drive'
+        Wait-Answered "$(if ($choice -eq $skip) { 'skipping' } else { 'replacing' }) on a mapped drive"
+        $wanted = if ($choice -eq $skip) { 'old' } else { 'new' }
+        Check "the mapped drive then has the $wanted file, and only that" {
+            (Get-Content 'R:\mapped.txt') -eq $wanted -and @(Get-ChildItem 'R:\').Count -eq 1 -and
+                (Test-Path "$folder\mapped.txt")
+        }
+    }
+} finally {
+    net.exe use R: /delete /y | Out-Host
+}
+Check 'the mapped drive goes from the tree' { -not (& $drive) }
+Remove-Item "$folder\mapped.txt"
+
 # The new names have the extension even if it isn't shown.
 Set-Content "$folder\hidden end.txt" 'x'
 Check 'the file is listed' { Find-Item 'hidden end.txt' }

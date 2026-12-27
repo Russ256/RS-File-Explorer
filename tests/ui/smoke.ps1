@@ -896,8 +896,12 @@ function Wait-Search {
 }
 
 # Drags one item in the list onto another, with the rest of what is selected.
-function Drag-Item([string] $name, [string] $onto) {
-    $from, $to = (Find-Item $name), (Find-Item $onto)
+function Drag-Item([string] $name, [string] $onto, [switch] $InTree) {
+    if ($InTree) {
+        [Native]::ShowRow($app.MainWindowHandle, $onto)
+        Wait-Quiet
+    }
+    $from, $to = (Find-Item $name), $(if ($InTree) { Find-InTree $onto } else { Find-Item $onto })
     $x, $y = ($from.Left + 40), ($from.Top + $from.Height / 2)
     $dx, $dy = ($to.Left + 40 - $x), ($to.Top + $to.Height / 2 - $y)
     [Native]::SetCursorPos($x, $y) | Out-Null
