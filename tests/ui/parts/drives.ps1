@@ -145,13 +145,22 @@ try {
     Check 'back from This PC' { Find-Item 'one.txt' }
 
     # Format and Eject, which Windows does.
-    Click-InTree 'THIRD (T:)' -Right
-    Click-Menu 'Format...'
-    Check 'Format opens Windows'' window for the drive' { $script:dialog = Find-Window 'Format*(T:)*'; $script:dialog }
-    Save-Screen '21-drive-format'
-    Send-Keys '{ESC}'
-    Check 'which closes again' { -not (Find-Window 'Format*(T:)*') }
-    Focus-App
+    foreach ($from in 'the first menu', 'all the options') {
+        Click-InTree 'THIRD (T:)' -Right
+        if ($from -eq 'all the options') { Click-Menu 'Show more options' }
+        Click-Menu 'Format...'
+        Check "Format opens Windows' window for the drive from $from" {
+            $script:dialog = Find-Window 'Format*(T:)*'
+            $script:dialog
+        }
+        Check 'in front of the app' {
+            [Native]::GetForegroundWindow() -eq [IntPtr] $script:dialog.Current.NativeWindowHandle
+        }
+        Save-Screen "21-drive-format-from-$($from -replace ' ', '-')"
+        $script:dialog.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+        Check 'which closes again' { -not (Find-Window 'Format*(T:)*') }
+        Focus-App
+    }
     Click-InTree 'THIRD (T:)'
     Check 'the drive is opened' { Find-Item 'Inside' }
     Click-InTree 'THIRD (T:)' -Right

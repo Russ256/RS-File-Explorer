@@ -584,6 +584,10 @@ fn show() -> Option<()> {
                     let (place, _) = commands.find(|(_, verb)| verb == wanted)?;
                     let command = GetMenuItemID(menu, place as i32) - FIRST;
                     SetWindowLongPtrW(window, GWLP_HWNDPARENT, app as isize);
+                    // As when the menu is shown, or a window that it opens, such as Format's, would
+                    // be behind the app's.
+                    SetForegroundWindow(window);
+                    SetForegroundWindow(app);
                     end_when_done(references, references.read_volatile(), app);
                     let mut mouse = POINT { x: 0, y: 0 };
                     GetCursorPos(&mut mouse);
