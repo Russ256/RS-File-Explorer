@@ -135,3 +135,5 @@ Click-Menu 'Create shortcuts here'
 Check 'a shortcut can be dropped beside the file' { (Get-Target $link) -eq "$folder\one.txt" }
 Undo-Last
 Check 'and undone' { -not (Find-Item 'one.txt - Shortcut') -and -not (Test-Path $link) }
+# With files on it, there would be a Paste button on the menus of the other parts.
+[System.Windows.Forms.Clipboard]::Clear()

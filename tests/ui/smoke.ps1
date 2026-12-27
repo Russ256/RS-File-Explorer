@@ -8,7 +8,7 @@ param(
     [switch] $LogShots,
     # Which of the files in the parts folder to run, separated by commas. Each starts and ends with the
     # app showing the test folder, except home, which is last, so any of them can be left out.
-    [string] $Parts = 'files,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
+    [string] $Parts = 'files,shortcuts,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -589,7 +589,7 @@ public static class Native {
     // Whether the branch of an item in the navigation pane is open.
     public static bool IsOpen(IntPtr main, string name) {
         IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
-        IntPtr item = FindRow(tree, Accessible(tree), SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
+        IntPtr item = FindBranch(tree, Accessible(tree), name);
         // TVM_GETITEMSTATE, TVIS_EXPANDED
         return item != IntPtr.Zero && ((int)SendMessageW(tree, 0x1127, item, (IntPtr)0x20) & 0x20) != 0;
     }
@@ -599,7 +599,7 @@ public static class Native {
         IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
         IAccessible all = Accessible(tree);
         List<Part> parts = new List<Part>();
-        IntPtr item = FindRow(tree, all, SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
+        IntPtr item = FindBranch(tree, all, name);
         if (item != IntPtr.Zero) item = SendMessageW(tree, 0x110A, (IntPtr)4 /* TVGN_CHILD */, item);
         for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1 /* TVGN_NEXT */, item))
             AddPart(all, (int)SendMessageW(tree, 0x112B /* TVM_MAPHTREEITEMTOACCID */, item, IntPtr.Zero), parts);
@@ -620,6 +620,16 @@ public static class Native {
     static void ShowRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
         item = FindRow(tree, all, item, name);
         if (item != IntPtr.Zero) SendMessageW(tree, 0x1114, IntPtr.Zero, item);
+    }
+
+    // An item that can have a branch: one under This PC, if there is one with this name. Windows puts
+    // folders that are used often, as the test folder is, among the Quick access links above it.
+    static IntPtr FindBranch(IntPtr tree, IAccessible all, string name) {
+        IntPtr first = SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero);
+        IntPtr drives = FindRow(tree, all, first, "This PC");
+        IntPtr found = IntPtr.Zero;
+        if (drives != IntPtr.Zero) found = FindRow(tree, all, SendMessageW(tree, 0x110A, (IntPtr)4, drives), name);
+        return found != IntPtr.Zero ? found : FindRow(tree, all, first, name);
     }
 
     static IntPtr FindRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
