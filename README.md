@@ -2,6 +2,16 @@
 
 A small, fast file explorer for Windows, written in Rust.
 
+![The Home page, with the Quick access folders, recent files and the tree of drives](assets/screenshot.png)
+
+## Download
+
+Get `rs-file-explorer.exe` from the [latest release](https://github.com/Russ256/RS-File-Explorer/releases/latest)
+and run it. It is one small file for 64-bit Windows, with nothing to install. The program isn't
+signed, so Windows may warn about it the first time: click More info and then Run anyway.
+
+## What it looks like
+
 The window is split in two:
 
 - **Left:** Home, OneDrive if you use it, and your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. If you have the Windows Subsystem for Linux (WSL), Linux is under that, as in Explorer, with your distributions inside it. All of it scrolls as one, as in Explorer. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
