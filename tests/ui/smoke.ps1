@@ -8,7 +8,7 @@ param(
     [switch] $LogShots,
     # Which of the files in the parts folder to run, separated by commas. Each starts and ends with the
     # app showing the test folder, except home, which is last, so any of them can be left out.
-    [string] $Parts = 'files,replace,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
+    [string] $Parts = 'files,shortcuts,replace,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -619,7 +619,7 @@ public static class Native {
     // Whether the branch of an item in the navigation pane is open.
     public static bool IsOpen(IntPtr main, string name) {
         IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
-        IntPtr item = FindRow(tree, Accessible(tree), SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
+        IntPtr item = FindBranch(tree, Accessible(tree), name);
         // TVM_GETITEMSTATE, TVIS_EXPANDED
         return item != IntPtr.Zero && ((int)SendMessageW(tree, 0x1127, item, (IntPtr)0x20) & 0x20) != 0;
     }
@@ -631,8 +631,7 @@ public static class Native {
         IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
         IAccessible all = Accessible(tree);
         List<Part> parts = new List<Part>();
-        IntPtr item = FindRow(tree, all, SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), "This PC");
-        item = FindRow(tree, all, item, name);
+        IntPtr item = FindBranch(tree, all, name);
         if (item != IntPtr.Zero) item = SendMessageW(tree, 0x110A, (IntPtr)4 /* TVGN_CHILD */, item);
         for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1 /* TVGN_NEXT */, item))
             AddPart(all, (int)SendMessageW(tree, 0x112B /* TVM_MAPHTREEITEMTOACCID */, item, IntPtr.Zero), parts);
@@ -653,6 +652,16 @@ public static class Native {
     static void ShowRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
         item = FindRow(tree, all, item, name);
         if (item != IntPtr.Zero) SendMessageW(tree, 0x1114, IntPtr.Zero, item);
+    }
+
+    // An item that can have a branch: one under This PC, if there is one with this name. Windows puts
+    // folders that are used often, as the test folder is, among the Quick access links above it.
+    static IntPtr FindBranch(IntPtr tree, IAccessible all, string name) {
+        IntPtr first = SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero);
+        IntPtr drives = FindRow(tree, all, first, "This PC");
+        IntPtr found = IntPtr.Zero;
+        if (drives != IntPtr.Zero) found = FindRow(tree, all, SendMessageW(tree, 0x110A, (IntPtr)4, drives), name);
+        return found != IntPtr.Zero ? found : FindRow(tree, all, first, name);
     }
 
     static IntPtr FindRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
@@ -928,26 +937,39 @@ function Wait-Search {
     }
 }
 
-# Drags one item in the list onto another, with the rest of what is selected.
-function Drag-Item([string] $name, [string] $onto, [switch] $InTree) {
+# Drags one item in the list onto another, or with $InTree onto one in the navigation pane, with the
+# rest of what is selected. $keys are held when it is dropped, such as 0x12 for Alt.
+function Drag-Item([string] $name, [string] $onto, [string] $shot = '13-dragging', [switch] $InTree, [switch] $Right, [byte[]] $keys = @()) {
     if ($InTree) {
         [Native]::ShowRow($app.MainWindowHandle, $onto)
         Wait-Quiet
     }
-    $from, $to = (Find-Item $name), $(if ($InTree) { Find-InTree $onto } else { Find-Item $onto })
+    $to = if ($InTree) { Find-InTree $onto } else { Find-Item $onto }
+    Drag-ItemTo $name ($to.Left + 40) ($to.Top + $to.Height / 2) $shot -Right:$Right -keys $keys
+}
+
+function Drag-ItemTo([string] $name, [int] $toX, [int] $toY, [string] $shot, [switch] $Right, [byte[]] $keys = @()) {
+    $from = Find-Item $name
     $x, $y = ($from.Left + 40), ($from.Top + $from.Height / 2)
-    $dx, $dy = ($to.Left + 40 - $x), ($to.Top + $to.Height / 2 - $y)
+    $dx, $dy = ($toX - $x), ($toY - $y)
+    $down, $up = if ($Right) { 8, 16 } else { 2, 4 }
     [Native]::SetCursorPos($x, $y) | Out-Null
     Start-Sleep -Milliseconds 100
     Avoid-DoubleClick $x $y
-    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-    foreach ($step in 1..10) {
-        Start-Sleep -Milliseconds 50
-        [Native]::SetCursorPos($x + $dx * $step / 10, $y + $dy * $step / 10) | Out-Null
+    [Native]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+    try {
+        foreach ($step in 1..10) {
+            Start-Sleep -Milliseconds 50
+            [Native]::SetCursorPos($x + $dx * $step / 10, $y + $dy * $step / 10) | Out-Null
+        }
+        foreach ($key in $keys) { [Native]::keybd_event($key, 0, 0, [UIntPtr]::Zero) }
+        Start-Sleep -Milliseconds 300
+        Save-Screen $shot
+    } finally {
+        [Native]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 100
+        foreach ($key in $keys) { [Native]::keybd_event($key, 0, 2, [UIntPtr]::Zero) }
     }
-    Start-Sleep -Milliseconds 300
-    Save-Screen '13-dragging-results'
-    [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     Wait-Quiet
 }
 

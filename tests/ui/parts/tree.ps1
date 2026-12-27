@@ -77,6 +77,8 @@ Check 'and so is the name it gets there' { (Get-Branch $leaf) -contains 'Far' -a
 $explorer.Quit()
 Focus-App
 $shell.NameSpace($folder).ParseName('Far').Name = 'Farther'
+$places = @([Native]::TreeRows($app.MainWindowHandle) | Where-Object Name -eq $leaf).Count
+Write-Host "      the test folder is in the navigation pane $places times"
 Check 'and its new name' { (Get-Branch $leaf) -contains 'Farther' -and (Get-Branch $leaf) -notcontains 'Far' }
 Check 'the folder shown stays the same' { $app.Refresh(); $app.MainWindowTitle -like '*Second*' }
 # As a command prompt makes them, which tells nobody.
