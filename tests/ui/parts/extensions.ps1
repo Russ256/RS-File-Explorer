@@ -85,6 +85,19 @@ try {
     }
     Write-Host "      $([Native]::MenuItems().Name -join ', ')"
     Save-Screen '17-menu-order'
+    Check 'Open in Terminal has the icon of the program, not an outline' {
+        $item = Find-MenuItem 'Open in Terminal'
+        $picture = New-Object System.Drawing.Bitmap 16, 16
+        $canvas = [System.Drawing.Graphics]::FromImage($picture)
+        $canvas.CopyFromScreen($item.Left + 8, $item.Top + $item.Height / 2 - 8, 0, 0, $picture.Size)
+        $dark = 0
+        foreach ($at in 0..255) {
+            if ($picture.GetPixel($at % 16, [Math]::Floor($at / 16)).GetBrightness() -lt 0.6) { $dark++ }
+        }
+        $script:darkPart = $dark
+        $dark -gt 110
+    }
+    Write-Host "      $($script:darkPart) of 256 dots are dark"
     Click-Menu 'Test Extension'
     Check 'several commands are on a submenu with the name of the app' { Find-MenuItem 'Test submenu' }
     Click-Menu 'Test submenu'

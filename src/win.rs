@@ -692,6 +692,10 @@ struct App {
     /// When that list was last closed.
     filter_closed: Cell<Option<Instant>>,
     kinds: RefCell<Vec<Kind>>,
+    /// The size and program that `terminal_icon` is for.
+    terminal_icon_for: RefCell<(i32, String)>,
+    /// What `App::terminal_icon` found last.
+    terminal_icon: RefCell<Option<Vec<u32>>>,
     kind_by_ext: RefCell<HashMap<String, u32>>,
     /// Icons of items that have their own (see `App::own_icon`) in the folder being
     /// shown, by name, looked up as their rows are first drawn.
@@ -7300,6 +7304,30 @@ impl App {
         };
     }
 
+    /// The icon of what "Open in Terminal" starts, as on Explorer's menu. It is only looked up
+    /// again after a change of size or program.
+    fn terminal_icon(&self) -> Option<Vec<u32>> {
+        let (program, is_terminal) = terminal_program();
+        let wanted = (self.icon_size(), program);
+        if *self.terminal_icon_for.borrow() == wanted {
+            return self.terminal_icon.borrow().clone();
+        }
+        // An app execution alias has no icon of its own.
+        let names = if is_terminal {
+            TERMINAL_APPS.map(str::to_owned).to_vec()
+        } else {
+            vec![wanted.1.clone()]
+        };
+        let pixels = open_with::opener_icon(&names, wanted.0).and_then(|icon| {
+            let pixels = self.menu_pixels(icon);
+            unsafe { DeleteObject(icon) };
+            pixels
+        });
+        *self.terminal_icon_for.borrow_mut() = wanted;
+        *self.terminal_icon.borrow_mut() = pixels.clone();
+        pixels
+    }
+
     /// "Open in Terminal": starts Windows Terminal in the folder or drive or, on a computer
     /// without it, Windows PowerShell.
     ///
@@ -7310,14 +7338,8 @@ impl App {
         let Some(folder) = self.folder_of(target) else {
             return;
         };
-        let terminal = expand_environment("%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe");
-        // It is an app execution alias, a kind of link that `Path::exists` can't follow.
-        let (program, arg) = if std::fs::symlink_metadata(&terminal).is_ok() {
-            (terminal, w!("-d ."))
-        } else {
-            let powershell = "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-            (expand_environment(powershell), null())
-        };
+        let (program, is_terminal) = terminal_program();
+        let arg = if is_terminal { w!("-d .") } else { null() };
         let program = wide(&program);
         let folder = wide_path(&folder);
         unsafe {
@@ -8239,6 +8261,7 @@ impl App {
         let new_menu = self.new_menu_for(target);
         *self.new_menu.borrow_mut() = new_menu.clone();
         let open_icon = self.open_icon(target, open_with.as_deref());
+        let terminal_icon = is_folder.then(|| self.terminal_icon()).flatten();
         let can_run_as_admin = self.can_run_as_admin(target, open_with.as_deref());
         let glyph = MenuPicture::Glyph;
         let mut menu_icons = MenuIcons::new(self.icon_size());
@@ -8365,6 +8388,10 @@ impl App {
                 if is_folder {
                     let text = w!("Open in T&erminal");
                     menu_icons.append(menu, MENU_TERMINAL, text, glyph(w!("\u{E756}")), true);
+                    if let Some(pixels) = &terminal_icon {
+                        let position = GetMenuItemCount(menu) - 1;
+                        menu_icons.set(menu, position as u32, pixels);
+                    }
                 }
             };
             match &extensions {
@@ -10278,6 +10305,24 @@ fn build_crumbs(path: &Path) -> Vec<Crumb> {
     crumbs
 }
 
+/// Windows Terminal, and its preview, as the shell names them.
+const TERMINAL_APPS: [&str; 2] = [
+    "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+    "shell:AppsFolder\\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe!App",
+];
+
+/// The program for "Open in Terminal", and whether it is Windows Terminal. A computer without
+/// that has Windows PowerShell.
+fn terminal_program() -> (String, bool) {
+    let terminal = expand_environment("%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe");
+    // It is an app execution alias, a kind of link that `Path::exists` can't follow.
+    if std::fs::symlink_metadata(&terminal).is_ok() {
+        return (terminal, true);
+    }
+    let powershell = "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    (expand_environment(powershell), false)
+}
+
 /// Expands environment variables in typed text, e.g. %USERPROFILE%\Documents.
 fn expand_environment(text: &str) -> String {
     let source = wide(text);
@@ -11524,6 +11569,8 @@ pub fn run() {
             filter_choices: RefCell::new(Vec::new()),
             filter_closed: Cell::new(None),
             kinds: RefCell::new(Vec::new()),
+            terminal_icon_for: RefCell::new((0, String::new())),
+            terminal_icon: RefCell::new(None),
             kind_by_ext: RefCell::new(HashMap::new()),
             file_icons: RefCell::new(HashMap::new()),
             sort: Cell::new((Column::Name, true)),
