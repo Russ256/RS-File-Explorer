@@ -153,12 +153,12 @@ try {
             $script:dialog = Find-Window 'Format*(T:)*'
             $script:dialog
         }
-        Check 'in front of the app' {
+        Check "in front of the app, from $from" {
             [Native]::GetForegroundWindow() -eq [IntPtr] $script:dialog.Current.NativeWindowHandle
         }
         Save-Screen "21-drive-format-from-$($from -replace ' ', '-')"
         $script:dialog.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
-        Check 'which closes again' { -not (Find-Window 'Format*(T:)*') }
+        Check "which closes again, from $from" { -not (Find-Window 'Format*(T:)*') }
         Focus-App
     }
     Click-InTree 'THIRD (T:)'

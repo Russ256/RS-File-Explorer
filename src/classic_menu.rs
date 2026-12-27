@@ -584,10 +584,6 @@ fn show() -> Option<()> {
                     let (place, _) = commands.find(|(_, verb)| verb == wanted)?;
                     let command = GetMenuItemID(menu, place as i32) - FIRST;
                     SetWindowLongPtrW(window, GWLP_HWNDPARENT, app as isize);
-                    // As when the menu is shown, or a window that it opens, such as Format's, would
-                    // be behind the app's.
-                    SetForegroundWindow(window);
-                    SetForegroundWindow(app);
                     end_when_done(references, references.read_volatile(), app);
                     let mut mouse = POINT { x: 0, y: 0 };
                     GetCursorPos(&mut mouse);
@@ -1069,22 +1065,31 @@ unsafe fn verb(menu: &Com, command: u32) -> String {
 /// `references` counts what holds on to the process, and `before` is how many did already. `app`
 /// is the app's window, if it is known. While an extension is at work, the process isn't ended
 /// before the app is.
+///
+/// It also brings the window that opens to the front, if the app is still there: Format's would
+/// stay behind it.
 unsafe fn end_when_done(references: *const i32, before: i32, app: HWND) {
     let (references, app) = (references as usize, app as usize);
     std::thread::spawn(move || {
         let mut last_used = Instant::now();
         let mut last_held = last_used;
+        let mut had_window = false;
         while !fs_model::menu_process_is_done(last_used.elapsed(), last_held.elapsed()) {
             std::thread::sleep(Duration::from_millis(250));
             unsafe {
-                let mut has_window = false;
-                EnumWindows(Some(find_own), &raw mut has_window as LPARAM);
+                let mut own: HWND = null_mut();
+                EnumWindows(Some(find_own), &raw mut own as LPARAM);
+                let has_window = !own.is_null();
                 let mut copied_by = 0;
                 let clipboard = GetClipboardOwner();
                 if !clipboard.is_null() {
                     GetWindowThreadProcessId(clipboard, &mut copied_by);
                 }
                 let app = app as HWND;
+                if has_window && !had_window && GetForegroundWindow() == app {
+                    SetForegroundWindow(own);
+                }
+                had_window = has_window;
                 let is_at_work =
                     !HAS_RETURNED.load(Ordering::Relaxed) && (app.is_null() || IsWindow(app) != 0);
                 if has_window || copied_by == GetCurrentProcessId() || is_at_work {
@@ -1126,7 +1131,7 @@ unsafe extern "system" fn find_own(window: HWND, found: LPARAM) -> BOOL {
         if process != GetCurrentProcessId() || IsWindowVisible(window) == 0 {
             return TRUE;
         }
-        *(found as *mut bool) = true;
+        *(found as *mut HWND) = window;
         FALSE
     }
 }
