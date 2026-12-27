@@ -98,6 +98,9 @@ const TIMER_COLUMNS_RESIZED: usize = 4;
 /// Shows the Quick access links that were read. Handled in the message loop, like the folder
 /// and options timers.
 const TIMER_QUICK_LINKS: usize = 5;
+/// How long the window waits for what is on the Home page before it opens without it. It usually
+/// takes a few tenths of a second, but a recent file can be on a network that doesn't answer.
+const LONGEST_OPENING: Duration = Duration::from_secs(2);
 /// Reads the Quick access links again, once they have stopped changing.
 const TIMER_QUICK_CHANGED: usize = 6;
 /// Runs during a search, to show what it has found.
@@ -614,6 +617,9 @@ struct App {
     files_stale: Cell<bool>,
     /// Whether Windows has favourites.
     has_favourites: bool,
+    /// Whether the window isn't on the screen yet. The first reading of the lists for the Home
+    /// page is then still under way.
+    opening: Cell<bool>,
     /// Which of them the Home page has under Quick access: the favourites, or the recent files.
     /// Ask `shows_favourites`, as there may be no choice.
     favourites_picked: Cell<bool>,
@@ -3639,7 +3645,7 @@ impl App {
         self.set_crumbs();
         self.update_title();
         self.select_quick_link();
-        if home {
+        if home && !self.opening.get() {
             // What is shown now may be out of date.
             self.read_quick_links();
         }
@@ -11053,6 +11059,10 @@ pub fn run() {
             null(),
         );
 
+        let options = Options::load();
+        // What takes longest, so it goes on while the rest of the window is made.
+        quick::start_reading(main, WM_QUICK_READ, options.privacy);
+
         // Sized for the monitor Windows put it on, but no larger than fits there.
         let scale = GetDpiForWindow(main) as f32 / 96.0;
         let mut monitor: MONITORINFO = std::mem::zeroed();
@@ -11184,7 +11194,6 @@ pub fn run() {
             FILE_ATTRIBUTE_DIRECTORY,
             SHGFI_USEFILEATTRIBUTES | SHGFI_OPENICON,
         );
-        let options = Options::load();
         let columns = options.columns.for_page(false, false);
         for (index, column) in columns.by_index().enumerate() {
             let width = options.widths.pixels(column, scale);
@@ -11229,12 +11238,13 @@ pub fn run() {
             files_read: Cell::new(false),
             files_stale: Cell::new(false),
             has_favourites: quick::has_favourites(),
+            opening: Cell::new(true),
             favourites_picked: Cell::new(false),
             home_hover: Cell::new(None),
             home_closed: Cell::new([false; 2]),
             options_open: Cell::new(false),
             folder_view: Cell::new(View::Details),
-            quick_watch: Cell::new(0),
+            quick_watch: Cell::new(quick::watch(main, WM_QUICK_CHANGED)),
             scale: Cell::new(scale),
             split_x: Cell::new(options::load_splitter(scale)),
             dragging: Cell::new(false),
@@ -11344,18 +11354,26 @@ pub fn run() {
         let folder = (arg.as_ref()).filter(|path| path.is_dir() || fs_model::is_linux_root(path));
         let asked = |place: &str| arg.as_ref().is_some_and(|arg| arg.as_os_str() == place);
         let this_pc = asked(fs_model::THIS_PC);
+        let app = |act: &dyn Fn(&App)| APP.with(|cell| cell.get().map(act));
         if asked(fs_model::HOME) || folder.is_none() && !this_pc && options.start_at_home {
             start_at(Path::new(fs_model::HOME));
+            // Show the page when there is something on it, not blank first.
+            quick::wait(LONGEST_OPENING);
+            app(&App::show_quick_links);
         }
 
         ShowWindow(main, SW_SHOWDEFAULT);
+        app(&|app| app.opening.set(false));
         // Which passes it on to the pane that shows where we are.
         SetFocus(main);
+        // Everything at once, and before what follows.
+        RedrawWindow(main, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
         if let Some(folder) = folder {
             start_at(folder);
         }
 
-        APP.with(|cell| cell.get().map(App::update_quick_access));
+        // What was read and wasn't waited for. If there is nothing yet, `WM_QUICK_READ` comes later.
+        app(&App::show_quick_links);
         options::watch_explorer(main);
 
         let mut msg: MSG = std::mem::zeroed();

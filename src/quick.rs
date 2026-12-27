@@ -12,7 +12,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
@@ -411,6 +412,8 @@ pub struct HomeFiles {
 pub struct Found {
     pub links: Option<Vec<QuickLink>>,
     pub files: Option<HomeFiles>,
+    /// Whether nothing more is coming, as the lists couldn't be read.
+    failed: bool,
 }
 
 /// How many readings have been started, and what the last of them found.
@@ -419,8 +422,12 @@ static READING: Mutex<(u32, Found)> = Mutex::new((
     Found {
         links: None,
         files: None,
+        failed: false,
     },
 ));
+
+/// Told each time something is put in `READING`.
+static FOUND: Condvar = Condvar::new();
 
 /// Held by the thread that is changing the taskbar's list.
 static UPDATING_JUMP_LIST: Mutex<()> = Mutex::new(());
@@ -440,7 +447,17 @@ pub fn start_reading(window: HWND, message: u32, privacy: Privacy) {
     std::thread::spawn(move || {
         // For the icons.
         unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+        // If another reading was started since, this one may be out of date.
+        let give = |put: &dyn Fn(&mut Found)| {
+            let mut reading = READING.lock().unwrap();
+            if reading.0 == number {
+                put(&mut reading.1);
+                FOUND.notify_all();
+                unsafe { PostMessageW(window as HWND, message, 0, 0) };
+            }
+        };
         let Some((process, mut input, lists)) = read_in_process() else {
+            give(&|found| found.failed = true);
             unsafe { CoUninitialize() };
             return;
         };
@@ -453,14 +470,6 @@ pub fn start_reading(window: HWND, message: u32, privacy: Privacy) {
         if !privacy.recent {
             recent.clear();
         }
-        // If another reading was started since, this one may be out of date.
-        let give = |put: &dyn Fn(&mut Found)| {
-            let mut reading = READING.lock().unwrap();
-            if reading.0 == number {
-                put(&mut reading.1);
-                unsafe { PostMessageW(window as HWND, message, 0, 0) };
-            }
-        };
         give(&|found| found.links = Some(links.clone()));
         // Those on a network can take long, and so can looking at the folders on the disk. The
         // shell has no dates for these.
@@ -509,6 +518,13 @@ pub fn keep_dates(links: &mut [QuickLink], old: &[QuickLink]) -> bool {
         same &= old.get(index).map(as_now).as_ref() == Some(link);
     }
     same
+}
+
+/// Waits until the reading that was started has everything, or for this long.
+pub fn wait(longest: Duration) {
+    let reading = READING.lock().unwrap();
+    let missing = |reading: &mut (u32, Found)| reading.1.files.is_none() && !reading.1.failed;
+    drop(FOUND.wait_timeout_while(reading, longest, missing));
 }
 
 pub fn take() -> Found {
