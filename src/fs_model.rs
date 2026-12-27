@@ -2134,14 +2134,29 @@ pub fn pin_choice(
     })
 }
 
-/// Whether a path is of the file Windows keeps the pinned folders in, or the one it keeps the
-/// recent files and the favourites in. Their names are hashes, the same on every computer. The
-/// path may be followed by nulls.
-pub fn is_quick_access_file(path: &str) -> bool {
+/// What changed in Windows' own lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum QuickChange {
+    /// The recent files or the favourites, which are in one file. Every file opened in any program
+    /// changes it.
+    Files,
+    /// The pinned folders and those used often, or possibly any of the lists.
+    Folders,
+}
+
+/// Which list a path is of the file of, if it is one that Windows keeps them in. Their names are
+/// hashes, the same on every computer. The path may be followed by nulls.
+pub fn quick_access_file(path: &str) -> Option<QuickChange> {
     let path = path.split('\0').next().unwrap_or_default();
     let name = path.rsplit('\\').next().unwrap_or_default();
-    name.eq_ignore_ascii_case("f01b4d95cf55d32a.automaticDestinations-ms")
-        || name.eq_ignore_ascii_case("5f7b5f1e01b83767.automaticDestinations-ms")
+    let is = |file: &str| name.eq_ignore_ascii_case(file);
+    if is("f01b4d95cf55d32a.automaticDestinations-ms") {
+        Some(QuickChange::Folders)
+    } else if is("5f7b5f1e01b83767.automaticDestinations-ms") {
+        Some(QuickChange::Files)
+    } else {
+        None
+    }
 }
 
 /// How many rows it takes to lay out `count` tiles in a space, at least one to a row.
@@ -2628,16 +2643,17 @@ mod tests {
     }
 
     #[test]
-    fn the_quick_access_file_is_known_by_name() {
+    fn the_quick_access_files_are_known_by_name() {
         let folder = "C:\\Users\\me\\AppData\\Roaming\\Microsoft\\Windows\\Recent";
         let ours = "F01B4D95CF55D32A.automaticDestinations-ms";
-        assert!(is_quick_access_file(&format!("{folder}\\{ours}")));
-        assert!(is_quick_access_file(&format!("{folder}\\{ours}\0\0")));
+        let folders = Some(QuickChange::Folders);
+        assert_eq!(quick_access_file(&format!("{folder}\\{ours}")), folders);
+        assert_eq!(quick_access_file(&format!("{folder}\\{ours}\0\0")), folders);
         let recent = format!("{folder}\\5f7b5f1e01b83767.automaticDestinations-ms");
-        assert!(is_quick_access_file(&recent));
+        assert_eq!(quick_access_file(&recent), Some(QuickChange::Files));
         let other = format!("{folder}\\9b9cdc69c1c24e2b.automaticDestinations-ms");
-        assert!(!is_quick_access_file(&other));
-        assert!(!is_quick_access_file(""));
+        assert_eq!(quick_access_file(&other), None);
+        assert_eq!(quick_access_file(""), None);
     }
 
     #[test]

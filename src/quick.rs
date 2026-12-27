@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR, w};
 
 use crate::com::{Com, create, get, get_text, method, wide_path};
-use crate::fs_model::{self, Entry, HiddenItems};
+use crate::fs_model::{self, Entry, HiddenItems, QuickChange};
 use crate::jump_list;
 use crate::options::Privacy;
 use crate::recycle;
@@ -630,29 +630,34 @@ pub fn clear_history() {
     }
 }
 
-/// Whether the message sent for `watch` is about Quick access, the recent files or the
-/// favourites. The same folder holds the lists of every other program, which change much more
+/// Which of the lists the message sent for `watch` is about, if any. The same folder holds the lists of every other program, which change much more
 /// often.
-pub fn is_change(wparam: WPARAM, lparam: LPARAM) -> bool {
+pub fn change(wparam: WPARAM, lparam: LPARAM) -> Option<QuickChange> {
     unsafe {
         let mut pidls: *mut *mut ITEMIDLIST = null_mut();
         let mut event = 0;
         let lock =
             SHChangeNotification_Lock(wparam as HANDLE, lparam as u32, &mut pidls, &mut event);
         if lock.is_null() {
-            return false;
+            return None;
         }
         // The file, and for a rename its new name. An update of the whole folder names no
         // file, and could be about any.
-        let ours = !pidls.is_null()
-            && (event as u32 == SHCNE_UPDATEDIR
-                || [*pidls, *pidls.add(1)].into_iter().any(|pidl| {
-                    let mut path = [0u16; MAX_PATH as usize];
-                    !pidl.is_null()
-                        && SHGetPathFromIDListW(pidl, path.as_mut_ptr()) != 0
-                        && fs_model::is_quick_access_file(&String::from_utf16_lossy(&path))
-                }));
+        let list_of = |pidl: *const ITEMIDLIST| {
+            let mut path = [0u16; MAX_PATH as usize];
+            if pidl.is_null() || SHGetPathFromIDListW(pidl, path.as_mut_ptr()) == 0 {
+                return None;
+            }
+            fs_model::quick_access_file(&String::from_utf16_lossy(&path))
+        };
+        let changed = if pidls.is_null() {
+            None
+        } else if event as u32 == SHCNE_UPDATEDIR {
+            Some(QuickChange::Folders)
+        } else {
+            list_of(*pidls).max(list_of(*pidls.add(1)))
+        };
         SHChangeNotification_Unlock(lock);
-        ours
+        changed
     }
 }

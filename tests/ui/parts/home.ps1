@@ -125,6 +125,23 @@ Check 'a folder can be pinned but not be a favourite' {
     (Find-MenuItem 'Pin to Quick access') -and -not (Find-MenuItem 'Add to Favourites')
 }
 Send-Keys '{ESC}'
+# Changed by another program while that is in front, and with no Home page here to update.
+$other = Start-Process $Exe -PassThru
+Check 'another window is in front' {
+    $other.Refresh()
+    $other.MainWindowHandle -ne 0 -and [Native]::GetForegroundWindow() -eq $other.MainWindowHandle
+}
+[Native]::ToggleFavourite("$folder\one.txt") | Out-Null
+Check 'Windows took the favourite off' { -not (Get-WindowsFavourites) }
+# Until the app has heard of it.
+Start-Sleep 1
+$other | Stop-Process
+Focus-App
+Start-Sleep 1
+Click-Item 'one.txt' -Right
+Check 'the menu knows that when the app is used again' { Find-MenuItem 'Add to Favourites' }
+Click-Menu 'Add to Favourites'
+Check 'and can make it one again' { "$(Get-WindowsFavourites)" -eq 'one.txt' }
 Click-Item 'picture.png'
 Click-Button 'See more'
 Click-Menu 'Add to Favourites'

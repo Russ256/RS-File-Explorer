@@ -268,6 +268,38 @@ public static class Native {
     static extern void SHAddToRecentDocs(uint kind, string path);
     public static void AddRecent(string path) { SHAddToRecentDocs(3, path); }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct SHELLEXECUTEINFO {
+        public int Size;
+        public uint Mask;
+        public IntPtr Window;
+        public string Verb, File, Parameters, Directory;
+        public int Show;
+        public IntPtr Instance, List;
+        public string Class;
+        public IntPtr ClassKey;
+        public uint HotKey;
+        public IntPtr Icon, Process;
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern bool ShellExecuteExW(ref SHELLEXECUTEINFO info);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern IntPtr ILCreateFromPathW(string path);
+    [DllImport("shell32.dll")] static extern void ILFree(IntPtr list);
+
+    // File Explorer's own command, which makes a file a favourite or takes it off.
+    public static bool ToggleFavourite(string path) {
+        SHELLEXECUTEINFO info = new SHELLEXECUTEINFO();
+        info.Size = Marshal.SizeOf(info);
+        info.Mask = 0x4 | 0x1 | 0x100 | 0x400; // SEE_MASK_IDLIST, _CLASSNAME, _NOASYNC and _FLAG_NO_UI
+        info.Verb = "pintohomefile";
+        info.Class = "*";
+        info.List = ILCreateFromPathW(path);
+        // Without an item it would change something else.
+        if (info.List == IntPtr.Zero) return false;
+        info.Show = 1;
+        bool done = ShellExecuteExW(ref info);
+        ILFree(info.List);
+        return done;
+    }
+
     // The rows of the navigation pane: Home, the clouds, Quick access, This PC and Linux.
     public static Part[] TreeRows(IntPtr main) {
         List<Part> parts = new List<Part>();

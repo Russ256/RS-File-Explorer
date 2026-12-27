@@ -56,7 +56,8 @@ use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
     self, CloudStatus, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group,
-    GroupColumns, GroupRun, Grouping, History, PinChoice, SEARCH_FILTERS, View, Widths,
+    GroupColumns, GroupRun, Grouping, History, PinChoice, QuickChange, SEARCH_FILTERS, View,
+    Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -605,6 +606,9 @@ struct App {
     favourites: RefCell<Vec<Entry>>,
     /// Whether both have been read yet.
     files_read: Cell<bool>,
+    /// Whether they may have changed since, while nothing here showed them (see
+    /// `WM_QUICK_CHANGED`).
+    files_stale: Cell<bool>,
     /// Whether Windows has favourites.
     has_favourites: bool,
     /// Which of them the Home page has under Quick access: the favourites, or the recent files.
@@ -4148,6 +4152,7 @@ impl App {
     /// Starts reading the links again. `show_quick_links` follows.
     fn read_quick_links(&self) {
         unsafe { KillTimer(self.main, TIMER_QUICK_CHANGED) };
+        self.files_stale.set(false);
         quick::start_reading(self.main, WM_QUICK_READ, self.options.get().privacy);
     }
 
@@ -9369,7 +9374,14 @@ impl App {
             WM_TIMER if wparam == TIMER_CLOUD_CHANGED => self.check_cloud_folder(),
             // Back from another app, which may have saved a file. That doesn't change its folder,
             // so `check_cloud_folder` can't tell.
-            WM_ACTIVATEAPP if wparam != 0 && self.in_cloud.get() => self.folder_event(true),
+            WM_ACTIVATEAPP if wparam != 0 => {
+                if self.in_cloud.get() {
+                    self.folder_event(true);
+                }
+                if self.files_stale.get() {
+                    self.read_quick_links();
+                }
+            }
             WM_TIMER if wparam == TIMER_TREE_STATES => {
                 if unsafe { IsIconic(hwnd) } == 0 {
                     self.refresh_statuses();
@@ -9401,8 +9413,15 @@ impl App {
             }
             // One change to the list comes as several, so wait for the last.
             WM_QUICK_CHANGED => {
-                if quick::is_change(wparam, lparam) {
-                    unsafe { SetTimer(hwnd, TIMER_QUICK_CHANGED, FOLDER_CHANGED_DELAY, None) };
+                // Away from Home only the menus need the favourites, so while another program is
+                // used, don't read them each time that opens a file, but once on coming back.
+                let in_use = self.at_home() || !unsafe { GetActiveWindow() }.is_null();
+                match quick::change(wparam, lparam) {
+                    Some(QuickChange::Files) if !in_use => self.files_stale.set(true),
+                    Some(_) => unsafe {
+                        SetTimer(hwnd, TIMER_QUICK_CHANGED, FOLDER_CHANGED_DELAY, None);
+                    },
+                    None => {}
                 }
             }
             WM_FILTER_OPEN => self.open_filter(wparam as i32),
@@ -11189,6 +11208,7 @@ pub fn run() {
             recent: RefCell::new(Vec::new()),
             favourites: RefCell::new(Vec::new()),
             files_read: Cell::new(false),
+            files_stale: Cell::new(false),
             has_favourites: quick::has_favourites(),
             favourites_picked: Cell::new(false),
             home_hover: Cell::new(None),
