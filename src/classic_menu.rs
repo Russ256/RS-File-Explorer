@@ -7,8 +7,8 @@
 //! as soon as that closes, what was picked. What the app has too, such as Rename, is left to the
 //! app, and the process runs the rest, for as long as that takes.
 //!
-//! Some of Windows' commands are on the app's own menu too, but are part of extensions or load as
-//! much. Such a process does those as well (`Errand`), without a menu.
+//! Compress to is on the app's own menu, but loads as much. Such a process does that as well
+//! (`Errand`), without a menu.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -88,10 +88,9 @@ pub struct Request {
     pub app_can: ShellCommands,
 }
 
-/// What Windows' first menu has too, but this process does without showing a menu.
+/// Compress to, which this process does without showing a menu.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Errand {
-    PinToStart,
     CompressToZip,
     CompressTo7z,
     CompressToTar,
@@ -100,8 +99,7 @@ pub enum Errand {
 }
 
 /// Each with what the process is told to do it.
-const ERRANDS: [(Errand, &str); 5] = [
-    (Errand::PinToStart, "pin"),
+const ERRANDS: [(Errand, &str); 4] = [
     (Errand::CompressToZip, "zip"),
     (Errand::CompressTo7z, "7z"),
     (Errand::CompressToTar, "tar"),
@@ -116,7 +114,6 @@ const CLSID_COMPRESS_TAR: GUID = GUID::from_u128(0x3da1a190_b430_49f5_86bf_765d2
 const CLSID_COMPRESS_MORE: GUID = GUID::from_u128(0x812ee37b_5065_4c14_b0d1_a2266454b0c1);
 /// Makes a ZIP file of what is dropped on it, as Send to does.
 const CLSID_ZIP_TARGET: GUID = GUID::from_u128(0x888dca60_fc0a_11cf_8f0f_00c04fd7d062);
-const PIN_VERB: &str = "PinToStartScreen";
 
 /// An archive that is made this soon is named next. Later, the user may be doing something else.
 const SOON: Duration = Duration::from_secs(3);
@@ -438,17 +435,6 @@ fn run_errand(errand: Errand, paths: &[PathBuf]) -> Option<()> {
         let before = references.read_volatile();
         let is_held = || references.read_volatile() > before;
         let (class, extension) = match errand {
-            Errand::PinToStart => {
-                let (menu, items) = make_menu(null_mut(), paths, false, CMF_NORMAL)?;
-                let pin = verbs(&menu, items).find(|(_, v)| v.eq_ignore_ascii_case(PIN_VERB))?;
-                let mut info: CMINVOKECOMMANDINFOEX = std::mem::zeroed();
-                info.cbSize = size_of::<CMINVOKECOMMANDINFOEX>() as u32;
-                info.lpVerb = (GetMenuItemID(items, pin.0 as i32) - FIRST) as usize as *const u8;
-                info.nShow = SW_SHOWNORMAL;
-                invoke(&menu, &info);
-                finish(is_held);
-                return Some(());
-            }
             Errand::CompressToZip => (CLSID_ZIP_TARGET, "zip"),
             Errand::CompressTo7z => (CLSID_COMPRESS_7Z, "7z"),
             Errand::CompressToTar => (CLSID_COMPRESS_TAR, "tar"),

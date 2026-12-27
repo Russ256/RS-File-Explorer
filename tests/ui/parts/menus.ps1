@@ -43,7 +43,7 @@ Click-At $x $y -Right
 Check-MenuSpacing 'the column headings'
 Send-Keys '{ESC}'
 
-# Compress to and Pin to Start, which Windows does in a process of its own.
+# Compress to, which Windows does in a process of its own.
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Click-Item 'Alpha' -Right
 Click-Menu 'Compress to...'
@@ -72,27 +72,6 @@ foreach ($kind in 'TAR', '7z') {
     Remove-Item "$folder\$archive"
     Check "the $kind file is gone" { -not (Find-Item $archive) }
 }
-Click-Item 'one.txt' -Right
-Check 'a text file has no Pin to Start' {
-    (Find-MenuItem 'Compress to...') -and -not (Find-MenuItem 'Pin to Start')
-}
-Send-Keys '{ESC}'
-Click-Item 'Alpha' -Right
-Click-Menu 'Pin to Start'
-# Windows' own menu tells whether it is pinned.
-$unpin = $false
-foreach ($try in 1..3) {
-    Start-Sleep 1
-    Click-Item 'Alpha' -Right
-    Click-Menu 'Show more options'
-    Wait-For { Find-MenuItem 'Copy as path' } | Out-Null
-    $unpin = [bool](Find-MenuItem 'Unpin from Start')
-    if ($unpin) { break }
-    Send-Keys '{ESC}'
-}
-Check 'Pin to Start pins a folder' { $unpin }
-if ($unpin) { Click-Menu 'Unpin from Start' }
-Focus-App
 
 # Size to fit. The columns are Name, Date modified, Type and Size.
 function Get-Widths { 0..3 | ForEach-Object { [Native]::ColumnWidth($app.MainWindowHandle, $_) } }

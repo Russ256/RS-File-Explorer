@@ -300,11 +300,10 @@ const MENU_RUN_AS_ADMIN: i32 = 14;
 const MENU_ALWAYS_KEEP: i32 = 15;
 const MENU_FREE_UP: i32 = 16;
 const MENU_MORE: i32 = 18;
-const MENU_PIN_TO_START: i32 = 19;
-const MENU_ZIP: i32 = 20;
-const MENU_7Z: i32 = 21;
-const MENU_TAR: i32 = 22;
-const MENU_COMPRESS_MORE: i32 = 23;
+const MENU_ZIP: i32 = 19;
+const MENU_7Z: i32 = 20;
+const MENU_TAR: i32 = 21;
+const MENU_COMPRESS_MORE: i32 = 22;
 /// The row of buttons, which gives the command of the one picked instead.
 const MENU_ROW: i32 = 17;
 /// The space above and below the icons of menus, which sets their items apart.
@@ -8286,10 +8285,6 @@ impl App {
                     let (text, picture) = pin_text(choice);
                     menu_icons.append(menu, MENU_PIN, text, glyph(picture), true);
                 }
-                if self.can_pin_to_start(target) {
-                    let text = w!("P&in to Start");
-                    menu_icons.append(menu, MENU_PIN_TO_START, text, glyph(w!("\u{E718}")), true);
-                }
                 if self.can_delete(target) {
                     let picture = glyph(w!("\u{F012}"));
                     if classic_menu::has_other_archives() {
@@ -8427,7 +8422,6 @@ impl App {
             (MENU_RENAME, _) => self.start_rename(target),
             (MENU_COPY_PATH, _) => self.copy_as_path(target),
             (MENU_PASTE, _) => self.paste_into(target),
-            (MENU_PIN_TO_START, _) => self.send_on(target, Errand::PinToStart),
             (MENU_ZIP, _) => self.send_on(target, Errand::CompressToZip),
             (MENU_7Z, _) => self.send_on(target, Errand::CompressTo7z),
             (MENU_TAR, _) => self.send_on(target, Errand::CompressToTar),
@@ -8463,24 +8457,6 @@ impl App {
         match target {
             Target::Item(_) => self.selected_list_paths(),
             _ => self.target_path(target).into_iter().collect(),
-        }
-    }
-
-    /// Whether Pin to Start is on the menu: for one folder, drive or program, as in Explorer. It is
-    /// there for those that are pinned too, as finding that out would take longer than the menu.
-    fn can_pin_to_start(&self, target: Target) -> bool {
-        match &self.menu_paths(target)[..] {
-            _ if self.archived_selected() && matches!(target, Target::Item(_)) => false,
-            [path] if self.folder_of(target).is_none() => {
-                let extension = path.extension();
-                extension.is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
-            }
-            [path] => {
-                !matches!(target, Target::Home)
-                    && !path.as_os_str().is_empty()
-                    && fs_model::linux_path(path).is_none()
-            }
-            _ => false,
         }
     }
 
