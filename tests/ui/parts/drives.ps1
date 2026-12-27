@@ -104,6 +104,9 @@ try {
     Wait-Naming
     Save-Screen '21-drive-renaming'
     # A new link adds a row to the tree, which mustn't end the naming.
+    $isZulu = { $_.Name -eq 'Zulu' }
+    # The folder itself is only one if its branch was ever opened.
+    $zulus = @([Native]::TreeRows($app.MainWindowHandle) | Where-Object $isZulu).Count
     $shell = New-Object -ComObject Shell.Application
     $shell.NameSpace("$folder\Zulu").Self.InvokeVerb('pintohome')
     Start-Sleep 2 # nothing shows that it was noticed
@@ -113,14 +116,13 @@ try {
     Check 'and has its new name in the tree' { Find-InTree 'RENAMED (T:)' }
     Start-Sleep 3 # it is read again after two
     Check 'which stays' { Find-InTree 'RENAMED (T:)' }
-    $isZulu = { $_.Name -eq 'Zulu' }
     Check 'the link shows afterwards' {
-        @([Native]::TreeRows($app.MainWindowHandle) | Where-Object $isZulu).Count -eq 2
+        @([Native]::TreeRows($app.MainWindowHandle) | Where-Object $isZulu).Count -eq $zulus + 1
     }
     $shell.NameSpace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | Where-Object $isZulu |
         ForEach-Object { $_.InvokeVerb('unpinfromhome') }
     Check 'and goes again' {
-        @([Native]::TreeRows($app.MainWindowHandle) | Where-Object $isZulu).Count -eq 1
+        @([Native]::TreeRows($app.MainWindowHandle) | Where-Object $isZulu).Count -eq $zulus
     }
     Click-InTree 'RENAMED (T:)' -Right
     Click-Menu 'Show more options'
@@ -140,8 +142,149 @@ try {
     Wait-Naming
     Send-Keys 'THIRD{ENTER}'
     Check 'and F2 renames it there' { (Get-Label) -eq 'THIRD' -and (Find-Item 'THIRD (T:)') }
+
+    # The columns and views of This PC. A bar is blue or, if the drive is nearly full, red.
+    $main = $app.MainWindowHandle
+    function Find-BarColors {
+        $row = Find-Item 'THIRD (T:)'
+        if (-not $row) { return '' }
+        # The name is over it, and the rest of a tile or row beside and under it.
+        $picture = New-Object System.Drawing.Bitmap ([Math]::Min($row.Width, 900)), $row.Height
+        $canvas = [System.Drawing.Graphics]::FromImage($picture)
+        $canvas.CopyFromScreen($row.Left, $row.Top, 0, 0, $picture.Size)
+        $counts = @{ red = 0; blue = 0; empty = 0 }
+        for ($x = 0; $x -lt $picture.Width; $x += 2) {
+            for ($y = 0; $y -lt $picture.Height; $y += 2) {
+                switch ($picture.GetPixel($x, $y).ToArgb().ToString('X8').Substring(2)) {
+                    'C42B1C' { $counts.red++ }
+                    '0070CB' { $counts.blue++ }
+                    'E6E6E6' { $counts.empty++ }
+                }
+            }
+        }
+        $canvas.Dispose()
+        $picture.Dispose()
+        ($counts.Keys | Where-Object { $counts[$_] -gt 5 } | Sort-Object) -join ' '
+    }
+    function Get-Drives { @([Native]::Rows($main).Name) }
+    Check 'This PC starts with its drives in one group' { [Native]::Groups($main) -eq 1 }
+    Check 'as tiles, with a bar that is empty for an empty drive' { (Find-BarColors) -eq 'empty' }
+    Save-Screen '21-this-pc-tiles'
+    [System.IO.File]::WriteAllBytes('T:\big.bin', (New-Object byte[] 40MB))
+    Send-Keys '{F5}'
+    Check 'the bar shows how much is used' { (Find-BarColors) -eq 'blue empty' }
+    [System.IO.File]::WriteAllBytes('T:\more.bin', (New-Object byte[] 15MB))
+    # It looks again when the user comes back from another program.
+    Click-InShell 'Start'
+    Start-Sleep 1
+    Send-Keys '{ESC}'
+    Focus-App
+    Check 'and is red when the drive is nearly full' { (Find-BarColors) -match 'red' }
+    Save-Screen '21-this-pc-nearly-full'
+    Send-Keys '^+8'
+    Check 'the content view has the bar too' { (Find-BarColors) -match 'red' }
+    Save-Screen '21-this-pc-content'
+    Send-Keys '^+6'
+    $script:said = ''
+    Check 'the details view has the size, the free space and no more' {
+        $script:said = Get-Status 'THIRD (T:)'
+        $script:said -match 'Total Size: 5\d\.\d MB' -and $script:said -match 'Free Space: \d' -and
+            $script:said -notmatch 'File System|Percent|modified'
+    }
+    Write-Host "      $script:said"
+    Save-Screen '21-this-pc-details'
+    Click-Button 'Sort'
+    Check 'Sort has the columns of drives' {
+        (Find-MenuItem 'Free Space') -and (Find-MenuItem 'Total Size') -and -not (Find-MenuItem 'Date modified')
+    }
+    Click-Menu 'Total Size'
+    Check 'the smallest drive is last when sorted by size' { (Get-Drives)[-1] -eq 'THIRD (T:)' }
+    Click-Button 'Sort'
+    Click-Menu 'Ascending'
+    Check 'and first the other way round' { (Get-Drives)[0] -eq 'THIRD (T:)' }
+    $x, $y = [Native]::Heading($main)
+    Click-At $x $y -Right
+    Check 'the headings have the columns of drives' {
+        (Get-Names) -join ', ' -like ('*Name, Type, Total Size, Free Space, Comments, File System, ' +
+            'Network Location, Percent Full, Status*')
+    }
+    Save-Screen '21-this-pc-columns'
+    foreach ($column in 'File System', 'Percent Full', 'Network Location') {
+        if ($column -ne 'File System') { Click-At $x $y -Right }
+        Click-Menu $column
+    }
+    Check 'which can be added' {
+        $script:said = Get-Status 'THIRD (T:)'
+        $script:said -match 'File System: FAT32' -and $script:said -match 'Percent Full: 9\d%'
+    }
+    Write-Host "      $script:said"
+    # The columns are Name, Type, Total Size, Free Space, File System, Network Location and Percent Full.
+    $widths = 0..6 | ForEach-Object { [Native]::ColumnWidth($main, $_) }
+    0..5 | ForEach-Object { [Native]::SetColumnWidth($main, $_, 85) }
+    Check 'Percent Full has a bar' { (Find-BarColors) -match 'red' }
+    Save-Screen '21-this-pc-all-columns'
+    0..5 | ForEach-Object { [Native]::SetColumnWidth($main, $_, $widths[$_]) }
+    Click-Button 'Sort'
+    Click-Menu 'Group by'
+    Click-Menu 'Percent Full'
+    Check 'the drives can be grouped by it' { [Native]::Groups($main) -gt 1 }
+    Save-Screen '21-this-pc-grouped'
+    # As another program does it, which tells the shell but not the app.
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    foreach ($file in 'T:\big.bin', 'T:\more.bin') {
+        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($file, 'OnlyErrorDialogs', 'DeletePermanently')
+    }
+    Check 'space that another program frees shows by itself' { (Get-Status 'THIRD (T:)') -match 'Percent Full: \d%' }
     Send-Keys '%{LEFT}'
     Check 'back from This PC' { Find-Item 'one.txt' }
+    Check 'the folder has its own columns and no groups' {
+        $script:said = Get-Status 'one.txt'
+        $script:said -match 'Date modified' -and $script:said -notmatch 'Free Space' -and
+            [Native]::Groups($main) -eq 0
+    }
+    Send-Keys '%{RIGHT}'
+    Check 'and This PC still has what was picked there' {
+        (Get-Status 'THIRD (T:)') -match 'Percent Full' -and [Native]::Groups($main) -gt 1
+    }
+    # Choose Details. The columns that were added are taken away first.
+    foreach ($column in 'File System', 'Percent Full', 'Network Location') {
+        Click-At $x $y -Right
+        Click-Menu $column
+    }
+    function Get-DriveColumns { '{0:X}' -f (Get-ItemProperty $own).DriveColumns }
+    # Each digit is a column's place in the list of them, and the last is the one on the left.
+    Check 'columns are saved for This PC' { (Get-DriveColumns) -eq '4321' }
+    Click-At $x $y -Right
+    Click-Menu 'More...'
+    Check 'More on the headings opens Choose Details' { Find-Window 'Choose Details' }
+    Check 'it is in the middle of the screen, as in File Explorer' {
+        $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        $box = (Find-Window 'Choose Details').Current.BoundingRectangle
+        [Math]::Abs($box.Left + $box.Right - $area.Left - $area.Right) -le 3 -and
+            [Math]::Abs($box.Top + $box.Bottom - $area.Top - $area.Bottom) -le 3
+    }
+    Send-Keys '{DOWN 5} %u%u%u%u%u'
+    Save-Screen '21-choose-details'
+    # Name keeps its tick.
+    Send-Keys '{DOWN} {DOWN}%w77{ENTER}'
+    Check 'a column can be ticked there and moved to the left' { (Get-DriveColumns) -eq '43216' }
+    Check 'and the width of one can be typed' { [Native]::ColumnWidth($main, 1) -eq 77 }
+    Check 'the dialog is closed' { -not (Find-Window 'Choose Details') }
+    Save-Screen '21-chosen-details'
+    Click-At $x $y -Right
+    Click-Menu 'More...'
+    Wait-For { Find-Window 'Choose Details' } | Out-Null
+    Send-Keys '%h{ESC}'
+    Check 'Cancel leaves them as they were' {
+        -not (Find-Window 'Choose Details') -and (Get-DriveColumns) -eq '43216'
+    }
+    # As the parts after this one expect it.
+    Click-At $x $y -Right
+    Click-Menu 'File System'
+    Group-By 'Type'
+    Send-Keys '^+7'
+    Send-Keys '%{LEFT}'
+    Check 'back from This PC again' { Find-Item 'one.txt' }
 
     # Format and Eject, which Windows does.
     foreach ($from in 'the first menu', 'all the options') {

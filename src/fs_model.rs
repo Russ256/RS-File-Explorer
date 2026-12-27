@@ -273,11 +273,21 @@ pub enum Column {
     Folder = 8,
     /// Whether an item in OneDrive is on this device. Only folders kept in a cloud have it.
     Status = 9,
+    // Only This PC has the rest. They are about drives.
+    TotalSize = 10,
+    FreeSpace = 11,
+    Comments = 12,
+    FileSystem = 13,
+    NetworkLocation = 14,
+    PercentFull = 15,
+    /// What Windows says of a drive, which is hardly ever anything.
+    DriveStatus = 16,
 }
 
 impl Column {
-    /// Every column, in the order they are shown and listed in the headings' menu.
-    pub const ALL: [Column; 10] = [
+    /// Every column, in the order they are shown and listed in the headings' menu, which is that
+    /// of their numbers.
+    pub const ALL: [Column; 17] = [
         Column::Name,
         Column::Modified,
         Column::Type,
@@ -288,9 +298,33 @@ impl Column {
         Column::Attributes,
         Column::Folder,
         Column::Status,
+        Column::TotalSize,
+        Column::FreeSpace,
+        Column::Comments,
+        Column::FileSystem,
+        Column::NetworkLocation,
+        Column::PercentFull,
+        Column::DriveStatus,
     ];
 
-    /// The columns to choose from, which outside of a search leave out Folder path. Status is
+    /// How many of those a folder or a search can have. They come first.
+    const IN_FOLDERS: usize = 10;
+
+    /// The columns to choose from in This PC, as in Explorer. The numbers in the saved choice are
+    /// places in this list, so the order must not change.
+    pub const FOR_DRIVES: [Column; 9] = [
+        Column::Name,
+        Column::Type,
+        Column::TotalSize,
+        Column::FreeSpace,
+        Column::Comments,
+        Column::FileSystem,
+        Column::NetworkLocation,
+        Column::PercentFull,
+        Column::DriveStatus,
+    ];
+
+    /// The columns to choose from elsewhere, which outside of a search leave out Folder path. Status is
     /// never one: it comes and goes by itself, and can't be sorted by.
     pub fn choices(searching: bool) -> &'static [Column] {
         let end = if searching {
@@ -318,7 +352,13 @@ impl Column {
             Column::Extension => "File extension",
             Column::Attributes => "Attributes",
             Column::Folder => "Folder path",
-            Column::Status => "Status",
+            Column::Status | Column::DriveStatus => "Status",
+            Column::TotalSize => "Total Size",
+            Column::FreeSpace => "Free Space",
+            Column::Comments => "Comments",
+            Column::FileSystem => "File System",
+            Column::NetworkLocation => "Network Location",
+            Column::PercentFull => "Percent Full",
         }
     }
 
@@ -327,7 +367,7 @@ impl Column {
         match self {
             Column::Name | Column::Folder => 320,
             Column::Size | Column::Attributes => 100,
-            Column::Extension => 120,
+            Column::Extension | Column::TotalSize | Column::FreeSpace | Column::FileSystem => 120,
             Column::Status => 70,
             _ => 150,
         }
@@ -340,15 +380,17 @@ impl Column {
 
     /// Whether the first click on the heading sorts newest or largest first.
     pub fn starts_descending(self) -> bool {
-        self.is_date() || self == Column::Size
+        use Column::*;
+        self.is_date() || matches!(self, Size | TotalSize | FreeSpace | PercentFull)
     }
 }
 
 /// Which columns the contents pane shows, and their order. Name is always shown, as in
 /// Explorer, but needn't come first.
 ///
-/// Kept as the number that is saved: four bits per column, the leftmost column in the
-/// lowest ones, each holding the column's own number plus one. Zero marks the end.
+/// Kept in five bits per column, the leftmost column in the lowest ones, each holding the
+/// column's own number plus one. Zero marks the end. There is room for twelve, more than any
+/// page can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Columns(u64);
 
@@ -364,15 +406,28 @@ impl Columns {
         let bits = columns
             .into_iter()
             .enumerate()
-            .fold(0, |bits, (i, c)| bits | (c as u64 + 1) << (4 * i));
+            .fold(0, |bits, (i, c)| bits | (c as u64 + 1) << (5 * i));
         Columns(bits)
     }
 
-    /// From a saved number, ignoring anything in it that makes no sense.
+    /// From the number saved for folders, ignoring anything in it that makes no sense.
     pub fn from_bits(bits: u64) -> Columns {
+        Columns::from_saved(bits, &Column::ALL[..Column::IN_FOLDERS])
+    }
+
+    /// From the number saved for This PC.
+    pub fn from_drive_bits(bits: u64) -> Columns {
+        Columns::from_saved(bits, &Column::FOR_DRIVES)
+    }
+
+    /// What is saved has four bits per column, holding its place in `among` plus one.
+    fn from_saved(bits: u64, among: &[Column]) -> Columns {
         let mut columns = Vec::new();
-        for column in Columns(bits).left_to_right() {
-            if !columns.contains(&column) {
+        let places = (0..u64::BITS / 4).map(|i| (bits >> (4 * i) & 0xF) as usize);
+        for place in places.take_while(|&place| place != 0) {
+            if let Some(&column) = among.get(place - 1)
+                && !columns.contains(&column)
+            {
                 columns.push(column);
             }
         }
@@ -382,14 +437,28 @@ impl Columns {
         Columns::new(columns)
     }
 
+    /// The number to save for folders.
     pub fn bits(self) -> u64 {
-        self.0
+        self.to_saved(&Column::ALL[..Column::IN_FOLDERS])
+    }
+
+    /// The number to save for This PC.
+    pub fn drive_bits(self) -> u64 {
+        self.to_saved(&Column::FOR_DRIVES)
+    }
+
+    fn to_saved(self, among: &[Column]) -> u64 {
+        let places = self
+            .left_to_right()
+            .filter_map(|column| among.iter().position(|&c| c == column));
+        let places = places.zip(0..);
+        places.fold(0, |bits, (place, i)| bits | (place as u64 + 1) << (4 * i))
     }
 
     /// The columns shown, in the order they are seen.
     pub fn left_to_right(self) -> impl Iterator<Item = Column> {
-        (0..u64::BITS / 4)
-            .map(move |i| self.0 >> (4 * i) & 0xF)
+        (0..u64::BITS / 5)
+            .map(move |i| self.0 >> (5 * i) & 0x1F)
             .take_while(|&number| number != 0)
             .filter_map(|number| Column::ALL.into_iter().find(|&c| c as u64 + 1 == number))
     }
@@ -402,6 +471,12 @@ impl Columns {
     pub fn for_home() -> Columns {
         use Column::*;
         Columns::new([Name, Accessed, Folder])
+    }
+
+    /// The columns of This PC until others are picked: Explorer's.
+    pub fn for_drives() -> Columns {
+        use Column::*;
+        Columns::new([Name, Type, TotalSize, FreeSpace])
     }
 
     /// The columns to show for a search, or for a folder, which may be `in_cloud`. A search
@@ -462,6 +537,58 @@ impl Columns {
     }
 }
 
+/// The columns in the Choose Details dialog, in the order they are listed there: those that are
+/// shown, from left to right, and then the others.
+pub struct ColumnChoice(Vec<(Column, bool)>);
+
+impl ColumnChoice {
+    /// `choices` are the columns to choose from. Any others that are shown are listed too.
+    pub fn new(columns: Columns, choices: &[Column]) -> ColumnChoice {
+        let mut rows: Vec<(Column, bool)> = columns.left_to_right().map(|c| (c, true)).collect();
+        let rest = choices.iter().filter(|&&column| !columns.contains(column));
+        rows.extend(rest.map(|&column| (column, false)));
+        ColumnChoice(rows)
+    }
+
+    /// Every column, and whether it is to be shown.
+    pub fn rows(&self) -> &[(Column, bool)] {
+        &self.0
+    }
+
+    /// Name is always shown, as in Explorer, and the two that come and go by themselves are when
+    /// they are there.
+    pub fn can_hide(&self, row: usize) -> bool {
+        let column = self.0[row].0;
+        !matches!(column, Column::Name | Column::Folder | Column::Status)
+    }
+
+    pub fn set_shown(&mut self, row: usize, shown: bool) {
+        if shown || self.can_hide(row) {
+            self.0[row].1 = shown;
+        }
+    }
+
+    pub fn can_move(&self, row: usize, up: bool) -> bool {
+        if up { row > 0 } else { row + 1 < self.0.len() }
+    }
+
+    /// Swaps a column with the one before or after it. Returns where it is then.
+    pub fn move_row(&mut self, row: usize, up: bool) -> usize {
+        if !self.can_move(row, up) {
+            return row;
+        }
+        let to = if up { row - 1 } else { row + 1 };
+        self.0.swap(row, to);
+        to
+    }
+
+    /// The columns that were picked.
+    pub fn columns(&self) -> Columns {
+        let shown = self.0.iter().filter(|&&(_, shown)| shown);
+        Columns::new(shown.map(|&(column, _)| column))
+    }
+}
+
 /// The width of every column at 100% scaling, by the column's number. Those not shown keep
 /// theirs for when they are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,6 +602,8 @@ impl Default for Widths {
 
 impl Widths {
     pub const BYTES: usize = 2 * Column::ALL.len();
+    /// How many of the bytes are for the columns that folders can have.
+    pub const FOLDER_BYTES: usize = 2 * Column::IN_FOLDERS;
 
     /// From saved bytes, two per column. Zero, as for a column that wasn't saved, means the
     /// column's default width.
@@ -717,7 +846,11 @@ pub fn sort_entries<'k>(
     ascending: bool,
     // Not `impl Fn`, which would put the code that sorts in the program once for each caller.
     type_name: &dyn Fn(&Entry) -> &'k str,
+    drives: &[Drive],
 ) {
+    let drive = |entry: &Entry| Drive::of(entry, drives);
+    let space = |entry: &Entry| drive(entry).and_then(|drive| drive.space);
+    let text = |entry: &Entry| drive(entry).map_or("", |drive| drive.text(by));
     entries.sort_by(|a, b| {
         let column = match by {
             Column::Name => cmp_ignore_case(a.file_name(), b.file_name()),
@@ -732,6 +865,16 @@ pub fn sort_entries<'k>(
             }
             Column::Folder => cmp_ignore_case(a.folder(), b.folder()),
             Column::Status => Ordering::Equal,
+            Column::TotalSize => space(a).map(|s| s.total).cmp(&space(b).map(|s| s.total)),
+            Column::FreeSpace => space(a).map(|s| s.free).cmp(&space(b).map(|s| s.free)),
+            Column::PercentFull => {
+                let used = |entry: &Entry| space(entry).map(|s| s.used_of(PARTS));
+                used(a).cmp(&used(b))
+            }
+            Column::Comments
+            | Column::FileSystem
+            | Column::NetworkLocation
+            | Column::DriveStatus => cmp_ignore_case(text(a), text(b)),
         };
         let column = if ascending { column } else { column.reverse() };
         b.is_dir
@@ -739,6 +882,100 @@ pub fn sort_entries<'k>(
             .then(column)
             .then_with(|| cmp_ignore_case(a.file_name(), b.file_name()))
     });
+}
+
+/// How finely `sort_entries` tells drives apart by how full they are.
+const PARTS: u64 = 1 << 32;
+
+/// How big a drive is, and how much of that is free, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub total: u64,
+    pub free: u64,
+}
+
+impl Space {
+    /// How much of `whole` is used, if the drive is as big as that: a bar's length, or 100.
+    pub fn used_of(self, whole: u64) -> u64 {
+        let used = u128::from(self.total.saturating_sub(self.free));
+        let total = u128::from(self.total.max(1));
+        ((used * u128::from(whole) + total / 2) / total) as u64
+    }
+
+    /// Whether to show it in red, as Explorer does when less than a tenth is free.
+    pub fn is_nearly_full(self) -> bool {
+        self.free < self.total / 10
+    }
+
+    /// "25.8 GB free of 149 GB"
+    pub fn text(self) -> String {
+        format!(
+            "{} free of {}",
+            format_bytes(self.free),
+            format_bytes(self.total)
+        )
+    }
+}
+
+/// What This PC shows of a drive, beyond its name and type.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Drive {
+    /// "C:\\", as its entry is named.
+    pub root: String,
+    pub is_network: bool,
+    /// None if it isn't known yet, or if there is no disk in it.
+    pub space: Option<Space>,
+    pub file_system: String,
+    pub network_location: String,
+    pub comments: String,
+    pub status: String,
+}
+
+impl Drive {
+    /// The drive that an entry stands for, if it is one.
+    pub fn of<'d>(entry: &Entry, drives: &'d [Drive]) -> Option<&'d Drive> {
+        drives.iter().find(|drive| drive.root == entry.name)
+    }
+
+    /// What it has in a column that holds a text.
+    fn text(&self, column: Column) -> &str {
+        match column {
+            Column::Comments => &self.comments,
+            Column::FileSystem => &self.file_system,
+            Column::NetworkLocation => &self.network_location,
+            Column::DriveStatus => &self.status,
+            _ => "",
+        }
+    }
+
+    /// What it has in any of the columns that only This PC has.
+    pub fn cell(&self, column: Column) -> String {
+        match (column, self.space) {
+            (Column::TotalSize, Some(space)) => format_bytes(space.total),
+            (Column::FreeSpace, Some(space)) => format_bytes(space.free),
+            (Column::PercentFull, Some(space)) => format!("{}%", space.used_of(100)),
+            _ => self.text(column).to_owned(),
+        }
+    }
+
+    /// The choice in a column's filter that it belongs to.
+    fn group(&self, column: Column) -> Group {
+        match (column, self.space) {
+            (Column::TotalSize, Some(space)) => total_size_group(space.total),
+            (Column::FreeSpace, Some(space)) => free_space_group(space.free),
+            (Column::PercentFull, Some(space)) => match space.used_of(100) as u8 {
+                100.. => Group::new(10, "100%"),
+                percent => {
+                    let tens = percent / 10;
+                    Group::new(tens, format!("{}% - {}%", tens * 10, tens * 10 + 9))
+                }
+            },
+            _ => match self.text(column) {
+                "" => Group::unspecified(),
+                text => Group::new(0, text),
+            },
+        }
+    }
 }
 
 /// A choice in a column's filter: the items that share a value, such as a type, or fall in
@@ -921,7 +1158,9 @@ impl GroupColumns {
 pub type Days = (i64, i64);
 
 /// What it takes to put items in groups, beyond the items themselves.
-pub struct Grouping<T, D> {
+pub struct Grouping<'d, T, D> {
+    /// What is known of the drives, for This PC.
+    pub drives: &'d [Drive],
     /// An item's type name.
     pub type_name: T,
     /// The local day a FILETIME falls on, counted from 1 January 1601, a Monday.
@@ -931,7 +1170,7 @@ pub struct Grouping<T, D> {
     pub first_weekday: i64,
 }
 
-impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
+impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<'_, T, D> {
     /// The choice in a column's filter that an item belongs to.
     pub fn group(&self, entry: &Entry, column: Column) -> Group {
         match column {
@@ -950,6 +1189,28 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
             },
             Column::Folder => Group::new(0, entry.folder()),
             Column::Status => Group::unspecified(),
+            Column::TotalSize
+            | Column::FreeSpace
+            | Column::Comments
+            | Column::FileSystem
+            | Column::NetworkLocation
+            | Column::PercentFull
+            | Column::DriveStatus => {
+                let drive = Drive::of(entry, self.drives);
+                drive.map_or_else(Group::unspecified, |drive| drive.group(column))
+            }
+        }
+    }
+
+    /// The group that an item is under when the contents pane is grouped by a column. It is that
+    /// of the filter, except that drives are not grouped by their exact type, as in Explorer.
+    fn heading(&self, entry: &Entry, column: Column) -> Group {
+        match Drive::of(entry, self.drives) {
+            Some(drive) if column == Column::Type => match drive.is_network {
+                false => Group::new(0, "Devices and drives"),
+                true => Group::new(1, "Network locations"),
+            },
+            _ => self.group(entry, column),
         }
     }
 
@@ -998,7 +1259,7 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
     pub fn sort_groups(&self, entries: &mut Vec<Entry>, column: Column, ascending: bool) {
         let mut members: HashMap<Group, Vec<Entry>> = HashMap::new();
         for entry in entries.drain(..) {
-            let group = self.group(&entry, column);
+            let group = self.heading(&entry, column);
             members.entry(group).or_default().push(entry);
         }
         let mut groups: Vec<Group> = members.keys().cloned().collect();
@@ -1015,7 +1276,7 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<T, D> {
     pub fn runs(&self, entries: &[Entry], column: Column) -> Vec<GroupRun> {
         let mut runs: Vec<GroupRun> = Vec::new();
         for (start, entry) in entries.iter().enumerate() {
-            let label = self.group(entry, column).label;
+            let label = self.heading(entry, column).label;
             match runs.last_mut() {
                 Some(run) if run.label == label => run.count += 1,
                 _ => runs.push(GroupRun {
@@ -1077,6 +1338,36 @@ fn size_group(bytes: u64) -> Group {
         _ if bytes <= GB => (4, "Large (128 MB - 1 GB)"),
         _ if bytes <= 4 * GB => (5, "Huge (1 - 4 GB)"),
         _ => (6, "Gigantic (> 4 GB)"),
+    };
+    Group::new(rank, label)
+}
+
+/// Explorer's groups for the Total Size column, with its names for them.
+fn total_size_group(bytes: u64) -> Group {
+    const GB: u64 = 1 << 30;
+    let (rank, label) = match bytes {
+        0 => (0, "0 GB"),
+        _ if bytes <= 16 * GB => (1, "0 - 16 GB"),
+        _ if bytes <= 80 * GB => (2, "16 - 80 GB"),
+        _ if bytes <= 250 * GB => (3, "80 - 250 GB"),
+        _ if bytes <= 500 * GB => (4, "250 - 500 GB"),
+        _ if bytes <= 1024 * GB => (5, "500 GB - 1 TB"),
+        _ => (6, "> 1 TB"),
+    };
+    Group::new(rank, label)
+}
+
+/// Explorer's groups for the Free Space column. Explorer calls the last limit 120 GB, but it is 128.
+fn free_space_group(bytes: u64) -> Group {
+    const GB: u64 = 1 << 30;
+    let (rank, label) = match bytes {
+        0 => (0, "Full"),
+        _ if bytes <= 2 * GB => (1, "Tiny (0 - 2 GB)"),
+        _ if bytes <= 10 * GB => (2, "Small (2 - 10 GB)"),
+        _ if bytes <= 40 * GB => (3, "Medium (10 - 40 GB)"),
+        _ if bytes <= 80 * GB => (4, "Large (40 - 80 GB)"),
+        _ if bytes <= 128 * GB => (5, "Huge (80 - 128 GB)"),
+        _ => (6, "Gigantic (> 128 GB)"),
     };
     Group::new(rank, label)
 }
@@ -1162,7 +1453,7 @@ impl Filters {
     pub fn allow<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>>(
         &self,
         entry: &Entry,
-        grouping: &Grouping<T, D>,
+        grouping: &Grouping<'_, T, D>,
     ) -> bool {
         Column::ALL.into_iter().all(|column| {
             if !self.has(column) {
@@ -1448,7 +1739,7 @@ pub fn read_folder(
         let entry = read_entry(name, meta, || item.path(), hidden_items);
         entries.extend(entry.filter(|entry| entry.is_dir || !folders_only));
     }
-    sort_entries(&mut entries, Column::Name, true, &|_| "");
+    sort_entries(&mut entries, Column::Name, true, &|_| "", &[]);
     entries.shrink_to_fit();
     Ok(entries)
 }
@@ -2539,7 +2830,7 @@ mod tests {
         // By name whatever folder they are in, or by folder.
         let mut found = ["C:\\b\\1.txt", "C:\\a\\3.txt", "C:\\a\\2.txt"].map(entry);
         let mut sorted = |by| {
-            sort_entries(&mut found, by, true, &|_| "");
+            sort_entries(&mut found, by, true, &|_| "", &[]);
             found.each_ref().map(|e| e.file_name().to_owned()).concat()
         };
         assert_eq!(sorted(Column::Name), "1.txt2.txt3.txt");
@@ -3101,17 +3392,17 @@ mod tests {
             }
         };
 
-        sort_entries(&mut items, Column::Name, true, &type_of);
+        sort_entries(&mut items, Column::Name, true, &type_of, &[]);
         assert_eq!(names(&items), ["apps", "Zed", "a.png", "b.txt", "C.txt"]);
-        sort_entries(&mut items, Column::Name, false, &type_of);
+        sort_entries(&mut items, Column::Name, false, &type_of, &[]);
         assert_eq!(names(&items), ["Zed", "apps", "C.txt", "b.txt", "a.png"]);
-        sort_entries(&mut items, Column::Size, true, &type_of);
+        sort_entries(&mut items, Column::Size, true, &type_of, &[]);
         assert_eq!(names(&items), ["apps", "Zed", "a.png", "C.txt", "b.txt"]);
-        sort_entries(&mut items, Column::Modified, false, &type_of);
+        sort_entries(&mut items, Column::Modified, false, &type_of, &[]);
         assert_eq!(names(&items), ["apps", "Zed", "a.png", "b.txt", "C.txt"]);
-        sort_entries(&mut items, Column::Type, true, &type_of);
+        sort_entries(&mut items, Column::Type, true, &type_of, &[]);
         assert_eq!(names(&items), ["apps", "Zed", "a.png", "b.txt", "C.txt"]);
-        sort_entries(&mut items, Column::Type, false, &type_of);
+        sort_entries(&mut items, Column::Type, false, &type_of, &[]);
         assert_eq!(names(&items), ["apps", "Zed", "b.txt", "C.txt", "a.png"]);
     }
 
@@ -3132,7 +3423,7 @@ mod tests {
             item.attributes = attributes;
         }
         let mut sorted = |by| {
-            sort_entries(&mut items, by, true, &|_| "");
+            sort_entries(&mut items, by, true, &|_| "", &[]);
             names(&items).join(" ")
         };
         assert_eq!(sorted(Column::Created), "a.zip c.png b.TXT");
@@ -3163,7 +3454,7 @@ mod tests {
         assert_eq!(shown(Columns::from_bits(0x3F33)), [Name, Type]);
         assert_eq!(shown(Columns::from_bits(u64::MAX)), [Name]);
         // Every column fits.
-        assert_eq!(shown(Columns::from_bits(0xA9_8765_4321)), Column::ALL);
+        assert_eq!(shown(Columns::from_bits(0xA9_8765_4321)), Column::ALL[..10]);
     }
 
     #[test]
@@ -3527,8 +3818,10 @@ mod tests {
     }
 
     /// Groups on Wednesday 16 July 2025, with "local time" the same as UTC.
-    fn grouping() -> Grouping<impl Fn(&Entry) -> &'static str, impl Fn(u64) -> Option<i64>> {
+    fn grouping() -> Grouping<'static, impl Fn(&Entry) -> &'static str, impl Fn(u64) -> Option<i64>>
+    {
         Grouping {
+            drives: &[],
             type_name: |e: &Entry| if e.is_dir { "File folder" } else { "Text" },
             local_day: |ticks| Some((ticks / 864_000_000_000) as i64),
             today: day(20_285),
@@ -4142,5 +4435,177 @@ mod tests {
         // Other programs' commands often have no name.
         assert_eq!(command(""), None);
         assert_eq!(command("properties"), None);
+    }
+
+    /// Drives with what the tests below ask for: C: is 83% full, T: nearly full, E: empty.
+    fn drives() -> Vec<Drive> {
+        let drive = |root: &str, space: Option<(u64, u64)>, file_system: &str| Drive {
+            root: root.to_owned(),
+            space: space.map(|(total, free)| Space { total, free }),
+            file_system: file_system.to_owned(),
+            ..Drive::default()
+        };
+        vec![
+            drive("C:\\", Some((160_939_618_304, 27_725_004_800)), "NTFS"),
+            drive("E:\\", None, ""),
+            drive("T:\\", Some((61_800_448, 981_504)), "FAT32"),
+            Drive {
+                is_network: true,
+                network_location: r"\\server\share".to_owned(),
+                ..drive("Z:\\", Some((2_000 << 30, 1_900 << 30)), "NTFS")
+            },
+        ]
+    }
+
+    fn drive_entries(drives: &[Drive]) -> Vec<Entry> {
+        let entry = |drive: &Drive| Entry {
+            name: drive.root.clone(),
+            is_dir: true,
+            ..Entry::default()
+        };
+        drives.iter().map(entry).collect()
+    }
+
+    #[test]
+    fn drives_are_described_as_in_explorer() {
+        let drives = drives();
+        let row = |drive: &Drive| {
+            let columns = Column::FOR_DRIVES.into_iter().skip(2);
+            let cells: Vec<String> = columns.map(|column| drive.cell(column)).collect();
+            cells.join("|")
+        };
+        // What File Explorer had for the first and third.
+        assert_eq!(row(&drives[0]), "149 GB|25.8 GB||NTFS||83%|");
+        assert_eq!(row(&drives[2]), "58.9 MB|958 KB||FAT32||98%|");
+        assert_eq!(row(&drives[1]), "||||||");
+        assert_eq!(drives[3].cell(Column::NetworkLocation), r"\\server\share");
+        let space = drives[0].space.unwrap();
+        assert_eq!(space.text(), "25.8 GB free of 149 GB");
+    }
+
+    #[test]
+    fn the_bar_of_a_drive_is_as_long_as_it_is_full() {
+        let space = |total, free| Space { total, free };
+        assert_eq!(space(1000, 250).used_of(188), 141);
+        assert_eq!(space(1000, 1000).used_of(188), 0);
+        assert_eq!(space(1000, 0).used_of(188), 188);
+        assert_eq!(space(0, 0).used_of(188), 0);
+        // Nor does it matter how big it is, or if more is free than there is.
+        assert_eq!(space(u64::MAX, 0).used_of(PARTS), PARTS);
+        assert_eq!(space(10, 20).used_of(100), 0);
+        assert!(!space(1000, 100).is_nearly_full());
+        assert!(space(1000, 99).is_nearly_full());
+        assert!(!space(0, 0).is_nearly_full());
+    }
+
+    #[test]
+    fn drives_are_sorted_by_their_own_columns() {
+        let drives = drives();
+        let sorted = |by, ascending| {
+            let mut entries = drive_entries(&drives);
+            sort_entries(&mut entries, by, ascending, &|_| "", &drives);
+            let letters = entries.iter().map(|entry| &entry.name[..1]);
+            letters.collect::<String>()
+        };
+        assert_eq!(sorted(Column::Name, true), "CETZ");
+        assert_eq!(sorted(Column::TotalSize, true), "ETCZ");
+        assert_eq!(sorted(Column::TotalSize, false), "ZCTE");
+        assert_eq!(sorted(Column::FreeSpace, true), "ETCZ");
+        assert_eq!(sorted(Column::PercentFull, false), "TCZE");
+        assert_eq!(sorted(Column::FileSystem, true), "ETCZ");
+        assert_eq!(sorted(Column::NetworkLocation, false), "ZCET");
+    }
+
+    #[test]
+    fn drives_are_grouped_as_in_explorer() {
+        let drives = drives();
+        let grouping = Grouping {
+            drives: &drives,
+            ..grouping()
+        };
+        let groups = |column| {
+            let mut entries = drive_entries(&drives);
+            grouping.sort_groups(&mut entries, column, true);
+            let runs = grouping.runs(&entries, column);
+            let runs = runs
+                .iter()
+                .map(|run| format!("{} {}", run.label, run.count));
+            runs.collect::<Vec<_>>().join(", ")
+        };
+        assert_eq!(
+            groups(Column::Type),
+            "Devices and drives 3, Network locations 1"
+        );
+        assert_eq!(
+            groups(Column::PercentFull),
+            "Unspecified 1, 0% - 9% 1, 80% - 89% 1, 90% - 99% 1"
+        );
+        assert_eq!(
+            groups(Column::TotalSize),
+            "Unspecified 1, 0 - 16 GB 1, 80 - 250 GB 1, > 1 TB 1"
+        );
+        assert_eq!(
+            groups(Column::FreeSpace),
+            "Unspecified 1, Tiny (0 - 2 GB) 1, Medium (10 - 40 GB) 1, Gigantic (> 128 GB) 1"
+        );
+        assert_eq!(groups(Column::FileSystem), "Unspecified 1, FAT32 1, NTFS 2");
+        // The filter of Type has the types themselves.
+        let entry = &drive_entries(&drives)[3];
+        assert_eq!(grouping.group(entry, Column::Type).label, "File folder");
+    }
+
+    #[test]
+    fn the_columns_of_this_pc_are_saved_apart() {
+        use Column::*;
+        let all = Column::FOR_DRIVES
+            .into_iter()
+            .fold(Columns::for_drives(), |columns, column| {
+                match columns.contains(column) {
+                    true => columns,
+                    false => columns.toggled(column),
+                }
+            });
+        assert!(all.left_to_right().eq(Column::FOR_DRIVES));
+        assert_eq!(all.drive_bits(), 0x9_8765_4321);
+        assert_eq!(Columns::from_drive_bits(all.drive_bits()), all);
+        let some = all.toggled(Type).toggled(Comments).reordered(&[1, 0]);
+        assert_eq!(Columns::from_drive_bits(some.drive_bits()), some);
+        assert!(Columns::from_drive_bits(0).left_to_right().eq([Name]));
+        // Those of folders have the numbers they always had.
+        assert_eq!(Columns::default().bits(), 0x4321);
+        assert!(
+            Column::ALL
+                .into_iter()
+                .zip(0..)
+                .all(|(c, i)| c as usize == i)
+        );
+    }
+
+    #[test]
+    fn columns_are_chosen_in_a_list() {
+        use Column::*;
+        let mut choice = ColumnChoice::new(Columns::for_drives(), &Column::FOR_DRIVES);
+        let listed: Vec<Column> = choice.rows().iter().map(|row| row.0).collect();
+        assert_eq!(listed, Column::FOR_DRIVES);
+        assert_eq!(choice.rows().iter().filter(|row| row.1).count(), 4);
+        assert_eq!(choice.columns(), Columns::for_drives());
+        // Percent Full goes before Name, and Type is hidden.
+        choice.set_shown(7, true);
+        let place = (0..9).fold(7, |row, _| choice.move_row(row, true));
+        assert_eq!(place, 0);
+        choice.set_shown(2, false);
+        let picked: Vec<Column> = choice.columns().left_to_right().collect();
+        assert_eq!(picked, [PercentFull, Name, TotalSize, FreeSpace]);
+        assert_eq!(choice.move_row(8, false), 8);
+        // Name can't be.
+        choice.set_shown(1, false);
+        assert!(choice.columns().contains(Name));
+        // A search's Folder path is listed where it is, though it isn't a choice.
+        let search = Columns::default().for_page(true, false);
+        let mut choice = ColumnChoice::new(search, Column::choices(false));
+        assert_eq!(choice.rows()[1], (Folder, true));
+        choice.set_shown(1, false);
+        assert_eq!(choice.columns(), search);
+        assert_eq!(choice.rows().last(), Some(&(Attributes, false)));
     }
 }

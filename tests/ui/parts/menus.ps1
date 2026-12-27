@@ -161,3 +161,20 @@ Check 'Group by (None) takes the groups away' {
     [Native]::Groups($app.MainWindowHandle) -eq 0 -and
         [array]::IndexOf($names, 'one.txt') -lt [array]::IndexOf($names, 'picture.png')
 }
+
+# Choose details is on the Sort menu too, so that it can be found in views without headings.
+Send-Keys '^+7'
+Click-Button 'Sort'
+Click-Menu 'More'
+Click-Menu 'Choose details...'
+Start-Sleep 1
+Save-Screen '16-choose-details'
+Send-Keys '{DOWN 4} {ENTER}'
+Send-Keys '^+6'
+Check 'a column chosen in the tiles view is in the details view' {
+    (Get-Status 'one.txt') -match 'Date created'
+}
+$x, $y = [Native]::Heading($app.MainWindowHandle)
+Click-At $x $y -Right
+Click-Menu 'Date created'
+Check 'and the menu of the headings takes it away' { (Get-Status 'one.txt') -notmatch 'Date created' }

@@ -2,7 +2,8 @@
 // Explorer's file lists), version information, and a manifest that turns on Common
 // Controls v6 (the modern look for the tree and list), DPI awareness for each
 // monitor (for the main one only, before Windows 10 version 1703) and long paths.
-// Also the layout of the tabs of the Folder Options dialog, shown by options.rs.
+// Also the layouts of the tabs of the Folder Options dialog, shown by options.rs, and of the
+// Choose Details dialog, shown by details.rs.
 //
 // Uses Microsoft's rc.exe from the Windows SDK with the MSVC toolchain, or windres with GNU.
 
@@ -45,7 +46,13 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 /// TVS_SHOWSELALWAYS, those of the pictures are WS_CHILD, WS_VISIBLE and SS_ICON, and those of
 /// the drop-down list are WS_CHILD, WS_VISIBLE, WS_VSCROLL, WS_TABSTOP and CBS_DROPDOWNLIST. The tick
 /// boxes with two lines of text are BS_TOP and BS_MULTILINE.
-const OPTIONS_PAGES: &str = r#"
+///
+/// Id 5 is the Choose Details dialog, for details.rs. Its styles are WS_POPUP, WS_CAPTION,
+/// WS_SYSMENU, DS_MODALFRAME, DS_SHELLFONT and DS_CENTER, which opens it in the middle of the screen
+/// that the window is on, as in File Explorer. Those of its list are WS_CHILD, WS_VISIBLE,
+/// WS_BORDER, WS_TABSTOP, LVS_REPORT, LVS_SINGLESEL, LVS_SHOWSELALWAYS and LVS_NOCOLUMNHEADER,
+/// that of the box for the width is ES_NUMBER, and that of the line SS_ETCHEDHORZ.
+const DIALOGS: &str = r#"
 2 DIALOGEX 0, 0, 240, 209
 STYLE 0x48C00048
 CAPTION "General"
@@ -90,6 +97,24 @@ BEGIN
     AUTOCHECKBOX "Include &compressed files (ZIP, CAB...)", 132, 14, 84, 212, 12
     AUTOCHECKBOX "Always &search file names and contents (this might take several minutes)", 133, 14, 101, 212, 22, 0x00002400
 END
+5 DIALOGEX 0, 0, 230, 268
+STYLE 0x80C808C8
+CAPTION "Choose Details"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+    LTEXT "Select the details you want to display for the items in this folder.", -1, 7, 7, 216, 10
+    LTEXT "&Details:", -1, 7, 24, 150, 10
+    CONTROL "", 200, "SysListView32", 0x5081400D, 7, 35, 155, 165
+    PUSHBUTTON "Move &Up", 201, 169, 35, 54, 14
+    PUSHBUTTON "Move Dow&n", 202, 169, 53, 54, 14
+    PUSHBUTTON "&Show", 203, 169, 71, 54, 14
+    PUSHBUTTON "&Hide", 204, 169, 89, 54, 14
+    LTEXT "&Width of selected column (in pixels):", -1, 7, 210, 130, 10
+    EDITTEXT 205, 138, 207, 24, 14, 0x00002000
+    CONTROL "", -1, "Static", 0x50000010, 7, 231, 216, 1
+    DEFPUSHBUTTON "OK", 1, 111, 247, 54, 14
+    PUSHBUTTON "Cancel", 2, 169, 247, 54, 14
+END
 "#;
 
 fn main() {
@@ -103,7 +128,7 @@ fn main() {
         .set("FileDescription", "RS File Explorer")
         .set("ProductName", "RS File Explorer")
         .set_manifest(MANIFEST)
-        .append_rc_content(OPTIONS_PAGES);
+        .append_rc_content(DIALOGS);
     res.compile()
         .expect("couldn't compile the Windows resources (icon, manifest)");
 }
