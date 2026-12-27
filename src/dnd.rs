@@ -12,7 +12,9 @@ use std::rc::Rc;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
 use windows_sys::Win32::System::Com::*;
-use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows_sys::Win32::System::DataExchange::{
+    IsClipboardFormatAvailable, RegisterClipboardFormatW,
+};
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
@@ -98,6 +100,30 @@ pub unsafe fn dropped_files(data: *mut c_void) -> Vec<PathBuf> {
 /// found.
 pub fn data_object_for(paths: &[PathBuf]) -> Option<Com> {
     bind(&shell_items(paths)?, &BHID_DataObject, &IID_IDATAOBJECT)
+}
+
+/// Marks what Windows has just put on the clipboard for these items as cut, not copied. It leaves
+/// that out for items in a ZIP file.
+pub fn mark_as_cut(paths: &[PathBuf]) {
+    let name = CFSTR_PREFERREDDROPEFFECT;
+    if unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(name)) } != 0 {
+        return;
+    }
+    let Some(items) = data_object_for(paths) else {
+        return;
+    };
+    // The items' own data object may not take any more formats. One around it does.
+    let wrapped = get(|out| unsafe {
+        SHCreateDataObject(null_mut(), 0, null_mut(), items.0, &IID_IDATAOBJECT, out)
+    });
+    if let Ok(data) = wrapped {
+        unsafe {
+            set_data(data.0, name, &DROPEFFECT_MOVE);
+            if !bytes(data.0, name).is_empty() {
+                OleSetClipboard(data.0);
+            }
+        }
+    }
 }
 
 /// Has an IShellItemArray make something for its items, of the kind that both ids name.

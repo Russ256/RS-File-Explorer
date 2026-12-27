@@ -148,16 +148,16 @@ try {
         $place = [array]::IndexOf($names, 'Linked')
         $place -ge 0 -and $place -lt [array]::IndexOf($names, 'This PC')
     }
-    foreach ($what in 'Copy', 'Cut') {
+    # Not named $what, which Check has one of too.
+    foreach ($command in 'Copy', 'Cut') {
         [System.Windows.Forms.Clipboard]::Clear()
         Click-InTree 'Linked' -Right
         Click-Menu 'Show more options'
-        Click-Menu $what
-        Check "$what there is of the folder of a link" {
+        Click-Menu $command
+        Check "$command there is of the folder of a link" {
             [System.Windows.Forms.Clipboard]::GetFileDropList() -contains $linked -and
-                (Test-Cut) -eq ($what -eq 'Cut')
+                (Test-Cut) -eq ($command -eq 'Cut')
         }
-        Write-Host "      effect: $(Get-ClipboardEffect), formats: $([System.Windows.Forms.Clipboard]::GetDataObject().GetFormats() -join ', ')"
     }
     [System.Windows.Forms.Clipboard]::Clear()
     Click-InTree 'Linked' -Right

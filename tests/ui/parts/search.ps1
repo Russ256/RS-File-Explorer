@@ -225,7 +225,8 @@ function Get-Boxes { "$('Index', 'System', 'Archives', 'Contents' | ForEach-Obje
 New-Item -ItemType Directory "$folder\packing\In zebraword" | Out-Null
 Set-Content "$folder\packing\In zebraword\zebraword packed.txt" 'packed'
 Set-Content "$folder\packing\zebraword run.bat" '@echo ran'
-Compress-Archive "$folder\packing\*" "$folder\pack.zip"
+# Not with Compress-Archive, which puts \ in the names here. Windows can't delete such files.
+& "$env:SystemRoot\System32\tar.exe" -a -c -f "$folder\pack.zip" -C "$folder\packing" 'In zebraword' 'zebraword run.bat'
 Remove-Item -Recurse "$folder\packing"
 Set-Content "$folder\pack.zip" -Stream 'Zone.Identifier' "[ZoneTransfer]`r`nZoneId=3"
 Set-Content "$folder\zebraword plain.txt" 'plain'
@@ -316,9 +317,8 @@ Click-Item 'zebraword packed.txt' -Right
 Click-Menu 'Show more options'
 Click-Menu 'Cut'
 Check 'Cut there cuts a file in a ZIP file' {
-    [System.Windows.Forms.Clipboard]::ContainsData('Shell IDList Array') -and (Test-Cut)
+    [System.Windows.Forms.Clipboard]::ContainsData('FileContents') -and (Test-Cut)
 }
-Write-Host "      effect: $(Get-ClipboardEffect), formats: $([System.Windows.Forms.Clipboard]::GetDataObject().GetFormats() -join ', ')"
 [System.Windows.Forms.Clipboard]::Clear()
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $inZip = {
