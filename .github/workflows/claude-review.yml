@@ -1,6 +1,7 @@
 # Claude reviews each pull request once, when it is opened or marked ready for review, and again
 # if it is reopened. It doesn't review again after each push, to save usage: comment
 # "@claude review" for that.
+# It doesn't review pull requests from forks, as GitHub gives those no secrets to sign in with.
 # README.md says what has to be set up.
 name: Claude review
 
@@ -16,7 +17,9 @@ concurrency:
 
 jobs:
   review:
-    if: ${{ !github.event.pull_request.draft && github.event.sender.type != 'Bot' }}
+    if: >-
+      !github.event.pull_request.draft && github.event.sender.type != 'Bot' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

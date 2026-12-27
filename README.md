@@ -2,6 +2,16 @@
 
 A small, fast file explorer for Windows, written in Rust.
 
+![The Home page, with the Quick access folders, recent files and the tree of drives](assets/screenshot.png)
+
+## Download
+
+Get `rs-file-explorer.exe` from the [latest release](https://github.com/Russ256/RS-File-Explorer/releases/latest)
+and run it. It is one small file for 64-bit Windows, with nothing to install. The program isn't
+signed, so Windows may warn about it the first time: click More info and then Run anyway.
+
+## What it looks like
+
 The window is split in two:
 
 - **Left:** Home, OneDrive if you use it, and your Quick access links, as in Explorer, and under them This PC, with the drives on the computer inside it, as a tree. If you have the Windows Subsystem for Linux (WSL), Linux is under that, as in Explorer, with your distributions inside it. All of it scrolls as one, as in Explorer. Expand a drive or folder to see its subfolders. The row under the mouse is highlighted, as in Explorer.
@@ -100,7 +110,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Find where a search result is | Right-click it and pick Open file location: goes to its folder and selects it there |
 | Delete | Right-click and click Delete in its row of buttons, or press the Delete key. Items go to the Recycle Bin |
 | Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options. The Folder Options box has General, View and Search tabs, as in File Explorer. OK applies what was changed and closes the box, Apply leaves it open. Most of them are [shared with File Explorer](#settings-shared-with-file-explorer) |
-| See the app's version | Click ⋯ at the end of the toolbar and pick About |
+| See the app's version | Click ⋯ at the end of the toolbar and pick About, which also has a link to this page on GitHub |
 | Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
 | Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the buttons on the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut. A drive can be copied, into a folder with its name, but not cut |
 | Copy as path | Right-click and pick Copy as path, click ⋯ on the toolbar and pick Copy path, or press Ctrl+Shift+C: puts the full path in quotes on the clipboard, one line per item, as Explorer does |
@@ -130,7 +140,9 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 
 The folder being shown updates by itself when something outside the app changes it: files and
 folders that are added, deleted, renamed or saved show up within about a second, keeping
-the selection and scroll position. If the folder itself is deleted or renamed, the
+the selection and scroll position. So do folders in the navigation pane, wherever they are,
+except that those made without telling Windows' shell, such as from a command prompt, can
+wait until you switch back to the app. If the folder itself is deleted or renamed, the
 folder above it is shown. Some network drives don't report changes; use Refresh there. In
 OneDrive and other cloud folders, Windows can miss changes, deletions above all, so the app
 also checks once a second, and when you switch back to it from another app.
@@ -212,10 +224,11 @@ merged (`.github/workflows/ci.yml`).
 
 Claude reviews each pull request when it is opened or marked ready for review
 (`claude-review.yml`), and then shows in its Reviewers list. If it is opened with conflicts, the
-review comes when they are resolved. Claude doesn't review drafts, or pull requests that change
-`claude-review.yml` itself. To have it look again after changes, comment `@claude review`. Mention
-`@claude` in any pull request or issue to ask it a question or have it change the code
-(`claude.yml`).
+review comes when they are resolved. Claude doesn't review drafts, pull requests from forks, or
+pull requests that change `claude-review.yml` itself. To have it look again after changes, comment
+`@claude review`. Mention `@claude` in a pull request or issue to ask it a question or have it change
+the code (`claude.yml`). Only people who can write to the repository can do that, and not on pull
+requests from forks.
 
 The reviews need two things set up once:
 
@@ -233,3 +246,11 @@ merged since the last release.
 
 The version in `Cargo.toml` is only for builds made by hand: the workflow uses the one typed in,
 and doesn't change the file.
+
+## Licence
+
+Copyright (C) 2026 Russell
+
+RS File Explorer is free software under the [GNU General Public License, version 3](LICENSE). You may
+use, change and share it, also for money, but whoever gets a copy or a changed version from you must
+be able to get its source code under the same licence. It comes with no warranty.

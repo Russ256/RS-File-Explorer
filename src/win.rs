@@ -47,7 +47,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::core::{GUID, PCWSTR, w};
+use windows_sys::core::{GUID, HRESULT, PCWSTR, w};
 
 use crate::archive;
 use crate::classic_menu::{self, DriveCommand, Errand, Prepared};
@@ -123,7 +123,7 @@ const TIMER_KEEP_FAILED: usize = 11;
 /// Runs from when a drive came or went until there is a good moment to show that.
 const TIMER_DRIVES_CHANGED: usize = 12;
 /// Runs from when a drive was read until there is a good moment to show that.
-const TIMER_DRIVES_READ: usize = 13;
+const TIMER_DRIVES_READ: usize = 15;
 /// How long to wait first, in ms: Windows tells of it before it has the drive's name, and a disk
 /// can have several.
 const DRIVES_CHANGED_DELAY: u32 = 500;
@@ -133,6 +133,15 @@ const TREE_STATES_EVERY: u32 = 10_000;
 /// How long to wait after a change before updating, in ms, so a burst (many files being
 /// copied in, say) is one update. Folders that are slow to read are left longer.
 const FOLDER_CHANGED_DELAY: u32 = 250;
+/// Updates the branches of the navigation pane shortly after folders in them came, went or were
+/// renamed (see `watch_branches`). Handled in the message loop, like the folder timer.
+const TIMER_BRANCHES_CHANGED: usize = 13;
+/// Runs for a while after a change, to look for others that Windows didn't tell of (see
+/// `App::look_again`).
+const TIMER_LOOK_AGAIN: usize = 14;
+/// How often it looks, in ms, and how many times. Windows can miss changes for three seconds.
+const LOOK_AGAIN_EVERY: u32 = 500;
+const LOOKS: u32 = 10;
 /// Makes the list ask again what to say when it is empty. windows-sys doesn't have it.
 const LVM_RESETEMPTYTEXT: u32 = LVM_FIRST + 84;
 /// Any part of an item: its icon, its name or its state image.
@@ -292,6 +301,10 @@ const WM_KEEP_FAILED: u32 = WM_APP + 18;
 /// from the New menu on it.
 const WM_CLASSIC_MENU: u32 = WM_APP + 19;
 const WM_CLASSIC_MADE: u32 = WM_APP + 20;
+/// Posted to ourselves when branches of the navigation pane may have been filled or taken away.
+const WM_WATCH_BRANCHES: u32 = WM_APP + 21;
+/// Sent by the shell when a folder in one of those branches came, went or was renamed.
+const WM_BRANCH_CHANGED: u32 = WM_APP + 22;
 
 // The right-click menu's commands. "Open with" has its own, from 1000 up, and New from 2000.
 const MENU_OPEN: i32 = 1;
@@ -809,8 +822,16 @@ struct App {
     /// The shell's change notifications for the folder being shown and the one holding it
     /// (0 if there are none).
     watches: Cell<[u32; 2]>,
-    /// What `cloud::last_change` had for the folder being shown, if it is in a cloud.
-    cloud_change: Cell<Option<i64>>,
+    /// The folders whose branches in the navigation pane have been read (see `watch_branches`).
+    branch_watches: RefCell<Vec<BranchWatch>>,
+    /// Set while `WM_WATCH_BRANCHES` is on its way.
+    watching_branches: Cell<bool>,
+    /// The folders whose branches are to be read again when `TIMER_BRANCHES_CHANGED` goes off.
+    changed_branches: RefCell<Vec<PathBuf>>,
+    /// What `App::last_change` had for the folder being shown when it was last read.
+    shown_change: Cell<Option<i64>>,
+    /// How many times `TIMER_LOOK_AGAIN` is still to go off.
+    looks_left: Cell<u32>,
     /// Set while `TIMER_FOLDER_CHANGED` is running.
     update_waiting: Cell<bool>,
     /// Set when the folder being shown must be re-read, not just checked to still exist.
@@ -2633,6 +2654,7 @@ impl App {
             self.insert_folder(item, &path, folder);
         }
         send(self.tree, WM_SETREDRAW, 1, 0);
+        self.branches_changed();
     }
 
     /// Adds a subfolder of `parent` (whose path is `path`) to the tree.
@@ -3981,6 +4003,171 @@ impl App {
 
     // ---- Changes made outside this window ----
 
+    /// Asks the shell to send `message` when any of `events` happens in `folder`, as told by
+    /// `sources`, or if `recursive`, in anything in it. Returns the number to stop it with, or 0 if
+    /// it can't be watched.
+    fn watch(
+        &self,
+        folder: &Path,
+        recursive: bool,
+        sources: i32,
+        events: u32,
+        message: u32,
+    ) -> u32 {
+        unsafe {
+            let pidl = ILCreateFromPathW(wide_path(folder).as_ptr());
+            if pidl.is_null() {
+                return 0;
+            }
+            let entry = SHChangeNotifyEntry {
+                pidl,
+                fRecursive: recursive as i32,
+            };
+            let id = SHChangeNotifyRegister(
+                self.main,
+                sources | SHCNRF_NewDelivery,
+                events as i32,
+                message,
+                1,
+                &entry,
+            );
+            ILFree(pidl);
+            id
+        }
+    }
+
+    /// Has the shell say when a folder comes, goes or is renamed in any folder whose branch in the
+    /// navigation pane has been read, and no longer in those whose branch is gone. Closed branches
+    /// count too, as they aren't read again when they are opened again.
+    ///
+    /// Only the shell's own changes are asked for, which are those of Explorer, this app and most
+    /// programs with windows. For the rest (`SHCNRF_InterruptLevel`) it would keep each folder
+    /// open, and Windows then refuses to let other programs rename the folders above.
+    /// `check_folders` finds what they did, when the user comes back from them.
+    fn watch_branches(&self) {
+        self.watching_branches.set(false);
+        let mut folders = Vec::new();
+        self.add_read_branches(tree_next(self.tree, TVGN_ROOT, 0), &mut folders);
+        let mut old = self.branch_watches.take();
+        let mut watches: Vec<BranchWatch> = Vec::new();
+        for folder in folders {
+            // One in a cloud can have two branches.
+            if watches.iter().any(|watch| watch.folder == folder) {
+                continue;
+            }
+            let watch = match old.iter().position(|watch| watch.folder == folder) {
+                Some(index) => old.swap_remove(index),
+                None => BranchWatch {
+                    id: self.watch(
+                        &folder,
+                        false,
+                        SHCNRF_ShellLevel,
+                        FOLDER_EVENTS,
+                        WM_BRANCH_CHANGED,
+                    ),
+                    change: self.last_change(&folder),
+                    folder,
+                },
+            };
+            watches.push(watch);
+        }
+        self.branch_watches.replace(watches);
+        stop_watches(old);
+    }
+
+    /// Looks for changes in the branches of the navigation pane that the shell didn't tell of, such
+    /// as those made in a command prompt. Called by `check_folders`.
+    fn check_branches(&self) {
+        let mut changed = Vec::new();
+        for watch in self.branch_watches.borrow_mut().iter_mut() {
+            let change = self.last_change(&watch.folder);
+            if watch.change != change {
+                watch.change = change;
+                changed.push(watch.folder.clone());
+            }
+        }
+        self.branches_event(changed);
+    }
+
+    /// Adds the folders of an item, those after it and those in them, if their branches have been
+    /// read. This PC isn't a folder, and asking about Linux could start it.
+    fn add_read_branches(&self, mut item: HTREEITEM, folders: &mut Vec<PathBuf>) {
+        while item != 0 {
+            let child = tree_next(self.tree, TVGN_CHILD, item);
+            // One that is open without anything in it has lost its last folder.
+            if item != self.linux() && (child != 0 || tree_is_open(self.tree, item)) {
+                let path = self.item_path(item);
+                if !path.as_os_str().is_empty() {
+                    folders.push(path);
+                }
+                self.add_read_branches(child, folders);
+            }
+            item = tree_next(self.tree, TVGN_NEXT, item);
+        }
+    }
+
+    /// Folders came, went or were renamed in these: update their branches in a moment, together
+    /// with what else changes before then.
+    fn branches_event(&self, folders: Vec<PathBuf>) {
+        let mut changed = self.changed_branches.borrow_mut();
+        let waiting = !changed.is_empty();
+        for folder in folders {
+            if !changed.contains(&folder) {
+                changed.push(folder);
+            }
+        }
+        if !waiting && !changed.is_empty() {
+            unsafe {
+                SetTimer(
+                    self.main,
+                    TIMER_BRANCHES_CHANGED,
+                    FOLDER_CHANGED_DELAY,
+                    None,
+                )
+            };
+        }
+    }
+
+    /// Brings the branches in which something changed up to date. Called when
+    /// `TIMER_BRANCHES_CHANGED` goes off, which it does again if this returns early.
+    fn update_branches(&self) {
+        if self.items_in_use() {
+            return;
+        }
+        unsafe { KillTimer(self.main, TIMER_BRANCHES_CHANGED) };
+        let changed = self.changed_branches.take();
+        let current = self.current.borrow().clone();
+        let above = |folder: &PathBuf| fs_model::names_under(&current, folder).is_some();
+        if changed.iter().any(above)
+            && let Err(err) = std::fs::metadata(&current)
+            && err.kind() == std::io::ErrorKind::NotFound
+        {
+            self.leave_missing_folder(&current);
+        }
+        let selected = self.selected_tree_item();
+        let in_panel = selected != 0 && !self.is_under_line(selected);
+        // Removing the selected folder from the tree would select, and show, another one.
+        let quiet = self.quiet_select.replace(true);
+        for folder in changed {
+            if self.find_items(&folder).is_empty() {
+                continue;
+            }
+            if let Ok(folders) = self.read_folder(&folder, true) {
+                self.sync_branch(&folder, &folders);
+            }
+        }
+        if selected != 0 && self.selected_tree_item() != selected {
+            // It is still there, but the name of a folder above it now has other capitals, say.
+            let current = self.current.borrow().clone();
+            if in_panel {
+                self.select_in_panel(&current);
+            } else {
+                self.select_tree_item(self.open_tree_to(&current).0);
+            }
+        }
+        self.quiet_select.set(quiet);
+    }
+
     /// Asks the shell to say when something changes in `folder`, instead of in the folder
     /// watched before. This is what Explorer uses. The shell pauses its watching when it
     /// renames, moves or deletes a folder above, or a drive is ejected, which a directory
@@ -3998,54 +4185,59 @@ impl App {
             false => SHCNE_DISKEVENTS | SHCNE_DRIVEREMOVED | SHCNE_MEDIAREMOVED,
         };
         // The folder holding it is watched too, to notice this one being renamed or deleted.
-        let watch = |path: &Path, message: u32| unsafe {
-            let pidl = ILCreateFromPathW(wide_path(path).as_ptr());
-            if pidl.is_null() {
-                return 0;
-            }
-            let entry = SHChangeNotifyEntry {
-                pidl,
-                fRecursive: this_pc as i32,
-            };
-            let id = SHChangeNotifyRegister(
-                self.main,
-                SHCNRF_InterruptLevel | SHCNRF_ShellLevel | SHCNRF_NewDelivery,
-                events as i32,
-                message,
-                1,
-                &entry,
-            );
-            ILFree(pidl);
-            id
-        };
+        let sources = SHCNRF_InterruptLevel | SHCNRF_ShellLevel;
         if this_pc {
             let folder = Path::new("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
-            self.watches.set([watch(folder, WM_FOLDER_CHANGED), 0]);
+            let id = self.watch(folder, true, sources, events, WM_FOLDER_CHANGED);
+            self.watches.set([id, 0]);
             return;
         }
+        let watch = |path: &Path, message: u32| self.watch(path, false, sources, events, message);
         self.watches.set([
             watch(folder, WM_FOLDER_CHANGED),
             folder
                 .parent()
                 .map_or(0, |parent| watch(parent, WM_PARENT_CHANGED)),
         ]);
+        self.shown_change.set(self.last_change(folder));
+        self.look_again();
         // The notices aren't enough in OneDrive's folders: a file deleted in Explorer stayed.
         if cloud::holding(&self.clouds.borrow(), folder).is_some() {
-            self.cloud_change.set(cloud::last_change(folder));
             unsafe { SetTimer(self.main, TIMER_CLOUD_CHANGED, CLOUD_CHANGED_EVERY, None) };
         }
     }
 
-    /// Notices a change in a cloud's folder that Windows didn't tell of. Called when
-    /// `TIMER_CLOUD_CHANGED` goes off.
-    fn check_cloud_folder(&self) {
-        if unsafe { IsIconic(self.main) } != 0 {
+    /// `cloud::last_change`, but None for a folder on a network, which may take long to answer,
+    /// unless it is a cloud's.
+    fn last_change(&self, folder: &Path) -> Option<i64> {
+        let in_cloud = cloud::holding(&self.clouds.borrow(), folder).is_some();
+        (in_cloud || is_local(folder)).then(|| cloud::last_change(folder))?
+    }
+
+    /// Notices a change in the folder being shown that Windows didn't tell of. Called when
+    /// `TIMER_CLOUD_CHANGED` goes off, and by `check_folders`.
+    fn check_shown_folder(&self) {
+        if unsafe { IsIconic(self.main) } != 0 || self.watches.get()[0] == 0 {
             return;
         }
-        let change = cloud::last_change(&self.current.borrow());
-        if self.cloud_change.replace(change) != change {
+        let change = self.last_change(&self.current.borrow());
+        if self.shown_change.replace(change) != change {
             self.folder_event(true);
         }
+    }
+
+    /// Notices changes in both panes that Windows didn't tell of.
+    fn check_folders(&self) {
+        self.check_shown_folder();
+        self.check_branches();
+    }
+
+    /// Has `check_folders` look a few times in the next seconds. After the shell renames, makes or
+    /// deletes something, here or in Explorer, Windows doesn't watch what other programs do for
+    /// about three seconds, and can lose what they did meanwhile.
+    fn look_again(&self) {
+        self.looks_left.set(LOOKS);
+        unsafe { SetTimer(self.main, TIMER_LOOK_AGAIN, LOOK_AGAIN_EVERY, None) };
     }
 
     fn stop_watching(&self) {
@@ -4066,6 +4258,11 @@ impl App {
     /// holding it): update in a moment. More changes before then don't put it off, so a
     /// long copy shows its progress.
     fn folder_event(&self, contents: bool) {
+        if self.showing_this_pc() {
+            // It isn't a folder that can be read again (see `read_drives`). This was about the
+            // one shown before.
+            return;
+        }
         if contents {
             self.contents_changed.set(true);
         }
@@ -4110,6 +4307,8 @@ impl App {
         if !contents {
             return;
         }
+        // Before reading, so that a change made in between isn't missed.
+        self.shown_change.set(self.last_change(&folder));
         if self.searching() {
             // Its subfolders aren't watched, so a change made in one by another app isn't seen.
             let started = Instant::now();
@@ -4403,8 +4602,9 @@ impl App {
             .collect();
         tree_set_has_children(self.tree, item, !missing.is_empty());
         let mut child = tree_next(self.tree, TVGN_CHILD, item);
-        if child == 0 {
-            // Not opened yet: `fill_branch` reads it when it is.
+        if child == 0 && !tree_is_open(self.tree, item) {
+            // Not opened yet: `fill_branch` reads it when it is. (One that is open without
+            // anything in it had lost all its subfolders, and so shows a new one at once.)
             return;
         }
         while child != 0 {
@@ -4604,6 +4804,14 @@ impl App {
     /// Has the tree drawn anew when it may have got a scroll bar or lost it, which moves the pins.
     fn rows_changed(&self) {
         unsafe { InvalidateRect(self.tree, null(), 1) };
+        self.branches_changed();
+    }
+
+    /// Has `watch_branches` look at what the tree has now, once this is done with it.
+    fn branches_changed(&self) {
+        if !self.watching_branches.replace(true) {
+            unsafe { PostMessageW(self.main, WM_WATCH_BRANCHES, 0, 0) };
+        }
     }
 
     /// Highlights an item besides the selected one, or none if it is 0: for a folder that has a
@@ -5668,25 +5876,58 @@ impl App {
     }
 
     /// About, on the See more menu: shows the app's version, which is `Cargo.toml`'s or, in a
-    /// release, the one that release.yml put there.
+    /// release, the one that release.yml put there, and a link to the page of its source code.
+    /// This is a task dialog, as a message box can't have links.
     fn show_about(&self) {
+        unsafe extern "system" fn on_event(
+            dialog: HWND,
+            event: u32,
+            _: WPARAM,
+            _: LPARAM,
+            _: isize,
+        ) -> HRESULT {
+            // There is only one link.
+            if event == TDN_HYPERLINK_CLICKED as u32 {
+                let page = wide(env!("CARGO_PKG_REPOSITORY"));
+                let open = w!("open");
+                unsafe {
+                    ShellExecuteW(dialog, open, page.as_ptr(), null(), null(), SW_SHOWNORMAL)
+                };
+            }
+            S_OK
+        }
+
         let focus = unsafe { GetFocus() };
         let text = wide(concat!(
-            "RS File Explorer\nVersion ",
-            env!("CARGO_PKG_VERSION")
+            "Version ",
+            env!("CARGO_PKG_VERSION"),
+            "\n\n<a href=\"",
+            env!("CARGO_PKG_REPOSITORY"),
+            "\">",
+            env!("CARGO_PKG_REPOSITORY"),
+            "</a>"
         ));
-        let message = MSGBOXPARAMSW {
-            cbSize: size_of::<MSGBOXPARAMSW>() as u32,
-            hwndOwner: self.main,
+        let about = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: self.main,
             hInstance: unsafe { GetModuleHandleW(null()) },
-            lpszText: text.as_ptr(),
-            lpszCaption: w!("About RS File Explorer"),
-            dwStyle: MB_OK | MB_USERICON,
-            lpszIcon: 1 as PCWSTR, // the app's icon (see build.rs)
+            // Without the second, Esc wouldn't close it.
+            dwFlags: TDF_ENABLE_HYPERLINKS
+                | TDF_ALLOW_DIALOG_CANCELLATION
+                | TDF_POSITION_RELATIVE_TO_WINDOW
+                | TDF_SIZE_TO_CONTENT,
+            dwCommonButtons: TDCBF_OK_BUTTON,
+            pszWindowTitle: w!("About RS File Explorer"),
+            Anonymous1: TASKDIALOGCONFIG_0 {
+                pszMainIcon: 1 as PCWSTR, // the app's icon (see build.rs)
+            },
+            pszMainInstruction: w!("RS File Explorer"),
+            pszContent: text.as_ptr(),
+            pfCallback: Some(on_event),
             ..Default::default()
         };
         unsafe {
-            MessageBoxIndirectW(&message);
+            TaskDialogIndirect(&about, null_mut(), null_mut(), null_mut());
             SetFocus(focus);
         }
     }
@@ -8158,6 +8399,7 @@ impl App {
             if parent != 0 {
                 send(self.tree, TVM_SORTCHILDREN, 0, parent);
             }
+            self.branches_changed();
         }
         // Paths that ran through the renamed folder now run through its new name.
         for list in [&self.back, &self.forward] {
@@ -10250,10 +10492,11 @@ impl App {
             unsafe {
                 SetTimer(hwnd, TIMER_DRIVES_CHANGED, DRIVES_CHANGED_DELAY, None);
             },
-            WM_TIMER if wparam == TIMER_CLOUD_CHANGED => self.check_cloud_folder(),
+            WM_TIMER if wparam == TIMER_CLOUD_CHANGED => self.check_shown_folder(),
             // Back from another app, which may have saved a file. That doesn't change its folder,
-            // so `check_cloud_folder` can't tell.
+            // so `check_shown_folder` can't tell.
             WM_ACTIVATEAPP if wparam != 0 => {
+                self.check_folders();
                 if self.showing_drives() {
                     self.read_drives();
                 }
@@ -10412,7 +10655,20 @@ impl App {
                 self.after_drag_out();
                 self.dragged_out.borrow_mut().clear();
             }
-            WM_FOLDER_CHANGED | WM_PARENT_CHANGED => {
+            WM_TIMER if wparam == TIMER_LOOK_AGAIN => {
+                let left = self.looks_left.get().saturating_sub(1);
+                self.looks_left.set(left);
+                if left == 0 {
+                    unsafe { KillTimer(hwnd, TIMER_LOOK_AGAIN) };
+                }
+                self.check_folders();
+            }
+            WM_PARENT_CHANGED => {
+                self.look_again();
+                self.branches_event(changed_in(wparam, lparam));
+                self.folder_event(false);
+            }
+            WM_FOLDER_CHANGED => {
                 // What changed doesn't matter, as the folder is re-read, but the shell's
                 // record of it must be opened and closed to be freed.
                 unsafe {
@@ -10432,8 +10688,14 @@ impl App {
                         self.read_drives();
                     }
                 } else {
-                    self.folder_event(msg == WM_FOLDER_CHANGED);
+                    self.look_again();
+                    self.folder_event(true);
                 }
+            }
+            WM_WATCH_BRANCHES => self.watch_branches(),
+            WM_BRANCH_CHANGED => {
+                self.look_again();
+                self.branches_event(changed_in(wparam, lparam));
             }
             // Also sent to the window that saved them, which finds nothing new.
             _ if msg == self.options_message => {
@@ -10442,6 +10704,7 @@ impl App {
             WM_DESTROY => unsafe {
                 self.save_column_widths();
                 self.stop_watching();
+                stop_watches(self.branch_watches.take());
                 let watching = self.quick_watch.replace(0);
                 if watching != 0 {
                     SHChangeNotifyDeregister(watching);
@@ -11203,6 +11466,69 @@ fn on_drop_event(pane: HWND, event: DropEvent) -> DROPEFFECT {
     })
 }
 
+/// A folder whose branch in the navigation pane has been read.
+struct BranchWatch {
+    folder: PathBuf,
+    /// The shell's change notification for it, or 0 if there is none.
+    id: u32,
+    /// What `App::last_change` last had for it.
+    change: Option<i64>,
+}
+
+/// What happens to folders, as the shell tells it.
+const FOLDER_EVENTS: u32 = SHCNE_MKDIR | SHCNE_RMDIR | SHCNE_RENAMEFOLDER | SHCNE_UPDATEDIR;
+
+/// Whether a folder is on a drive of this computer, and not on a network or in Linux.
+fn is_local(folder: &Path) -> bool {
+    let root = folder
+        .ancestors()
+        .last()
+        .unwrap_or(folder)
+        .to_string_lossy();
+    fs_model::is_drive_root(&root) && unsafe { GetDriveTypeW(wide(&root).as_ptr()) } != DRIVE_REMOTE
+}
+
+/// Ends what `App::watch_branches` started.
+fn stop_watches(watches: Vec<BranchWatch>) {
+    for watch in watches {
+        if watch.id != 0 {
+            unsafe { SHChangeNotifyDeregister(watch.id) };
+        }
+    }
+}
+
+/// The folders in which other folders came, went or were renamed, from the shell's message about
+/// a change.
+fn changed_in(wparam: WPARAM, lparam: LPARAM) -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    unsafe {
+        let mut items = null_mut();
+        let mut event = 0;
+        let lock =
+            SHChangeNotification_Lock(wparam as HANDLE, lparam as u32, &mut items, &mut event);
+        if lock.is_null() {
+            return folders;
+        }
+        let event = event as u32;
+        let count = match event {
+            // The second is its new name.
+            SHCNE_RENAMEFOLDER => 2,
+            _ if event & FOLDER_EVENTS != 0 => 1,
+            _ => 0,
+        };
+        for index in 0..count {
+            let item = *items.add(index);
+            let mut path = [0u16; MAX_PATH as usize];
+            if !item.is_null() && SHGetPathFromIDListW(item, path.as_mut_ptr()) != 0 {
+                let path = PathBuf::from(from_wide(&path));
+                folders.extend(fs_model::changed_folder(path, event == SHCNE_UPDATEDIR));
+            }
+        }
+        SHChangeNotification_Unlock(lock);
+    }
+    folders
+}
+
 /// Tells the shell a folder's contents changed, so other Explorer windows and the
 /// Recycle Bin update.
 fn notify_changed(folder: &Path) {
@@ -11619,6 +11945,7 @@ fn system_icons(size: u32) -> (HIMAGELIST, i32) {
 // windows-sys has these with a feature that isn't otherwise needed.
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
 
 /// Whether Windows' Disk Cleanup and Optimize Drives work on a drive, given by its root. Neither
 /// does on network drives and discs, and Disk Cleanup doesn't on USB sticks and cards.
@@ -12258,7 +12585,11 @@ pub fn run() {
             new_in: RefCell::new(None),
             drive_commands: RefCell::new(HashMap::new()),
             watches: Cell::new([0; 2]),
-            cloud_change: Cell::new(None),
+            branch_watches: RefCell::new(Vec::new()),
+            watching_branches: Cell::new(false),
+            changed_branches: RefCell::new(Vec::new()),
+            shown_change: Cell::new(None),
+            looks_left: Cell::new(0),
             update_waiting: Cell::new(false),
             contents_changed: Cell::new(false),
             read_time: Cell::new(Duration::ZERO),
@@ -12355,6 +12686,7 @@ pub fn run() {
                         | TIMER_KEEP_FAILED
                         | TIMER_DRIVES_CHANGED
                         | TIMER_DRIVES_READ
+                        | TIMER_BRANCHES_CHANGED
                 )
             {
                 APP.with(|cell| match cell.get() {
@@ -12364,6 +12696,7 @@ pub fn run() {
                     Some(app) if msg.wParam == TIMER_KEEP_FAILED => app.say_keep_failed(),
                     Some(app) if msg.wParam == TIMER_DRIVES_CHANGED => app.update_drives(),
                     Some(app) if msg.wParam == TIMER_DRIVES_READ => app.show_drives_read(),
+                    Some(app) if msg.wParam == TIMER_BRANCHES_CHANGED => app.update_branches(),
                     Some(app) => app.load_options(),
                     None => {}
                 });

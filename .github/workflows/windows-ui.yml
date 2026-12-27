@@ -60,7 +60,7 @@ jobs:
       matrix:
         include:
           - name: files
-            parts: files,linux,cloud,menus
+            parts: files,linux,cloud,menus,tree
           - name: search
             parts: search,home,drives
           - name: settings

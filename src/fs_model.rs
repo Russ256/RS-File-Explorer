@@ -787,6 +787,15 @@ pub fn names_under(path: &Path, folder: &Path) -> Option<Vec<String>> {
     Some(names.map(name).collect())
 }
 
+/// The folder whose list of folders is out of date after the shell told of a change to `path`: the
+/// one that holds it, or if anything in it can have changed (`whole`), that folder itself.
+pub fn changed_folder(path: PathBuf, whole: bool) -> Option<PathBuf> {
+    match whole {
+        true => Some(path),
+        false => path.parent().map(Path::to_path_buf),
+    }
+}
+
 /// Whether a cloud's folder is one of OneDrive's, which are always called "OneDrive" or, for work
 /// accounts, "OneDrive - Contoso". In the navigation pane they can have other names.
 pub fn is_onedrive(folder: &Path) -> bool {
@@ -3538,6 +3547,14 @@ mod tests {
             crumbs("Dropbox", "/Ann/Dropbox", &[]),
             [part("Dropbox", "/Ann/Dropbox")]
         );
+    }
+
+    #[test]
+    fn finds_the_folder_that_changed() {
+        let path = || PathBuf::from("/Photos/Trips");
+        assert_eq!(changed_folder(path(), false), Some("/Photos".into()));
+        assert_eq!(changed_folder(path(), true), Some(path()));
+        assert_eq!(changed_folder("/".into(), false), None);
     }
 
     #[test]

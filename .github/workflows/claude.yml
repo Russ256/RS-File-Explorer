@@ -1,6 +1,7 @@
 # Claude answers comments on pull requests and issues that mention @claude. It can also change
 # the code: on a pull request it pushes to its branch, and for an issue it makes a new branch.
-# Only people who can write to the repository can ask.
+# Only people who can write to the repository can ask, and not on pull requests from forks: the
+# code there is a stranger's, and this job can write to the repository.
 #
 # The action's own handling of mentions (which it uses without a prompt) stops on pull requests
 # here, because it expects 40-digit commit ids and this repository has 64-digit (SHA-256) ones.
@@ -19,9 +20,13 @@ on:
 
 jobs:
   claude:
-    # Not for comments by bots, so that Claude's own can't start it.
+    # Not for comments by bots, so that Claude's own can't start it, nor by outsiders. The action
+    # checks that they can write to the repository, but only after the steps before it.
     if: >-
       github.event.sender.type != 'Bot' &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
+      github.event.comment.author_association || github.event.review.author_association ||
+      github.event.issue.author_association) &&
       (contains(github.event.comment.body, '@claude') ||
       contains(github.event.review.body, '@claude') ||
       (github.event_name == 'issues' &&
@@ -37,6 +42,18 @@ jobs:
       NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
       KIND: ${{ (github.event.pull_request || github.event.issue.pull_request) && 'pull request' || 'issue' }}
     steps:
+      - name: Refuse a pull request from a fork
+        if: env.KIND == 'pull request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fork=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" \
+            --jq '.head.repo.full_name != .base.repo.full_name')
+          if [ "$fork" != false ]; then
+            echo "::error::Claude doesn't work on pull requests from forks."
+            exit 1
+          fi
+
       - uses: actions/checkout@v7
 
       - name: Check out the pull request

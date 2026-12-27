@@ -21,7 +21,7 @@ use crate::fs_model::{Drive, Space};
 use crate::quick::IID_ISHELLITEM2;
 
 /// Posted to the window when a drive has been read. `lparam` is a `Box<Drive>`.
-pub const WM_DRIVE_READ: u32 = WM_APP + 21;
+pub const WM_DRIVE_READ: u32 = WM_APP + 23;
 
 /// What `GetDriveTypeW` gives for a network drive.
 const DRIVE_REMOTE: u32 = 4;
