@@ -518,6 +518,22 @@ public static class Native {
         return new int[] { with, without };
     }
 
+    // How many items of the open menu that can't be picked have a picture that Windows draws, not
+    // the app. It draws them on a black block on some PCs, but not on this one.
+    public static int GreyPicturesOfWindows() {
+        int count = 0;
+        IntPtr window = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32768", null);
+        IntPtr menu = SendMessageW(window, 0x01E1 /* MN_GETHMENU */, IntPtr.Zero, IntPtr.Zero);
+        for (int i = 0; i < GetMenuItemCount(menu); i++) {
+            MENUITEMINFO info = new MENUITEMINFO();
+            info.Size = Marshal.SizeOf(info);
+            info.Mask = 0x100 | 0x80 | 1; // MIIM_FTYPE, MIIM_BITMAP, MIIM_STATE
+            if (!GetMenuItemInfoW(menu, i, true, ref info) || (info.Type & 0x800) != 0) continue;
+            if ((info.State & 3) != 0 && info.Bitmap != (IntPtr)(-1) /* HBMMENU_CALLBACK */) count++;
+        }
+        return count;
+    }
+
     // The middle of the Name heading of the list.
     public static int[] Heading(IntPtr main) {
         RECT rect;

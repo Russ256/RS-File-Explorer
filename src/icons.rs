@@ -342,17 +342,6 @@ pub fn tinted(alpha: u32, color: u32) -> u32 {
     alpha << 24 | part(0) << 16 | part(8) << 8 | part(16)
 }
 
-/// A pixel of a picture, multiplied by its alpha, laid over one of a background. Nothing shows
-/// through the result.
-pub fn over(pixel: u32, background: u32) -> u32 {
-    let through = 255 - (pixel >> 24);
-    let part = |shift: u32| {
-        let behind = ((background >> shift & 0xFF) * through + 127) / 255;
-        ((pixel >> shift & 0xFF) + behind).min(255) << shift
-    };
-    0xFF00_0000 | part(16) | part(8) | part(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,22 +351,6 @@ mod tests {
         assert_eq!(tinted(0, 0x0012_3456), 0);
         assert_eq!(tinted(255, 0x0012_3456), 0xFF56_3412);
         assert_eq!(tinted(128, 0x0000_00FF), 0x8080_0000);
-    }
-
-    #[test]
-    fn nothing_shows_through_a_picture_on_a_background() {
-        let background = 0x00F9_F8F7;
-        assert_eq!(over(0, background), 0xFFF9_F8F7);
-        assert_eq!(over(tinted(255, 0x0012_3456), background), 0xFF56_3412);
-        // Halfway between the grey and the background.
-        assert_eq!(over(tinted(128, 0x006D_6D6D), background), 0xFFB3_B3B2);
-        // An icon of another program may not be multiplied by its alpha.
-        assert_eq!(over(0x00FF_FFFF, background), 0xFFFF_FFFF);
-        let icon = draw(&for_view(View::Details), Mark::None, 16, 0, 0);
-        assert!(
-            icon.iter()
-                .all(|&pixel| over(pixel, background) >> 24 == 255)
-        );
     }
 
     #[test]

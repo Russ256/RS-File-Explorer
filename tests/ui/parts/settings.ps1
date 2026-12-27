@@ -207,6 +207,7 @@ try {
     Click-Button 'See more'
     Check 'a greyed-out item has a grey icon when the screen is scaled' { Test-GreyIcon 'Select none' }
     Write-Host "      $script:grey"
+    Check 'the app draws the icons of greyed-out items itself' { [Native]::GreyPicturesOfWindows() -eq 0 }
     Save-Screen '18-grey-icons-scaled'
     Send-Keys '{ESC}'
     [Native]::ScaleScreen(0) | Out-Null
