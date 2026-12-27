@@ -110,7 +110,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Find where a search result is | Right-click it and pick Open file location: goes to its folder and selects it there |
 | Delete | Right-click and click Delete in its row of buttons, or press the Delete key. Items go to the Recycle Bin |
 | Change the options | Click ⋯ (See more) at the end of the toolbar and pick Options. The Folder Options box has General, View and Search tabs, as in File Explorer. OK applies what was changed and closes the box, Apply leaves it open. Most of them are [shared with File Explorer](#settings-shared-with-file-explorer) |
-| See the app's version | Click ⋯ at the end of the toolbar and pick About |
+| See the app's version | Click ⋯ at the end of the toolbar and pick About, which also has a link to this page on GitHub |
 | Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
 | Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the buttons on the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut. A drive can be copied, into a folder with its name, but not cut |
 | Copy as path | Right-click and pick Copy as path, click ⋯ on the toolbar and pick Copy path, or press Ctrl+Shift+C: puts the full path in quotes on the clipboard, one line per item, as Explorer does |
