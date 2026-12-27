@@ -47,6 +47,7 @@ function Test-MoreProperties([string] $name) {
     }
     [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
     Focus-App
+    Check 'and the keys are for the list again after that' { [Native]::Keyboard($app.MainWindowHandle) -like 'focus: SysListView32*' }
 }
 
 # The buttons of Windows' question about public networks.
@@ -90,7 +91,8 @@ try {
     Save-Screen '32-network-off'
     Check 'nothing is found' { "$([Native]::Status($app.MainWindowHandle))" -match '^\s*0 items' }
     Click-InTree 'Network' -Right
-    Check 'Network can be expanded even so' { (Get-Names)[0] -eq 'Expand' }
+    # It is open if a computer was gone to before.
+    Check 'Network can be expanded even so' { (Get-Names)[0] -in 'Expand', 'Collapse' }
     Send-Keys '{ESC}'
     Click-Notice 'Close'
     Check 'the cross closes the bar' { -not (Get-Notice) }
@@ -144,7 +146,8 @@ try {
     if (Find-Item $computer) {
         Check 'Network shows a computer that appears' { Find-Item $computer }
         Check 'and says what it is' { (Get-Status $computer) -match 'Category: Computer' -or [Native]::Groups($app.MainWindowHandle) -ge 1 }
-        Send-Keys '{RIGHT}'
+        # Click-InTree would go to the computer.
+        if (-not (Find-InTree $computer)) { Send-Keys '{RIGHT}' }
         Check 'and has it in the navigation pane' { Find-InTree $computer }
         Save-Screen '32-network-on'
         # The process that looks is stopped as if it had crashed.

@@ -744,6 +744,8 @@ struct App {
     looking_again: Cell<bool>,
     /// A process to show the menu of a device with, while there are any on the page.
     device_menu: RefCell<Option<Ready>>,
+    /// The pane that had the focus when another window was last used.
+    was_focused: Cell<HWND>,
     /// See `set_waiting`.
     waiting: Cell<bool>,
     /// Whether to open Network in the tree once there is something in it.
@@ -11768,6 +11770,17 @@ impl App {
             WM_TIMER if wparam == TIMER_CLOUD_CHANGED => self.check_shown_folder(),
             // Back from another app, which may have saved a file. That doesn't change its folder,
             // so `check_shown_folder` can't tell.
+            // Windows gives the focus to the window itself when it is used again, and `WM_SETFOCUS` gives
+            // it back to the pane that had it.
+            WM_ACTIVATE => {
+                if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                    let focus = unsafe { GetFocus() };
+                    if [self.list, self.tiles, self.tree].contains(&focus) {
+                        self.was_focused.set(focus);
+                    }
+                }
+                return None;
+            }
             WM_ACTIVATEAPP if wparam != 0 => {
                 self.check_folders();
                 if self.showing_drives() {
@@ -11838,7 +11851,9 @@ impl App {
             }
             WM_PAINT => self.paint(hwnd),
             WM_SETFOCUS => {
+                let was = self.was_focused.replace(null_mut());
                 let pane = match self.options.get().navigation_pane {
+                    _ if unsafe { IsWindowVisible(was) } != 0 => was,
                     true => self.tree,
                     false => self.list,
                 };
@@ -13883,6 +13898,7 @@ pub fn run() {
             looking: RefCell::new(None),
             looking_again: Cell::new(false),
             device_menu: RefCell::new(None),
+            was_focused: Cell::new(null_mut()),
             waiting: Cell::new(false),
             network_opening: Cell::new(false),
             sharing: Cell::new(None),

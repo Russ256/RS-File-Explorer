@@ -21,6 +21,7 @@
 //! Compress to is on the app's own menu, but loads as much. Such a process does that as well
 //! (`Errand`), without a menu.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -35,6 +36,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::{PtInRect, ScreenToClient};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::DataExchange::{GetClipboardOwner, IsClipboardFormatAvailable};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -47,7 +49,9 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+};
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -425,7 +429,8 @@ pub fn track(owner: HWND, message: u32, made: u32, prepared: Prepared, place: PO
     });
 
     let mut has_opened = false;
-    // The messages of a right-click elsewhere, which are for the app once the menu is gone.
+    // The messages of a right-click elsewhere, which are for the app once the menu is gone. While it
+    // is open they come from `pass_right_click`.
     let mut elsewhere: Vec<MSG> = Vec::new();
     let pass_on = |elsewhere: Vec<MSG>| {
         for msg in elsewhere {
@@ -749,7 +754,20 @@ fn show_menu(lines: &mut dyn Iterator<Item = String>, references: Option<*mut i3
         SetForegroundWindow(window);
         tell(OPENED, "");
         let how = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+        RIGHT_CLICK.set(None);
+        let hook = SetWindowsHookExW(
+            WH_MSGFILTER,
+            Some(note_right_click),
+            null_mut(),
+            GetCurrentThreadId(),
+        );
         let picked = TrackPopupMenu(menu, how, place.x, place.y, 0, window, null()) as u32;
+        UnhookWindowsHookEx(hook);
+        if picked == 0
+            && let Some(mouse) = RIGHT_CLICK.get()
+        {
+            pass_right_click(app, mouse);
+        }
         // Before what was picked can open a window.
         SetForegroundWindow(app);
         if picked == 0 && is_used_again {
@@ -1062,6 +1080,52 @@ unsafe fn has_packaged(shell_menu: &Com, menu: HMENU, expected: &[String]) -> bo
         .map(|(_, verb)| verb)
         .collect();
     fs_model::has_packaged(&verbs, expected)
+}
+
+thread_local! {
+    /// Where the right mouse button was last pressed while the menu was open.
+    static RIGHT_CLICK: Cell<Option<POINT>> = const { Cell::new(None) };
+}
+
+/// Sees the messages that the open menu gets.
+unsafe extern "system" fn note_right_click(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if code == MSGF_MENU as i32 {
+            let msg = &*(lparam as *const MSG);
+            if matches!(msg.message, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK) {
+                RIGHT_CLICK.set(Some(msg.pt));
+            }
+        }
+        CallNextHookEx(null_mut(), code, wparam, lparam)
+    }
+}
+
+/// Gives the app a right-click in its window that closed the menu, as Windows only does that with a
+/// menu of the same process. `track` keeps it until the menu is gone.
+unsafe fn pass_right_click(app: HWND, mouse: POINT) {
+    unsafe {
+        let window = WindowFromPoint(mouse);
+        if window.is_null() || GetAncestor(window, GA_ROOT) != app {
+            return;
+        }
+        let mut place = mouse;
+        let mut inside: RECT = std::mem::zeroed();
+        ScreenToClient(window, &mut place);
+        GetClientRect(window, &mut inside);
+        if PtInRect(&inside, place) == 0 {
+            return;
+        }
+        let place = (place.x & 0xFFFF | place.y << 16) as LPARAM;
+        PostMessageW(window, WM_RBUTTONDOWN, 2 /* MK_RBUTTON */, place);
+        // If it is still down, the app gets that itself.
+        let button = match GetSystemMetrics(SM_SWAPBUTTON) {
+            0 => VK_RBUTTON,
+            _ => VK_LBUTTON,
+        };
+        if GetAsyncKeyState(button as i32) >= 0 {
+            PostMessageW(window, WM_RBUTTONUP, 0, place);
+        }
+    }
 }
 
 /// Has Expand or Collapse in place of Open, with a line under it, as Explorer's navigation pane
