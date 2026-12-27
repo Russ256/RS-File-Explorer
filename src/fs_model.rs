@@ -1754,6 +1754,71 @@ pub fn read_folder(
     Ok(entries)
 }
 
+/// An item that is copied or moved, for paste, drop and Redo.
+pub struct Transfer {
+    pub from: PathBuf,
+    pub is_dir: bool,
+    /// Where it is to go.
+    pub to: PathBuf,
+    /// Whether something was there before.
+    pub taken: bool,
+    /// The name it has in the folder that it went to. None if it was skipped or failed.
+    pub landed: Option<String>,
+}
+
+impl Transfer {
+    pub fn new(from: PathBuf, to: PathBuf, is_dir: bool) -> Transfer {
+        // If it can't be told, better not to have Undo take what is there for ours.
+        let taken = !matches!(fs::symlink_metadata(&to),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+        Transfer {
+            from,
+            is_dir,
+            to,
+            taken,
+            landed: None,
+        }
+    }
+
+    /// Notes that an item is in its place although Windows didn't say so, such as part of a
+    /// folder when the user cancelled. Not if something was there before.
+    pub fn look_for(&mut self) {
+        if self.landed.is_none() && !self.taken && self.to.exists() {
+            let name = self.to.file_name();
+            self.landed = name.map(|name| name.to_string_lossy().into_owned());
+        }
+    }
+
+    /// Where the item is now, if Undo can take it away from there without touching what was there
+    /// before. A copy that replaced a file can't be undone, as the file isn't there to be put
+    /// back, but one that was moved can go back to where it was. A folder that was there before
+    /// has its own files among the new ones.
+    pub fn can_undo(&self, cut: bool) -> Option<PathBuf> {
+        // Has another name if the user chose to keep both files.
+        let now = self.to.with_file_name(self.landed.as_ref()?);
+        let is_new = !self.taken || !recycle::same_path(&now, &self.to);
+        (is_new || (cut && !self.is_dir)).then_some(now)
+    }
+}
+
+/// Where an item called `name` goes that is pasted or dropped into `folder`. A name that is taken
+/// stays as it is, for Windows to ask what to do, except for a copy beside the original
+/// (`beside`) or if another of the items has it (`others`): those get a free name.
+pub fn destination(
+    folder: &Path,
+    name: &str,
+    is_dir: bool,
+    beside: bool,
+    others: &[Transfer],
+) -> PathBuf {
+    let to = folder.join(name);
+    let claimed = |p: &Path| others.iter().any(|other| recycle::same_path(&other.to, p));
+    if !beside && !claimed(&to) {
+        return to;
+    }
+    unique_destination(folder, name, is_dir, |p| p.exists() || claimed(p))
+}
+
 /// Where to paste an item called `name` into `folder` without overwriting anything:
 /// `name` itself if free, else Explorer-style "name - Copy", "name - Copy (2)" and so on.
 /// The " - Copy" goes before a file's extension. `taken` says whether a path is in use.
@@ -2395,6 +2460,13 @@ impl<A> History<A> {
     /// longer make sense.
     pub fn did(&mut self, action: A) {
         self.done.push(action);
+        self.undone.clear();
+    }
+
+    /// Something was done that can't be undone. Neither can what was done before it, as it may
+    /// have been to the files that are gone now.
+    pub fn did_for_good(&mut self) {
+        self.done.clear();
         self.undone.clear();
     }
 
@@ -3342,6 +3414,71 @@ mod tests {
     }
 
     #[test]
+    fn only_copies_beside_the_original_or_each_other_get_new_names() {
+        let root = std::env::temp_dir().join(format!("rsfe-destination-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "").unwrap();
+        let mut others = Vec::new();
+        // Windows asks about this one.
+        let to = destination(&root, "a.txt", false, false, &others);
+        assert_eq!(to, root.join("a.txt"));
+        others.push(Transfer::new("x/a.txt".into(), to, false));
+        assert!(others[0].taken);
+        assert_eq!(
+            destination(&root, "A.txt", false, false, &others),
+            root.join("A - Copy.txt")
+        );
+        assert_eq!(
+            destination(&root, "a.txt", false, true, &[]),
+            root.join("a - Copy.txt")
+        );
+        let free = destination(&root, "b.txt", false, false, &others);
+        assert_eq!(free, root.join("b.txt"));
+        let mut new = Transfer::new("x/b.txt".into(), free, false);
+        assert!(!new.taken);
+        // What is there afterwards is only ours if nothing was before.
+        new.look_for();
+        assert_eq!(new.landed, None);
+        fs::write(root.join("b.txt"), "").unwrap();
+        new.look_for();
+        assert_eq!(new.landed.as_deref(), Some("b.txt"));
+        others[0].look_for();
+        assert_eq!(others[0].landed, None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn undo_leaves_alone_what_was_there_before() {
+        let after = |taken, is_dir, landed: Option<&str>, cut| {
+            let item = Transfer {
+                from: "X/a".into(),
+                is_dir,
+                to: "D/a".into(),
+                taken,
+                landed: landed.map(str::to_owned),
+            };
+            item.can_undo(cut)
+        };
+        let at = |path: &str| Some(PathBuf::from(path));
+        for cut in [false, true] {
+            // Nothing was there.
+            assert_eq!(after(false, false, Some("a"), cut), at("D/a"));
+            assert_eq!(after(false, true, Some("a"), cut), at("D/a"));
+            // Skipped or cancelled.
+            assert_eq!(after(true, false, None, cut), None);
+            assert_eq!(after(false, false, None, cut), None);
+            // Both files kept.
+            assert_eq!(after(true, false, Some("a (2)"), cut), at("D/a (2)"));
+            // Added to a folder that was there.
+            assert_eq!(after(true, true, Some("A"), cut), None);
+        }
+        // Replaced.
+        assert_eq!(after(true, false, Some("A"), false), None);
+        assert_eq!(after(true, false, Some("a"), true), at("D/a"));
+    }
+
+    #[test]
     fn checks_new_names() {
         assert_eq!(validate_name("  report.txt  ").unwrap(), "report.txt");
         assert_eq!(validate_name("notes...").unwrap(), "notes");
@@ -4184,6 +4321,11 @@ mod tests {
         assert!(!history.can_redo());
         assert_eq!(history.take_done(), Some("delete"));
         assert_eq!(history.take_done(), Some("copy"));
+        history.did("move");
+        history.undid("copy");
+        history.did_for_good();
+        assert!(history.last_done().is_none());
+        assert!(!history.can_redo());
     }
 
     #[test]

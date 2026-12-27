@@ -8,7 +8,7 @@ param(
     [switch] $LogShots,
     # Which of the files in the parts folder to run, separated by commas. Each starts and ends with the
     # app showing the test folder, except home, which is last, so any of them can be left out.
-    [string] $Parts = 'files,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
+    [string] $Parts = 'files,replace,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -625,11 +625,14 @@ public static class Native {
     }
 
     // The names of the items in the branch of an item in the navigation pane, but not in theirs.
+    // Looks under This PC only: Windows adds a link with the same name to Quick access for a folder
+    // that is used often, and that has no branch.
     public static string[] Branch(IntPtr main, string name) {
         IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
         IAccessible all = Accessible(tree);
         List<Part> parts = new List<Part>();
-        IntPtr item = FindRow(tree, all, SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
+        IntPtr item = FindRow(tree, all, SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), "This PC");
+        item = FindRow(tree, all, item, name);
         if (item != IntPtr.Zero) item = SendMessageW(tree, 0x110A, (IntPtr)4 /* TVGN_CHILD */, item);
         for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1 /* TVGN_NEXT */, item))
             AddPart(all, (int)SendMessageW(tree, 0x112B /* TVM_MAPHTREEITEMTOACCID */, item, IntPtr.Zero), parts);
@@ -926,8 +929,12 @@ function Wait-Search {
 }
 
 # Drags one item in the list onto another, with the rest of what is selected.
-function Drag-Item([string] $name, [string] $onto) {
-    $from, $to = (Find-Item $name), (Find-Item $onto)
+function Drag-Item([string] $name, [string] $onto, [switch] $InTree) {
+    if ($InTree) {
+        [Native]::ShowRow($app.MainWindowHandle, $onto)
+        Wait-Quiet
+    }
+    $from, $to = (Find-Item $name), $(if ($InTree) { Find-InTree $onto } else { Find-Item $onto })
     $x, $y = ($from.Left + 40), ($from.Top + $from.Height / 2)
     $dx, $dy = ($to.Left + 40 - $x), ($to.Top + $to.Height / 2 - $y)
     [Native]::SetCursorPos($x, $y) | Out-Null
