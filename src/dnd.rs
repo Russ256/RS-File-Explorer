@@ -42,6 +42,9 @@ const DDWM_UPDATEWINDOW: u32 = WM_USER + 3;
 /// Keys held during a drag, as OLE reports them.
 pub const MK_SHIFT: u32 = 0x4;
 pub const MK_CONTROL: u32 = 0x8;
+pub const MK_ALT: u32 = 0x20;
+/// The right mouse button. It isn't among them any more when the items are dropped.
+pub const MK_RBUTTON: u32 = 0x2;
 
 fn hdrop_format() -> FORMATETC {
     FORMATETC {
@@ -346,6 +349,7 @@ pub const DROPIMAGE_INVALID: i32 = -1;
 pub const DROPIMAGE_NONE: i32 = 0;
 pub const DROPIMAGE_COPY: i32 = 1;
 pub const DROPIMAGE_MOVE: i32 = 2;
+pub const DROPIMAGE_LINK: i32 = 4;
 
 #[repr(C)]
 struct DropDescription {

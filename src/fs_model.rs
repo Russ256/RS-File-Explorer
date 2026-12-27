@@ -1754,6 +1754,71 @@ pub fn read_folder(
     Ok(entries)
 }
 
+/// An item that is copied or moved, for paste, drop and Redo.
+pub struct Transfer {
+    pub from: PathBuf,
+    pub is_dir: bool,
+    /// Where it is to go.
+    pub to: PathBuf,
+    /// Whether something was there before.
+    pub taken: bool,
+    /// The name it has in the folder that it went to. None if it was skipped or failed.
+    pub landed: Option<String>,
+}
+
+impl Transfer {
+    pub fn new(from: PathBuf, to: PathBuf, is_dir: bool) -> Transfer {
+        // If it can't be told, better not to have Undo take what is there for ours.
+        let taken = !matches!(fs::symlink_metadata(&to),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+        Transfer {
+            from,
+            is_dir,
+            to,
+            taken,
+            landed: None,
+        }
+    }
+
+    /// Notes that an item is in its place although Windows didn't say so, such as part of a
+    /// folder when the user cancelled. Not if something was there before.
+    pub fn look_for(&mut self) {
+        if self.landed.is_none() && !self.taken && self.to.exists() {
+            let name = self.to.file_name();
+            self.landed = name.map(|name| name.to_string_lossy().into_owned());
+        }
+    }
+
+    /// Where the item is now, if Undo can take it away from there without touching what was there
+    /// before. A copy that replaced a file can't be undone, as the file isn't there to be put
+    /// back, but one that was moved can go back to where it was. A folder that was there before
+    /// has its own files among the new ones.
+    pub fn can_undo(&self, cut: bool) -> Option<PathBuf> {
+        // Has another name if the user chose to keep both files.
+        let now = self.to.with_file_name(self.landed.as_ref()?);
+        let is_new = !self.taken || !recycle::same_path(&now, &self.to);
+        (is_new || (cut && !self.is_dir)).then_some(now)
+    }
+}
+
+/// Where an item called `name` goes that is pasted or dropped into `folder`. A name that is taken
+/// stays as it is, for Windows to ask what to do, except for a copy beside the original
+/// (`beside`) or if another of the items has it (`others`): those get a free name.
+pub fn destination(
+    folder: &Path,
+    name: &str,
+    is_dir: bool,
+    beside: bool,
+    others: &[Transfer],
+) -> PathBuf {
+    let to = folder.join(name);
+    let claimed = |p: &Path| others.iter().any(|other| recycle::same_path(&other.to, p));
+    if !beside && !claimed(&to) {
+        return to;
+    }
+    unique_destination(folder, name, is_dir, |p| p.exists() || claimed(p))
+}
+
 /// Where to paste an item called `name` into `folder` without overwriting anything:
 /// `name` itself if free, else Explorer-style "name - Copy", "name - Copy (2)" and so on.
 /// The " - Copy" goes before a file's extension. `taken` says whether a path is in use.
@@ -1918,16 +1983,47 @@ pub enum DropAction {
     None,
     Copy,
     Move,
+    /// Make shortcuts to the items.
+    Link,
+}
+
+/// The keys held during a drag.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DropKeys {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+/// What a drop with the right mouse button offers on its menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropChoices {
+    pub copy: bool,
+    pub cut: bool,
+    pub link: bool,
+}
+
+/// Those choices for a drop of `sources` on `folder`.
+pub fn drop_choices(sources: &[PathBuf], folder: &Path) -> DropChoices {
+    let can = |ctrl, shift, action| {
+        let alt = false;
+        drop_action(sources, folder, DropKeys { ctrl, shift, alt }) == action
+    };
+    DropChoices {
+        copy: can(true, false, DropAction::Copy),
+        cut: can(false, true, DropAction::Move),
+        link: can(true, true, DropAction::Link),
+    }
 }
 
 /// Explorer's rules for a drop of `sources` on `folder`: a move within one drive and a copy
-/// between drives; holding Ctrl copies and Shift moves. Nothing can go into itself or one
-/// of its own subfolders, and moving items to the folder they are already in does nothing.
-/// (Ctrl+Shift makes shortcuts in Explorer, which this app doesn't, so it is refused.)
-pub fn drop_action(sources: &[PathBuf], folder: &Path, ctrl: bool, shift: bool) -> DropAction {
+/// between drives; holding Ctrl copies, Shift moves, and both, or Alt, makes shortcuts. Nothing can
+/// be copied or moved into itself or one of its own subfolders, and moving items to the folder they are already in does nothing.
+pub fn drop_action(sources: &[PathBuf], folder: &Path, keys: DropKeys) -> DropAction {
+    let DropKeys { ctrl, shift, alt } = keys;
     let folder = normalise(folder);
     let holds_files = !folder.is_empty() && !is_linux_root(Path::new(&folder));
-    if sources.is_empty() || !holds_files || (ctrl && shift) {
+    if sources.is_empty() || !holds_files {
         return DropAction::None;
     }
     let sources: Vec<String> = sources.iter().map(|s| normalise(s)).collect();
@@ -1937,6 +2033,14 @@ pub fn drop_action(sources: &[PathBuf], folder: &Path, ctrl: bool, shift: bool) 
                 .strip_prefix(ancestor)
                 .is_some_and(|rest| rest.starts_with('\\') || ancestor.ends_with('\\'))
     };
+    if alt || (ctrl && shift) {
+        // Only a folder dropped on itself, as after a small slip of the mouse, does nothing.
+        return if sources.contains(&folder) {
+            DropAction::None
+        } else {
+            DropAction::Link
+        };
+    }
     if sources.iter().any(|s| inside(&folder, s)) {
         return DropAction::None;
     }
@@ -2398,6 +2502,13 @@ impl<A> History<A> {
         self.undone.clear();
     }
 
+    /// Something was done that can't be undone. Neither can what was done before it, as it may
+    /// have been to the files that are gone now.
+    pub fn did_for_good(&mut self) {
+        self.done.clear();
+        self.undone.clear();
+    }
+
     /// An action from `take_done` was undone.
     pub fn undid(&mut self, action: A) {
         self.undone.push(action);
@@ -2741,6 +2852,9 @@ pub enum ShellCommand {
     Copy,
     CopyPath,
     Paste,
+    /// Makes shortcuts to what was copied.
+    PasteShortcut,
+    CreateShortcut,
     Rename,
     Delete,
     Undo,
@@ -2758,16 +2872,22 @@ pub struct ShellCommands {
     /// For OneDrive and the Quick access links too.
     pub copy: bool,
     pub paste: bool,
+    /// What is on the clipboard was copied, not cut, and there is a folder for shortcuts to it.
+    pub paste_shortcut: bool,
+    /// Create shortcut. Not for what is in a ZIP file.
+    pub link: bool,
 }
 
 impl ShellCommand {
-    pub const ALL: [ShellCommand; 9] = [
+    pub const ALL: [ShellCommand; 11] = [
         ShellCommand::Open,
         ShellCommand::NewWindow,
         ShellCommand::Cut,
         ShellCommand::Copy,
         ShellCommand::CopyPath,
         ShellCommand::Paste,
+        ShellCommand::PasteShortcut,
+        ShellCommand::CreateShortcut,
         ShellCommand::Rename,
         ShellCommand::Delete,
         ShellCommand::Undo,
@@ -2785,6 +2905,8 @@ impl ShellCommand {
             "copy" if can.copy => ShellCommand::Copy,
             "copyaspath" => ShellCommand::CopyPath,
             "paste" if can.paste => ShellCommand::Paste,
+            "pastelink" if can.paste_shortcut => ShellCommand::PasteShortcut,
+            "link" if can.link => ShellCommand::CreateShortcut,
             "rename" if can.rename => ShellCommand::Rename,
             "delete" if can.change => ShellCommand::Delete,
             "undo" => ShellCommand::Undo,
@@ -3202,7 +3324,7 @@ mod tests {
     #[test]
     fn nothing_can_be_dropped_beside_the_linux_distributions() {
         let files = [PathBuf::from("C:\\a.txt")];
-        let drop = |folder: &str| drop_action(&files, Path::new(folder), false, false);
+        let drop = |folder: &str| drop_action(&files, Path::new(folder), DropKeys::default());
         assert_eq!(drop("\\\\wsl.localhost"), DropAction::None);
         assert_eq!(drop("\\\\wsl.localhost\\Ubuntu"), DropAction::Copy);
     }
@@ -3339,6 +3461,71 @@ mod tests {
             unique_destination(dir, ".gitignore", false, taken(&[".gitignore"])),
             dir.join(".gitignore - Copy")
         );
+    }
+
+    #[test]
+    fn only_copies_beside_the_original_or_each_other_get_new_names() {
+        let root = std::env::temp_dir().join(format!("rsfe-destination-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "").unwrap();
+        let mut others = Vec::new();
+        // Windows asks about this one.
+        let to = destination(&root, "a.txt", false, false, &others);
+        assert_eq!(to, root.join("a.txt"));
+        others.push(Transfer::new("x/a.txt".into(), to, false));
+        assert!(others[0].taken);
+        assert_eq!(
+            destination(&root, "A.txt", false, false, &others),
+            root.join("A - Copy.txt")
+        );
+        assert_eq!(
+            destination(&root, "a.txt", false, true, &[]),
+            root.join("a - Copy.txt")
+        );
+        let free = destination(&root, "b.txt", false, false, &others);
+        assert_eq!(free, root.join("b.txt"));
+        let mut new = Transfer::new("x/b.txt".into(), free, false);
+        assert!(!new.taken);
+        // What is there afterwards is only ours if nothing was before.
+        new.look_for();
+        assert_eq!(new.landed, None);
+        fs::write(root.join("b.txt"), "").unwrap();
+        new.look_for();
+        assert_eq!(new.landed.as_deref(), Some("b.txt"));
+        others[0].look_for();
+        assert_eq!(others[0].landed, None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn undo_leaves_alone_what_was_there_before() {
+        let after = |taken, is_dir, landed: Option<&str>, cut| {
+            let item = Transfer {
+                from: "X/a".into(),
+                is_dir,
+                to: "D/a".into(),
+                taken,
+                landed: landed.map(str::to_owned),
+            };
+            item.can_undo(cut)
+        };
+        let at = |path: &str| Some(PathBuf::from(path));
+        for cut in [false, true] {
+            // Nothing was there.
+            assert_eq!(after(false, false, Some("a"), cut), at("D/a"));
+            assert_eq!(after(false, true, Some("a"), cut), at("D/a"));
+            // Skipped or cancelled.
+            assert_eq!(after(true, false, None, cut), None);
+            assert_eq!(after(false, false, None, cut), None);
+            // Both files kept.
+            assert_eq!(after(true, false, Some("a (2)"), cut), at("D/a (2)"));
+            // Added to a folder that was there.
+            assert_eq!(after(true, true, Some("A"), cut), None);
+        }
+        // Replaced.
+        assert_eq!(after(true, false, Some("A"), false), None);
+        assert_eq!(after(true, false, Some("a"), true), at("D/a"));
     }
 
     #[test]
@@ -3741,6 +3928,10 @@ mod tests {
     #[test]
     fn drop_rules_follow_explorer() {
         use DropAction::*;
+        let drop_action = |sources: &[PathBuf], folder: &Path, ctrl, shift| {
+            let alt = false;
+            drop_action(sources, folder, DropKeys { ctrl, shift, alt })
+        };
         let p = |s: &str| PathBuf::from(s);
         let files = [p("C:\\Users\\me\\a.txt"), p("C:\\Users\\me\\b.txt")];
         // Same drive moves, another drive copies; Ctrl and Shift override.
@@ -3748,7 +3939,7 @@ mod tests {
         assert_eq!(drop_action(&files, &p("D:\\Backup"), false, false), Copy);
         assert_eq!(drop_action(&files, &p("C:\\Temp"), true, false), Copy);
         assert_eq!(drop_action(&files, &p("D:\\Backup"), false, true), Move);
-        assert_eq!(drop_action(&files, &p("C:\\Temp"), true, true), None);
+        assert_eq!(drop_action(&files, &p("C:\\Temp"), true, true), Link);
         // Drive letters and case don't matter.
         assert_eq!(drop_action(&files, &p("c:\\temp"), false, false), Move);
         // Moving into the folder the items are already in does nothing; copying makes copies.
@@ -3785,6 +3976,36 @@ mod tests {
         // Nothing to drop, or nowhere to drop it.
         assert_eq!(drop_action(&[], &p("C:\\Temp"), false, false), None);
         assert_eq!(drop_action(&files, &p(""), false, false), None);
+    }
+
+    #[test]
+    fn drops_that_make_shortcuts() {
+        let p = |s: &str| PathBuf::from(s);
+        let alt = DropKeys {
+            alt: true,
+            ..DropKeys::default()
+        };
+        let file = [p("C:\\Users\\me\\a.txt")];
+        let drop = |sources: &[PathBuf], folder| drop_action(sources, &p(folder), alt);
+        assert_eq!(drop(&file, "D:\\Backup"), DropAction::Link);
+        // Also next to the item, and for a folder in one of its own.
+        assert_eq!(drop(&file, "C:\\Users\\me"), DropAction::Link);
+        let folder = [p("C:\\Work")];
+        assert_eq!(drop(&folder, "C:\\Work\\Old"), DropAction::Link);
+        assert_eq!(drop(&folder, "c:\\work"), DropAction::None);
+        // This PC holds no files.
+        assert_eq!(drop(&file, ""), DropAction::None);
+
+        let choices = |sources: &[PathBuf], folder| {
+            let found = drop_choices(sources, &p(folder));
+            (found.copy, found.cut, found.link)
+        };
+        assert_eq!(choices(&file, "C:\\Temp"), (true, true, true));
+        // Where it is already, it can't be moved to.
+        assert_eq!(choices(&file, "C:\\Users\\me"), (true, false, true));
+        assert_eq!(choices(&folder, "C:\\Work\\Old"), (false, false, true));
+        assert_eq!(choices(&folder, "C:\\Work"), (false, false, false));
+        assert_eq!(choices(&file, ""), (false, false, false));
     }
 
     #[test]
@@ -4184,6 +4405,11 @@ mod tests {
         assert!(!history.can_redo());
         assert_eq!(history.take_done(), Some("delete"));
         assert_eq!(history.take_done(), Some("copy"));
+        history.did("move");
+        history.undid("copy");
+        history.did_for_good();
+        assert!(history.last_done().is_none());
+        assert!(!history.can_redo());
     }
 
     #[test]
@@ -4432,6 +4658,8 @@ mod tests {
             rename: true,
             copy: true,
             paste: true,
+            paste_shortcut: true,
+            link: true,
         };
         let command = |verb| ShellCommand::from_verb(verb, all);
         assert_eq!(command("Rename"), Some(ShellCommand::Rename));
@@ -4441,6 +4669,8 @@ mod tests {
         let files = ShellCommands { open: false, ..all };
         assert_eq!(ShellCommand::from_verb("open", files), None);
         assert_eq!(command("paste"), Some(ShellCommand::Paste));
+        assert_eq!(command("pastelink"), Some(ShellCommand::PasteShortcut));
+        assert_eq!(command("link"), Some(ShellCommand::CreateShortcut));
         // What the app can't do is left to Windows, which may be able to.
         let none = ShellCommands {
             open: false,
@@ -4448,6 +4678,8 @@ mod tests {
             rename: false,
             copy: false,
             paste: false,
+            paste_shortcut: false,
+            link: false,
         };
         // A drive.
         let drive = ShellCommands {
@@ -4462,7 +4694,16 @@ mod tests {
         let cloud = ShellCommands { copy: true, ..none };
         assert_eq!(ShellCommand::from_verb("copy", cloud), command("copy"));
         assert_eq!(ShellCommand::from_verb("rename", cloud), None);
-        for verb in ["open", "cut", "copy", "paste", "rename", "delete"] {
+        for verb in [
+            "open",
+            "cut",
+            "copy",
+            "paste",
+            "pastelink",
+            "link",
+            "rename",
+            "delete",
+        ] {
             assert_eq!(ShellCommand::from_verb(verb, none), None);
         }
         let path = Some(ShellCommand::CopyPath);
