@@ -32,7 +32,7 @@ use crate::fs_model::{self, MenuExtension, MenuItemKind};
 use crate::open_with;
 use crate::registry;
 
-const IID_IEXPLORERCOMMAND: GUID = GUID::from_u128(0xa08ce4d0_fa25_44ab_b57c_c7b1c323e0b9);
+pub const IID_IEXPLORERCOMMAND: GUID = GUID::from_u128(0xa08ce4d0_fa25_44ab_b57c_c7b1c323e0b9);
 
 /// The commands that these items can use. The menu's own must be below these.
 const FIRST: u32 = 3000;

@@ -50,7 +50,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, PCWSTR, w};
 
 use crate::archive;
-use crate::classic_menu;
+use crate::classic_menu::{self, Errand};
 use crate::cloud::{self, Cloud, Keep, Statuses, WM_CLOUD_STATUS};
 use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
 use crate::dnd::{self, DropEvent};
@@ -300,6 +300,11 @@ const MENU_RUN_AS_ADMIN: i32 = 14;
 const MENU_ALWAYS_KEEP: i32 = 15;
 const MENU_FREE_UP: i32 = 16;
 const MENU_MORE: i32 = 18;
+const MENU_PIN_TO_START: i32 = 19;
+const MENU_ZIP: i32 = 20;
+const MENU_7Z: i32 = 21;
+const MENU_TAR: i32 = 22;
+const MENU_COMPRESS_MORE: i32 = 23;
 /// The row of buttons, which gives the command of the one picked instead.
 const MENU_ROW: i32 = 17;
 /// The space above and below the icons of menus, which sets their items apart.
@@ -8281,6 +8286,33 @@ impl App {
                     let (text, picture) = pin_text(choice);
                     menu_icons.append(menu, MENU_PIN, text, glyph(picture), true);
                 }
+                if self.can_pin_to_start(target) {
+                    let text = w!("P&in to Start");
+                    menu_icons.append(menu, MENU_PIN_TO_START, text, glyph(w!("\u{E718}")), true);
+                }
+                if self.can_delete(target) {
+                    let picture = glyph(w!("\u{F012}"));
+                    if classic_menu::has_other_archives() {
+                        let kinds = CreatePopupMenu();
+                        for (command, text) in [
+                            (MENU_ZIP, w!("&ZIP File")),
+                            (MENU_7Z, w!("&7z File")),
+                            (MENU_TAR, w!("&TAR File")),
+                            (MENU_COMPRESS_MORE, w!("&Additional options")),
+                        ] {
+                            if command == MENU_COMPRESS_MORE {
+                                AppendMenuW(kinds, MF_SEPARATOR, 0, null());
+                            }
+                            AppendMenuW(kinds, MF_STRING, command as usize, text);
+                        }
+                        let position = GetMenuItemCount(menu) as u32;
+                        AppendMenuW(menu, MF_POPUP, kinds as usize, w!("Compre&ss to..."));
+                        menu_icons.add_unmarked(menu, position, picture, true);
+                    } else {
+                        let text = w!("Compre&ss to ZIP file");
+                        menu_icons.append(menu, MENU_ZIP, text, picture, true);
+                    }
+                }
                 if !is_home {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 }
@@ -8395,6 +8427,11 @@ impl App {
             (MENU_RENAME, _) => self.start_rename(target),
             (MENU_COPY_PATH, _) => self.copy_as_path(target),
             (MENU_PASTE, _) => self.paste_into(target),
+            (MENU_PIN_TO_START, _) => self.send_on(target, Errand::PinToStart),
+            (MENU_ZIP, _) => self.send_on(target, Errand::CompressToZip),
+            (MENU_7Z, _) => self.send_on(target, Errand::CompressTo7z),
+            (MENU_TAR, _) => self.send_on(target, Errand::CompressToTar),
+            (MENU_COMPRESS_MORE, _) => self.send_on(target, Errand::CompressMore),
             _ => {}
         }
     }
@@ -8411,6 +8448,39 @@ impl App {
             Target::Cloud(index) => self.open_cloud(index),
             Target::Home => self.go_home(),
             Target::CurrentFolder => {}
+        }
+    }
+
+    /// Has Windows do something with what the menu was for.
+    fn send_on(&self, target: Target, errand: Errand) {
+        let paths = self.menu_paths(target);
+        if !paths.is_empty() {
+            classic_menu::send_on(self.main, WM_CLASSIC_MADE, errand, &paths);
+        }
+    }
+
+    fn menu_paths(&self, target: Target) -> Vec<PathBuf> {
+        match target {
+            Target::Item(_) => self.selected_list_paths(),
+            _ => self.target_path(target).into_iter().collect(),
+        }
+    }
+
+    /// Whether Pin to Start is on the menu: for one folder, drive or program, as in Explorer. It is
+    /// there for those that are pinned too, as finding that out would take longer than the menu.
+    fn can_pin_to_start(&self, target: Target) -> bool {
+        match &self.menu_paths(target)[..] {
+            _ if self.archived_selected() && matches!(target, Target::Item(_)) => false,
+            [path] if self.folder_of(target).is_none() => {
+                let extension = path.extension();
+                extension.is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+            }
+            [path] => {
+                !matches!(target, Target::Home)
+                    && !path.as_os_str().is_empty()
+                    && fs_model::linux_path(path).is_none()
+            }
+            _ => false,
         }
     }
 
@@ -8475,8 +8545,7 @@ impl App {
         let is_this_pc = self.is_this_pc(target);
         let paths = match target {
             _ if is_this_pc => vec![PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")],
-            Target::Item(_) => self.selected_list_paths(),
-            _ => self.target_path(target).into_iter().collect(),
+            _ => self.menu_paths(target),
         };
         if paths.is_empty() || self.classic_menu_open.get() {
             return;

@@ -6,10 +6,15 @@
 //! It is told what the menu is for on its input. On its output it writes when the menu opens and,
 //! as soon as that closes, what was picked. What the app has too, such as Rename, is left to the
 //! app, and the process runs the rest, for as long as that takes.
+//!
+//! Some of Windows' commands are on the app's own menu too, but are part of extensions or load as
+//! much. Such a process does those as well (`Errand`), without a menu.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -18,7 +23,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Ole::{OleFlushClipboard, OleInitialize};
+use windows_sys::Win32::System::Ole::{DROPEFFECT_COPY, OleFlushClipboard, OleInitialize};
+use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessId, TerminateProcess,
 };
@@ -28,10 +34,12 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, w};
 
-use crate::com::{Com, from_wide, get, method, wide_path};
+use crate::com::{Com, create, from_wide, get, method, wide_path};
 use crate::dnd;
+use crate::extensions::IID_IEXPLORERCOMMAND;
 use crate::fs_model::{ShellCommand, ShellCommands};
 use crate::new_menu;
+use crate::registry;
 use crate::search;
 
 /// The argument that makes the app show this menu instead of opening a window.
@@ -80,6 +88,87 @@ pub struct Request {
     pub app_can: ShellCommands,
 }
 
+/// What Windows' first menu has too, but this process does without showing a menu.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Errand {
+    PinToStart,
+    CompressToZip,
+    CompressTo7z,
+    CompressToTar,
+    /// Windows' window for making an archive, with more choices.
+    CompressMore,
+}
+
+/// Each with what the process is told to do it.
+const ERRANDS: [(Errand, &str); 5] = [
+    (Errand::PinToStart, "pin"),
+    (Errand::CompressToZip, "zip"),
+    (Errand::CompressTo7z, "7z"),
+    (Errand::CompressToTar, "tar"),
+    (Errand::CompressMore, "more"),
+];
+
+/// Windows' own names for its commands, and their classes. Older versions only have ZIP.
+const COMMAND_STORE: &str =
+    "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell";
+const CLSID_COMPRESS_7Z: GUID = GUID::from_u128(0x21def7e5_832f_44d1_9109_e1161753b062);
+const CLSID_COMPRESS_TAR: GUID = GUID::from_u128(0x3da1a190_b430_49f5_86bf_765d29f7b9f0);
+const CLSID_COMPRESS_MORE: GUID = GUID::from_u128(0x812ee37b_5065_4c14_b0d1_a2266454b0c1);
+/// Makes a ZIP file of what is dropped on it, as Send to does.
+const CLSID_ZIP_TARGET: GUID = GUID::from_u128(0x888dca60_fc0a_11cf_8f0f_00c04fd7d062);
+const PIN_VERB: &str = "PinToStartScreen";
+
+/// An archive that is made this soon is named next. Later, the user may be doing something else.
+const SOON: Duration = Duration::from_secs(3);
+
+/// Whether this Windows can make archives other than ZIP files.
+pub fn has_other_archives() -> bool {
+    let key = format!("{COMMAND_STORE}\\Windows.CompressTo.7Z");
+    registry::read_text(HKEY_LOCAL_MACHINE, &key, w!("ExplorerCommandHandler")).is_some()
+}
+
+/// Has a process do something with some items, without waiting for it. `made` is as for `track`,
+/// for the archive.
+pub fn send_on(owner: HWND, made: u32, errand: Errand, paths: &[PathBuf]) {
+    let Some((process, mut input, output)) = search::start_process(&[ARG]) else {
+        return;
+    };
+    let Some((_, word)) = ERRANDS.iter().find(|(known, _)| *known == errand) else {
+        return;
+    };
+    // It can show a window.
+    unsafe { AllowSetForegroundWindow(GetProcessId(process.as_raw_handle())) };
+    let _ = input.write_all(format!("{word}\n{}", lines_of(paths)).as_bytes());
+    let window = owner as usize;
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            let Ok(line) = line else { break };
+            if let Some(path) = line.strip_prefix(MADE) {
+                post_made(window, made, path);
+            }
+        }
+    });
+}
+
+fn lines_of(paths: &[PathBuf]) -> String {
+    let mut text = String::new();
+    for path in paths {
+        text.push_str(&path.to_string_lossy());
+        text.push('\n');
+    }
+    text
+}
+
+/// Tells a window the path of something that was made.
+fn post_made(window: usize, message: u32, path: &str) {
+    let path = Box::into_raw(Box::new(PathBuf::from(path)));
+    unsafe {
+        if PostMessageW(window as HWND, message, 0, path as isize) == 0 {
+            drop(Box::from_raw(path));
+        }
+    }
+}
+
 /// What the thread that reads the output posts, as the wParam of the window's message. Higher
 /// ones are for the commands of `ShellCommand::ALL`.
 const ENDED: usize = 0;
@@ -104,10 +193,7 @@ pub fn track(owner: HWND, message: u32, made: u32, request: &Request) -> Option<
     let flags = flags.map(|flag| if flag { "1" } else { "0" }).join(" ");
     let POINT { x, y } = request.place;
     let mut text = format!("{} {x} {y} {flags}\n", owner as usize);
-    for path in &request.paths {
-        text.push_str(&path.to_string_lossy());
-        text.push('\n');
-    }
+    text.push_str(&lines_of(&request.paths));
     unsafe {
         // Its menu only works if its window can be the one in front.
         AllowSetForegroundWindow(id);
@@ -130,10 +216,7 @@ pub fn track(owner: HWND, message: u32, made: u32, request: &Request) -> Option<
                 let number = number.parse().unwrap_or(ENDED);
                 post(message, number, id as isize);
             } else if let Some(path) = line.strip_prefix(MADE) {
-                let path = Box::into_raw(Box::new(PathBuf::from(path)));
-                if !post(made, 0, path as isize) {
-                    drop(unsafe { Box::from_raw(path) });
-                }
+                post_made(window, made, path);
             }
         }
         post(message, ENDED, id as isize);
@@ -218,7 +301,11 @@ fn show() -> Option<()> {
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text).ok()?;
     let mut lines = text.lines();
-    let mut numbers = lines.next()?.split(' ').map(|n| n.parse::<isize>());
+    let first = lines.next()?;
+    if let Some(&(errand, _)) = ERRANDS.iter().find(|(_, word)| *word == first) {
+        return run_errand(errand, &lines.map(PathBuf::from).collect::<Vec<_>>());
+    }
+    let mut numbers = first.split(' ').map(|n| n.parse::<isize>());
     let mut number = || numbers.next()?.ok();
     let app = number()? as HWND;
     let place = POINT {
@@ -235,15 +322,7 @@ fn show() -> Option<()> {
     let paths: Vec<PathBuf> = lines.map(PathBuf::from).collect();
 
     unsafe {
-        OleInitialize(null());
-        // Extensions hold on to this while they are working, for the process not to end.
-        let references = Box::into_raw(Box::new(0));
-        let mut alive = null_mut();
-        if SHCreateThreadRef(references, &mut alive) >= 0 {
-            SHSetInstanceExplorer(alive);
-            SHSetThreadRef(alive);
-        }
-
+        let references = set_up();
         // Not the app's until the menu is ready: the app can't be used while a window that it owns
         // doesn't answer.
         let window = owner_window(app)?;
@@ -321,16 +400,123 @@ fn show() -> Option<()> {
         info.lpDirectoryW = folder.as_ref().map_or(null(), |folder| folder.as_ptr());
         info.nShow = SW_SHOWNORMAL;
         info.ptInvoke = place;
-        // IContextMenu::InvokeCommand
-        let invoke: unsafe extern "system" fn(
-            *mut c_void,
-            *const CMINVOKECOMMANDINFOEX,
-        ) -> HRESULT = method(shell_menu.0, 4);
         let before = references.read_volatile();
-        invoke(shell_menu.0, &info);
+        invoke(&shell_menu, &info);
         finish(|| references.read_volatile() > before);
     }
     Some(())
+}
+
+/// Prepares for extensions. They hold on to what this returns the count of while they are working,
+/// for the process not to end.
+unsafe fn set_up() -> *mut i32 {
+    unsafe {
+        OleInitialize(null());
+        let references = Box::into_raw(Box::new(0));
+        let mut alive = null_mut();
+        if SHCreateThreadRef(references, &mut alive) >= 0 {
+            SHSetInstanceExplorer(alive);
+            SHSetThreadRef(alive);
+        }
+        references
+    }
+}
+
+fn run_errand(errand: Errand, paths: &[PathBuf]) -> Option<()> {
+    let archives = |extension: &str| -> Vec<PathBuf> {
+        let folder = paths.first().and_then(|path| path.parent());
+        let entries = folder.and_then(|folder| std::fs::read_dir(folder).ok());
+        let paths = entries.into_iter().flatten().flatten().map(|e| e.path());
+        let is_one = |path: &PathBuf| {
+            let found = path.extension();
+            found.is_some_and(|found| found.eq_ignore_ascii_case(extension))
+        };
+        paths.filter(is_one).collect()
+    };
+    unsafe {
+        let references = set_up();
+        let before = references.read_volatile();
+        let is_held = || references.read_volatile() > before;
+        let (class, extension) = match errand {
+            Errand::PinToStart => {
+                let (menu, items) = make_menu(null_mut(), paths, false, CMF_NORMAL)?;
+                let pin = verbs(&menu, items).find(|(_, v)| v.eq_ignore_ascii_case(PIN_VERB))?;
+                let mut info: CMINVOKECOMMANDINFOEX = std::mem::zeroed();
+                info.cbSize = size_of::<CMINVOKECOMMANDINFOEX>() as u32;
+                info.lpVerb = (GetMenuItemID(items, pin.0 as i32) - FIRST) as usize as *const u8;
+                info.nShow = SW_SHOWNORMAL;
+                invoke(&menu, &info);
+                finish(is_held);
+                return Some(());
+            }
+            Errand::CompressToZip => (CLSID_ZIP_TARGET, "zip"),
+            Errand::CompressTo7z => (CLSID_COMPRESS_7Z, "7z"),
+            Errand::CompressToTar => (CLSID_COMPRESS_TAR, "tar"),
+            Errand::CompressMore => (CLSID_COMPRESS_MORE, ""),
+        };
+        let old = archives(extension);
+        if errand == Errand::CompressToZip {
+            drop_on(&class, &dnd::data_object_for(paths)?)?;
+        } else {
+            let items = dnd::shell_items(paths)?;
+            let command = create(&class, &IID_IEXPLORERCOMMAND).ok()?;
+            // IExplorerCommand::Invoke
+            let invoke: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+            ) -> HRESULT = method(command.0, 8);
+            invoke(command.0, items.0, null_mut());
+        }
+        let start = Instant::now();
+        let mut last = None;
+        while !extension.is_empty() && start.elapsed() < SOON {
+            wait_handling_messages(100);
+            let made = archives(extension).into_iter().find(|p| !old.contains(p));
+            // It can only be renamed once it is done: it stays as large, and nothing has it open.
+            let size = made.as_ref().and_then(|path| {
+                let file = OpenOptions::new().write(true).share_mode(0).open(path);
+                file.ok()?.metadata().ok().map(|meta| meta.len())
+            });
+            if let Some(made) = made
+                && size.is_some_and(|size| size > 0)
+                && size == last
+            {
+                tell(MADE, &made.to_string_lossy());
+                break;
+            }
+            last = size;
+        }
+        finish(is_held);
+    }
+    Some(())
+}
+
+/// Drops some items on an object of a class.
+unsafe fn drop_on(class: &GUID, items: &Com) -> Option<()> {
+    type Drag =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, u32, POINT, *mut u32) -> HRESULT;
+    const BUTTON: u32 = 1; // MK_LBUTTON
+    let target = create(class, &dnd::IID_IDROPTARGET).ok()?;
+    let nowhere = POINT { x: 0, y: 0 };
+    unsafe {
+        // IDropTarget::DragEnter and Drop
+        for index in [3, 6] {
+            let mut effect = DROPEFFECT_COPY;
+            let call: Drag = method(target.0, index);
+            if call(target.0, items.0, BUTTON, nowhere, &mut effect) < 0 {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+unsafe fn invoke(menu: &Com, info: &CMINVOKECOMMANDINFOEX) {
+    // IContextMenu::InvokeCommand
+    let invoke: unsafe extern "system" fn(*mut c_void, *const CMINVOKECOMMANDINFOEX) -> HRESULT =
+        unsafe { method(menu.0, 4) };
+    unsafe { invoke(menu.0, info) };
 }
 
 /// Makes the menu, as Windows has it and as one that can be shown.

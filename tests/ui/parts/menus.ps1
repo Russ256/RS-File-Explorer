@@ -43,6 +43,57 @@ Click-At $x $y -Right
 Check-MenuSpacing 'the column headings'
 Send-Keys '{ESC}'
 
+# Compress to and Pin to Start, which Windows does in a process of its own.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+Click-Item 'Alpha' -Right
+Click-Menu 'Compress to...'
+Check-MenuSpacing 'Compress to'
+Save-Screen '16-compress-to'
+Click-Menu 'ZIP File'
+Wait-Naming
+Send-Keys 'packed{ENTER}'
+Check 'Compress to makes a ZIP file, which can be named' {
+    if (-not (Test-Path "$folder\packed.zip")) { return $false }
+    $zip = [System.IO.Compression.ZipFile]::OpenRead("$folder\packed.zip")
+    try { "$($zip.Entries.FullName)" -like 'Alpha*' } finally { $zip.Dispose() }
+}
+Undo-Last
+Check 'and that can be undone' { Find-Item 'Alpha.zip' }
+Undo-Last
+Check 'as can making it' { -not (Find-Item 'Alpha.zip') -and -not (Test-Path "$folder\Alpha.zip") }
+foreach ($kind in 'TAR', '7z') {
+    Click-Item 'one.txt' -Right
+    Click-Menu 'Compress to...'
+    Click-Menu "$kind File"
+    Wait-Naming
+    Send-Keys '{ESC}'
+    $archive = "one.$($kind.ToLower())"
+    Check "and a $kind file" { (Find-Item $archive) -and (Get-Item "$folder\$archive").Length -gt 0 }
+    Remove-Item "$folder\$archive"
+    Check "the $kind file is gone" { -not (Find-Item $archive) }
+}
+Click-Item 'one.txt' -Right
+Check 'a text file has no Pin to Start' {
+    (Find-MenuItem 'Compress to...') -and -not (Find-MenuItem 'Pin to Start')
+}
+Send-Keys '{ESC}'
+Click-Item 'Alpha' -Right
+Click-Menu 'Pin to Start'
+# Windows' own menu tells whether it is pinned.
+$unpin = $false
+foreach ($try in 1..3) {
+    Start-Sleep 1
+    Click-Item 'Alpha' -Right
+    Click-Menu 'Show more options'
+    Wait-For { Find-MenuItem 'Copy as path' } | Out-Null
+    $unpin = [bool](Find-MenuItem 'Unpin from Start')
+    if ($unpin) { break }
+    Send-Keys '{ESC}'
+}
+Check 'Pin to Start pins a folder' { $unpin }
+if ($unpin) { Click-Menu 'Unpin from Start' }
+Focus-App
+
 # Size to fit. The columns are Name, Date modified, Type and Size.
 function Get-Widths { 0..3 | ForEach-Object { [Native]::ColumnWidth($app.MainWindowHandle, $_) } }
 function Set-Widths([int[]] $widths) {

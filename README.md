@@ -33,6 +33,10 @@ it with Left and Right and press Enter.
 The items of the right-click menus have icons and, on their right, the keys that do the same.
 The icon of Open is that of the app that will open the file. Every menu has the same spacing.
 
+Compress to makes a ZIP, 7z or TAR file of what is selected, beside it, which can then be named.
+Additional options opens Windows' own window for it, with more kinds. Versions of Windows whose
+Explorer only makes ZIP files have Compress to ZIP file instead.
+
 Other programs can add to the menu, as in Windows 11's Explorer. The commands of apps made for
 Windows 11's menu are on it, near the end; an app with several has them on a submenu under its
 name. Show more options, the last item, opens Windows' whole older menu with everything that is
@@ -95,6 +99,8 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Select all, none or the others | Ctrl+A selects everything in the right-hand list. Select all, Select none and Invert selection, which swaps what is selected with what isn't, are under ⋯ on the toolbar |
 | Copy, cut and paste | Ctrl+C, Ctrl+X, Ctrl+V, or the buttons on the right-click menu. Uses the Windows clipboard, so it works with Explorer too. Nothing is overwritten: a taken name gets " - Copy" added. Cut items show faded until they are pasted; Esc cancels a cut |
 | Copy as path | Right-click and pick Copy as path, click ⋯ on the toolbar and pick Copy path, or press Ctrl+Shift+C: puts the full path in quotes on the clipboard, one line per item, as Explorer does |
+| Make a ZIP file | Right-click what is to be in it, point at Compress to and pick ZIP File, 7z File or TAR File, then type a name or press Enter. Undo deletes it again |
+| Pin to Start | Right-click a folder, drive or program and pick Pin to Start. To take it off, pick Unpin from Start under Show more options, or on the Start menu itself |
 | Drag and drop | Drag files and folders onto a folder in the tree or list, onto OneDrive or a Quick access link, into the folder being shown, or to and from Explorer and other apps. As in Explorer, it moves within a drive and copies between drives; hold Ctrl to copy or Shift to move. The drag shows large icons with "Move to" or "Copy to" and the folder name under them. Hovering on a closed tree folder opens it, and dragging near the top or bottom edge scrolls. Undo reverses a drop made here |
 | Rename | F2, the Rename button on the right-click menu, or click the name of a selected item; type the new name and press Enter (Esc cancels) |
 | Undo | Ctrl+Z, or Undo in the right-click menu or under ⋯ on the toolbar: reverses the last delete, copy, move, rename or new item, one at a time |
