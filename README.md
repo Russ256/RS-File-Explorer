@@ -139,7 +139,9 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 
 The folder being shown updates by itself when something outside the app changes it: files and
 folders that are added, deleted, renamed or saved show up within about a second, keeping
-the selection and scroll position. If the folder itself is deleted or renamed, the
+the selection and scroll position. So do folders in the navigation pane, wherever they are,
+except that those made without telling Windows' shell, such as from a command prompt, can
+wait until you switch back to the app. If the folder itself is deleted or renamed, the
 folder above it is shown. Some network drives don't report changes; use Refresh there. In
 OneDrive and other cloud folders, Windows can miss changes, deletions above all, so the app
 also checks once a second, and when you switch back to it from another app.

@@ -594,6 +594,18 @@ public static class Native {
         return item != IntPtr.Zero && ((int)SendMessageW(tree, 0x1127, item, (IntPtr)0x20) & 0x20) != 0;
     }
 
+    // The names of the items in the branch of an item in the navigation pane, but not in theirs.
+    public static string[] Branch(IntPtr main, string name) {
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        IAccessible all = Accessible(tree);
+        List<Part> parts = new List<Part>();
+        IntPtr item = FindRow(tree, all, SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
+        if (item != IntPtr.Zero) item = SendMessageW(tree, 0x110A, (IntPtr)4 /* TVGN_CHILD */, item);
+        for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1 /* TVGN_NEXT */, item))
+            AddPart(all, (int)SendMessageW(tree, 0x112B /* TVM_MAPHTREEITEMTOACCID */, item, IntPtr.Zero), parts);
+        return parts.ConvertAll(part => part.Name).ToArray();
+    }
+
     // The same for the list in the Options dialog.
     public static void ShowOption(string name) {
         IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Folder Options");
