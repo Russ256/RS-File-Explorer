@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-RS File Explorer is a small Windows file explorer written directly on Win32 common controls through `windows-sys`. Low memory use and a small binary are the point of the project: there is no GUI framework, and `windows-sys` is the only runtime dependency. Behaviour is meant to match Windows Explorer. `README.md` lists every feature and shortcut, so update it when user-visible behaviour changes.
+RS File Explorer is a small Windows file explorer written directly on Win32 common controls through `windows-sys`. Low memory use and a small binary are the point of the project: there is no GUI framework, and `windows-sys` is the only runtime dependency. Behaviour is meant to match Windows Explorer. `README.md` is a short, friendly introduction for users, not a manual: change it when something it says is no longer true or a major feature is added, and don't explain there how to use each thing. `CONTRIBUTING.md` has building, reviews and releases.
 
 ## Commands
 
@@ -29,7 +29,7 @@ cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-`.github/workflows/ci.yml` runs the formatting check, the unit tests and Clippy (for the Windows target, with warnings as errors) on pull requests and `main`; run the same before pushing. `claude-review.yml` has Claude review pull requests, and `claude.yml` answers `@claude` in comments (`.github/claude-checkout-test.sh` tests which pull requests it may check out). `.github/workflows/release.yml` is run by hand to publish a release (see `README.md`); it stamps the version typed in, so `Cargo.toml`'s isn't raised for a release.
+`.github/workflows/ci.yml` runs the formatting check, the unit tests and Clippy (for the Windows target, with warnings as errors) on pull requests and `main`; run the same before pushing. `claude-review.yml` has Claude review pull requests, and `claude.yml` answers `@claude` in comments (`.github/claude-checkout-test.sh` tests which pull requests it may check out). `.github/workflows/release.yml` is run by hand to publish a release (see `CONTRIBUTING.md`); it stamps the version typed in, so `Cargo.toml`'s isn't raised for a release.
 
 ### UI tests
 
