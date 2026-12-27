@@ -62,7 +62,7 @@ jobs:
           - name: files
             parts: files,linux,cloud,menus
           - name: search
-            parts: search,home
+            parts: search,home,drives
           - name: settings
             parts: extensions,taskbar,settings,clicks
     name: ui (${{ matrix.name }})

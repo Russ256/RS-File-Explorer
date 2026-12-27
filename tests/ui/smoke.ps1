@@ -137,7 +137,9 @@ public static class Native {
 
     // Whether a name is being typed in the list.
     public static bool Naming(IntPtr main) {
-        return IsWindowVisible(SendMessageW(List(main), 0x1018 /* LVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero));
+        if (IsWindowVisible(SendMessageW(List(main), 0x1018 /* LVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero))) return true;
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        return IsWindowVisible(SendMessageW(tree, 0x110F /* TVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero));
     }
 
     [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO {

@@ -2324,6 +2324,32 @@ pub fn menu_process_is_done(last_used: Duration, last_held: Duration) -> bool {
     last_used >= LINGER && (last_held >= LINGER || last_used >= LONGEST_HELD)
 }
 
+/// Whether one of Windows' commands for a drive is on the first right-click menu too, as in
+/// Explorer: those of BitLocker (such as "encrypt-bde-elev" and "manage-bde"), Format and Eject.
+pub fn is_drive_command(verb: &str) -> bool {
+    let verb = verb.to_ascii_lowercase();
+    matches!(verb.as_str(), "format" | "eject") || verb.split('-').any(|part| part == "bde")
+}
+
+/// Which items of a folder's own menu, the one of its empty space, are put on the menu of its item
+/// in the navigation pane, as in Explorer. `known` is what is there already. Each item is its text
+/// and Windows' name for it.
+pub fn is_added_in_pane(text: &str, verb: &str, known: &[String]) -> bool {
+    // Those are for what the item menu has, or for the pane with the files.
+    let left_out = ["paste", "pastelink", "undo", "redo"];
+    !left_out.iter().any(|left| left.eq_ignore_ascii_case(verb))
+        && !known.contains(&text.replace('&', ""))
+}
+
+/// The name for the folder that a copy of a whole drive makes, from the drive's name, such as
+/// "Dev (D:)". It can't have the colon.
+pub fn drive_copy_name(shown: &str) -> String {
+    let name: String = (shown.chars())
+        .filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c))
+        .collect();
+    name.trim().to_owned()
+}
+
 /// What the app does itself when it is picked from "Show more options", which has Windows' own
 /// commands. It does them in its own window, can undo them, and shows what was cut.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2344,8 +2370,10 @@ pub enum ShellCommand {
 pub struct ShellCommands {
     /// It is one item that the app opens itself, such as a folder.
     pub open: bool,
-    /// Cut, Copy, Rename and Delete. Not for a drive, say, or what is in a ZIP file.
+    /// Cut and Delete. Not for a drive, say, or what is in a ZIP file.
     pub change: bool,
+    /// Copy and Rename, which are for drives too.
+    pub copy: bool,
     pub paste: bool,
 }
 
@@ -2371,10 +2399,10 @@ impl ShellCommand {
                 ShellCommand::NewWindow
             }
             "cut" if can.change => ShellCommand::Cut,
-            "copy" if can.change => ShellCommand::Copy,
+            "copy" if can.copy => ShellCommand::Copy,
             "copyaspath" => ShellCommand::CopyPath,
             "paste" if can.paste => ShellCommand::Paste,
-            "rename" if can.change => ShellCommand::Rename,
+            "rename" if can.copy => ShellCommand::Rename,
             "delete" if can.change => ShellCommand::Delete,
             "undo" => ShellCommand::Undo,
             _ => return None,
@@ -3869,6 +3897,35 @@ mod tests {
     }
 
     #[test]
+    fn drive_commands() {
+        for verb in ["format", "Eject", "encrypt-bde-elev", "manage-bde"] {
+            assert!(is_drive_command(verb), "{verb}");
+        }
+        for verb in ["", "open", "properties", "PowerShell7x64", "formatted"] {
+            assert!(!is_drive_command(verb), "{verb}");
+        }
+    }
+
+    #[test]
+    fn items_added_in_the_navigation_pane() {
+        let known = ["Give access to", "Properties"].map(str::to_owned);
+        assert!(is_added_in_pane("Open in &Terminal", "{9F156763}", &known));
+        assert!(is_added_in_pane("Ne&w", "New", &known));
+        assert!(!is_added_in_pane(
+            "&Give access to",
+            "Windows.Share",
+            &known
+        ));
+        assert!(!is_added_in_pane("&Paste", "paste", &known));
+    }
+
+    #[test]
+    fn names_for_copies_of_drives() {
+        assert_eq!(drive_copy_name("Dev (D:)"), "Dev (D)");
+        assert_eq!(drive_copy_name("a/b (E:)"), "ab (E)");
+    }
+
+    #[test]
     fn menu_process_ends() {
         let done =
             |used, held| menu_process_is_done(Duration::from_secs(used), Duration::from_secs(held));
@@ -3890,6 +3947,7 @@ mod tests {
         let all = ShellCommands {
             open: true,
             change: true,
+            copy: true,
             paste: true,
         };
         let command = |verb| ShellCommand::from_verb(verb, all);
@@ -3904,8 +3962,14 @@ mod tests {
         let none = ShellCommands {
             open: false,
             change: false,
+            copy: false,
             paste: false,
         };
+        // A drive.
+        let drive = ShellCommands { copy: true, ..none };
+        assert_eq!(ShellCommand::from_verb("rename", drive), command("rename"));
+        assert_eq!(ShellCommand::from_verb("copy", drive), command("copy"));
+        assert_eq!(ShellCommand::from_verb("delete", drive), None);
         for verb in ["open", "cut", "copy", "paste", "rename", "delete"] {
             assert_eq!(ShellCommand::from_verb(verb, none), None);
         }

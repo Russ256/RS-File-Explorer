@@ -10,6 +10,10 @@
 //! Making the menu can take over a second. So the app starts the process as soon as its own menu
 //! opens (`prepare`), and ends it if Show more options isn't picked there.
 //!
+//! The app's own menu for a drive has a few of Windows' commands too, such as Format. Which ones
+//! there are is only known from this menu, so the process writes them first, and can run one of
+//! them in place of showing the menu.
+//!
 //! Compress to is on the app's own menu, but loads as much. Such a process does that as well
 //! (`Errand`), without a menu.
 
@@ -23,9 +27,11 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{DROPEFFECT_COPY, OleFlushClipboard, OleInitialize};
@@ -34,13 +40,14 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessId, INFINITE,
     TerminateProcess,
 };
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, w};
 
-use crate::com::{Com, create, from_wide, get, method, wide_path};
+use crate::com::{Com, create, from_wide, from_wide_ptr, get, method, wide, wide_path};
 use crate::dnd;
 use crate::extensions::IID_IEXPLORERCOMMAND;
 use crate::fs_model::{self, ShellCommand, ShellCommands};
@@ -59,9 +66,12 @@ const IID_ISHELLFOLDER: GUID = GUID::from_u128(0x000214e6_0000_0000_c000_0000000
 
 /// The commands that the menu can use.
 const FIRST: u32 = 1;
-const LAST: u32 = 0x7FFF;
+const LAST: u32 = 0x3FFF;
+/// Those of the menu of a drive's own empty space, which is added in the navigation pane.
+const FOLDER_FIRST: u32 = LAST + 1;
+const FOLDER_LAST: u32 = 0x7FFF;
 /// The app's own command, which Windows only has in Explorer: Open in new window.
-const NEW_WINDOW: u32 = LAST + 1;
+const NEW_WINDOW: u32 = FOLDER_LAST + 1;
 const NEW_WINDOW_TEXT: PCWSTR = w!("@windows.storage.dll,-8517");
 
 /// How long to wait for the commands of app packages. Windows gets them ready on threads of its
@@ -74,6 +84,20 @@ const LONGEST_WAIT: Duration = Duration::from_millis(1000);
 const OPENED: &str = "opened";
 const PICKED: &str = "picked ";
 const MADE: &str = "made ";
+/// One of a drive's commands for the app's own menu: Windows' name for it, a tab and its text.
+const COMMAND: &str = "command ";
+/// Those have all been written, if there are any.
+const LISTED: &str = "listed";
+/// What the app writes in place of where the menu is to open, to have one of them run.
+const RUN: &str = "run ";
+
+/// One of Windows' commands for a drive that the app's own menu has too.
+#[derive(Clone)]
+pub struct DriveCommand {
+    /// Windows' name for it.
+    pub verb: String,
+    pub text: String,
+}
 
 /// What the menu is for, and how it is to be.
 pub struct Request {
@@ -84,6 +108,11 @@ pub struct Request {
     pub extended: bool,
     /// Whether app packages have commands for them, which can turn out to be hidden.
     pub packaged: bool,
+    /// Whether it is a drive in the navigation pane. As in Explorer, its menu there also has what
+    /// is on that of its empty space.
+    pub drive_in_pane: bool,
+    /// The text to have in place of Open: Expand or Collapse, in the navigation pane.
+    pub instead_of_open: Option<&'static str>,
     /// What the app does itself.
     pub app_can: ShellCommands,
 }
@@ -176,7 +205,78 @@ const FIRST_COMMAND: usize = 2;
 pub struct Prepared {
     process: OwnedHandle,
     input: File,
-    output: File,
+    listing: Listing,
+}
+
+/// The thread that reads which commands there are for a drive, or what it found and the rest of
+/// the output.
+enum Listing {
+    Reading(JoinHandle<(BufReader<File>, Vec<DriveCommand>)>),
+    Read(BufReader<File>, Vec<DriveCommand>),
+}
+
+impl Listing {
+    fn wait(self) -> (BufReader<File>, Vec<DriveCommand>) {
+        match self {
+            Listing::Reading(thread) => match thread.join() {
+                Ok(found) => found,
+                Err(_) => std::process::abort(),
+            },
+            Listing::Read(output, commands) => (output, commands),
+        }
+    }
+}
+
+impl Prepared {
+    /// The commands for a drive, waiting for them for at most so long. None if they aren't there
+    /// yet.
+    pub fn drive_commands(mut self, longest: Duration) -> (Prepared, Option<Vec<DriveCommand>>) {
+        let start = Instant::now();
+        while let Listing::Reading(thread) = &self.listing
+            && !thread.is_finished()
+        {
+            if start.elapsed() >= longest {
+                return (self, None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (output, commands) = self.listing.wait();
+        self.listing = Listing::Read(output, commands.clone());
+        (self, Some(commands))
+    }
+
+    /// Runs one of those commands, in place of showing the menu.
+    pub fn run(mut self, verb: &str) {
+        // It can show a window.
+        unsafe { AllowSetForegroundWindow(GetProcessId(self.process.as_raw_handle())) };
+        let _ = self.input.write_all(format!("{RUN}{verb}\n").as_bytes());
+    }
+}
+
+/// Reads up to the end of the list of commands.
+fn read_commands(output: File) -> (BufReader<File>, Vec<DriveCommand>) {
+    let mut output = BufReader::new(output);
+    let mut commands = Vec::new();
+    loop {
+        let mut line = String::new();
+        if !matches!(output.read_line(&mut line), Ok(1..)) {
+            break;
+        }
+        let line = line.trim_end();
+        if line == LISTED {
+            break;
+        }
+        if let Some((verb, text)) = line
+            .strip_prefix(COMMAND)
+            .and_then(|command| command.split_once('\t'))
+        {
+            commands.push(DriveCommand {
+                verb: verb.to_owned(),
+                text: text.to_owned(),
+            });
+        }
+    }
+    (output, commands)
 }
 
 /// Starts getting a menu ready, which can take over a second, for `track` to show. `owner` is the
@@ -187,20 +287,26 @@ pub fn prepare(owner: HWND, request: &Request) -> Option<Prepared> {
         request.background,
         request.extended,
         request.packaged,
+        request.drive_in_pane,
         request.app_can.open,
         request.app_can.change,
+        request.app_can.copy,
         request.app_can.paste,
     ];
     let flags = flags.map(|flag| if flag { "1" } else { "0" }).join(" ");
     let count = request.paths.len();
     let paths = lines_of(&request.paths);
-    let text = format!("{} {count} {flags}\n{paths}", owner as usize);
+    let instead_of_open = request.instead_of_open.unwrap_or_default();
+    let text = format!(
+        "{} {count} {flags}\n{instead_of_open}\n{paths}",
+        owner as usize
+    );
     // It can have ended already, which the thread that reads its output will see.
     let _ = input.write_all(text.as_bytes());
     Some(Prepared {
         process,
         input,
-        output,
+        listing: Listing::Reading(std::thread::spawn(|| read_commands(output))),
     })
 }
 
@@ -219,7 +325,7 @@ pub fn track(
     let Prepared {
         process,
         mut input,
-        output,
+        listing,
     } = prepared;
     let id = unsafe { GetProcessId(process.as_raw_handle()) };
     unsafe {
@@ -235,7 +341,8 @@ pub fn track(
         let post = |message, what: usize, more: isize| unsafe {
             PostMessageW(window as HWND, message, what, more) != 0
         };
-        for line in BufReader::new(output).lines() {
+        let (output, _) = listing.wait();
+        for line in output.lines() {
             let Ok(line) = line else { break };
             if line == OPENED {
                 post(message, HAS_OPENED, id as isize);
@@ -304,8 +411,9 @@ pub fn track(
 static HAS_RETURNED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    /// The menu that is open, as an IContextMenu3 or, if it isn't one, an IContextMenu2.
-    static MENU: RefCell<(Option<Com>, Option<Com>)> = const { RefCell::new((None, None)) };
+    /// The menu that is open, and then the one that was added to it, if any. Each is an
+    /// IContextMenu3 or, if it isn't one, an IContextMenu2.
+    static MENUS: RefCell<Vec<(Option<Com>, Option<Com>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Writes a line for the app, which may have been closed.
@@ -327,27 +435,39 @@ pub fn run() -> ! {
     std::process::exit(0)
 }
 
-/// Waits on a thread of its own until the app says where the menu is to open, as this one has to
+/// What the app wants of the process, once that is known.
+enum Wanted {
+    /// Show the menu here, on the screen.
+    Show(i32, i32),
+    /// Run the command that Windows has this name for.
+    Run(String),
+}
+
+/// Waits on a thread of its own until the app says what is wanted, as this one has to
 /// handle messages meanwhile. If the app closes the input instead, the menu isn't wanted, and the
 /// process ends, whatever it is doing.
-fn wait_for_place() -> &'static OnceLock<(i32, i32)> {
-    static PLACE: OnceLock<(i32, i32)> = OnceLock::new();
+fn wait_for_wanted() -> &'static OnceLock<Wanted> {
+    static WANTED: OnceLock<Wanted> = OnceLock::new();
     let waiting = unsafe { GetCurrentThreadId() };
     std::thread::spawn(move || {
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
-        let place = (line.trim_end().split_once(' '))
-            .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+        let line = line.trim_end();
+        let wanted = match line.strip_prefix(RUN) {
+            Some(verb) => Some(Wanted::Run(verb.to_owned())),
+            None => (line.split_once(' '))
+                .and_then(|(x, y)| Some(Wanted::Show(x.parse().ok()?, y.parse().ok()?))),
+        };
         unsafe {
-            let Some(place) = place else {
+            let Some(wanted) = wanted else {
                 TerminateProcess(GetCurrentProcess(), 0);
                 return;
             };
-            let _ = PLACE.set(place);
+            let _ = WANTED.set(wanted);
             PostThreadMessageW(waiting, WM_NULL, 0, 0);
         }
     });
-    &PLACE
+    &WANTED
 }
 
 fn show() -> Option<()> {
@@ -362,15 +482,18 @@ fn show() -> Option<()> {
     let count = number()? as usize;
     let mut flag = || Some(number()? != 0);
     let (background, extended, packaged) = (flag()?, flag()?, flag()?);
+    let drive_in_pane = flag()?;
     let app_can = ShellCommands {
         open: flag()?,
         change: flag()?,
+        copy: flag()?,
         paste: flag()?,
     };
+    let instead_of_open = lines.next()?;
     let paths: Vec<PathBuf> = lines.by_ref().take(count).map(PathBuf::from).collect();
     // The thread that waits for the place reads the rest.
     drop(lines);
-    let place = wait_for_place();
+    let wanted = wait_for_wanted();
 
     unsafe {
         let references = set_up();
@@ -384,41 +507,91 @@ fn show() -> Option<()> {
         if extended {
             flags |= CMF_EXTENDEDVERBS;
         }
-        if app_can.change {
+        if app_can.copy {
             flags |= CMF_CANRENAME;
         }
-        let (mut shell_menu, mut menu) = make_menu(window, &paths, background, flags)?;
+        let make = |of_folder| make_menu(window, &paths, of_folder, flags);
+        let (mut shell_menu, mut menu) = make(background)?;
+        if let [path] = paths.as_slice()
+            && !background
+            && fs_model::is_drive_root(&path.to_string_lossy())
+        {
+            for (place, verb) in verbs(&shell_menu, menu) {
+                if fs_model::is_drive_command(&verb) {
+                    tell(COMMAND, &format!("{verb}\t{}", item_text(menu, place)));
+                }
+            }
+        }
+        tell(LISTED, "");
+        let mut of_folder = drive_in_pane.then(|| make(true)).flatten();
         let start = Instant::now();
-        while packaged && start.elapsed() < LONGEST_WAIT && !has_packaged(&shell_menu, menu) {
+        while packaged
+            && start.elapsed() < LONGEST_WAIT
+            && !matches!(wanted.get(), Some(Wanted::Run(_)))
+            && !has_packaged(&shell_menu, menu)
+            && !(of_folder.as_ref())
+                .is_some_and(|(shell_menu, menu)| has_packaged(shell_menu, *menu))
+        {
             wait_handling_messages(50);
             // One that has been made doesn't get them any more.
-            let Some(next) = make_menu(window, &paths, background, flags) else {
+            let Some(next) = make(background) else {
                 break;
             };
             DestroyMenu(menu);
             (shell_menu, menu) = next;
+            if let Some((_, old)) = of_folder.take() {
+                DestroyMenu(old);
+                of_folder = make(true);
+            }
         }
         if app_can.open && paths[0].is_dir() {
-            add_new_window(&shell_menu, menu);
+            add_new_window(&shell_menu, menu, !instead_of_open.is_empty());
         }
-        if background {
+        if !instead_of_open.is_empty() {
+            replace_open(&shell_menu, menu, &instead_of_open);
+        }
+        if let Some((folder_menu, items)) = &of_folder {
+            add_folder_items(&shell_menu, menu, folder_menu, *items);
+        }
+        let with_new = match &of_folder {
+            Some((folder_menu, _)) => Some(folder_menu),
+            None => background.then_some(&shell_menu),
+        };
+        if let Some(with_new) = with_new {
             // For New on it, whose items are named in the app.
-            new_menu::set_site(&shell_menu, |path, edit| {
+            new_menu::set_site(with_new, |path, edit| {
                 if edit {
                     tell(MADE, &path.to_string_lossy());
                 }
             });
         }
-        MENU.set((
-            shell_menu.query(&IID_ICONTEXTMENU3).ok(),
-            shell_menu.query(&IID_ICONTEXTMENU2).ok(),
-        ));
+        let handlers = |menu: &Com| {
+            (
+                menu.query(&IID_ICONTEXTMENU3).ok(),
+                menu.query(&IID_ICONTEXTMENU2).ok(),
+            )
+        };
+        let added = of_folder.as_ref().map(|(menu, _)| handlers(menu));
+        MENUS.set([handlers(&shell_menu)].into_iter().chain(added).collect());
 
         let place = loop {
-            if let Some(&(x, y)) = place.get() {
-                break POINT { x, y };
+            match wanted.get() {
+                Some(&Wanted::Show(x, y)) => break POINT { x, y },
+                Some(Wanted::Run(wanted)) => {
+                    let own =
+                        |&(place, _): &(u32, String)| GetMenuItemID(menu, place as i32) <= LAST;
+                    let mut commands = verbs(&shell_menu, menu).filter(own);
+                    let (place, _) = commands.find(|(_, verb)| verb == wanted)?;
+                    let command = GetMenuItemID(menu, place as i32) - FIRST;
+                    SetWindowLongPtrW(window, GWLP_HWNDPARENT, app as isize);
+                    end_when_done(references, references.read_volatile(), app);
+                    let mut mouse = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut mouse);
+                    invoke(&shell_menu, command, window, None, mouse);
+                    handle_messages()
+                }
+                None => wait_handling_messages(250),
             }
-            wait_handling_messages(250);
         };
         SetWindowLongPtrW(window, GWLP_HWNDPARENT, app as isize);
         SetForegroundWindow(window);
@@ -427,12 +600,18 @@ fn show() -> Option<()> {
         let picked = TrackPopupMenu(menu, how, place.x, place.y, 0, window, null()) as u32;
         // Before what was picked can open a window.
         SetForegroundWindow(app);
-        let command = picked.checked_sub(FIRST);
+        let (picked_from, command) = match &of_folder {
+            Some((folder_menu, _)) if (FOLDER_FIRST..=FOLDER_LAST).contains(&picked) => {
+                (folder_menu, Some(picked - FOLDER_FIRST))
+            }
+            _ => (&shell_menu, picked.checked_sub(FIRST)),
+        };
+        let is_folders = !std::ptr::eq(picked_from, &shell_menu);
         let for_app = if picked == NEW_WINDOW {
             Some(ShellCommand::NewWindow)
         } else {
             command
-                .and_then(|command| ShellCommand::from_verb(&verb(&shell_menu, command), app_can))
+                .and_then(|command| ShellCommand::from_verb(&verb(picked_from, command), app_can))
         };
         let for_app = for_app
             .and_then(|command| ShellCommand::ALL.iter().position(|&known| known == command));
@@ -440,25 +619,14 @@ fn show() -> Option<()> {
         tell(PICKED, &what.to_string());
         let command = command.filter(|_| for_app.is_none())?;
 
-        let folder = if background {
+        let folder = if background || is_folders {
             paths.first().cloned()
         } else {
             paths.first()?.parent().map(PathBuf::from)
         };
         let folder = folder.filter(|folder| !folder.as_os_str().is_empty());
-        let folder = folder.map(|folder| wide_path(&folder));
-        let mut info: CMINVOKECOMMANDINFOEX = std::mem::zeroed();
-        info.cbSize = size_of::<CMINVOKECOMMANDINFOEX>() as u32;
-        info.fMask = SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE;
-        info.hwnd = window;
-        // A command's number, in place of its name.
-        info.lpVerb = command as usize as *const u8;
-        info.lpVerbW = command as usize as *const u16;
-        info.lpDirectoryW = folder.as_ref().map_or(null(), |folder| folder.as_ptr());
-        info.nShow = SW_SHOWNORMAL;
-        info.ptInvoke = place;
         end_when_done(references, references.read_volatile(), app);
-        invoke(&shell_menu, &info);
+        invoke(picked_from, command, window, folder.as_deref(), place);
         handle_messages()
     }
 }
@@ -555,14 +723,71 @@ unsafe fn drop_on(class: &GUID, items: &Com) -> Option<()> {
     Some(())
 }
 
-unsafe fn invoke(menu: &Com, info: &CMINVOKECOMMANDINFOEX) {
+/// Runs a command of a menu, given by its number, in a folder.
+unsafe fn invoke(menu: &Com, command: u32, window: HWND, folder: Option<&Path>, place: POINT) {
+    let folder = folder.map(wide_path);
+    let mut info: CMINVOKECOMMANDINFOEX = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<CMINVOKECOMMANDINFOEX>() as u32;
+    info.fMask = SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+    info.hwnd = window;
+    // A command's number, in place of its name.
+    info.lpVerb = command as usize as *const u8;
+    info.lpVerbW = command as usize as *const u16;
+    info.lpDirectoryW = folder.as_ref().map_or(null(), |folder| folder.as_ptr());
+    info.nShow = SW_SHOWNORMAL;
+    info.ptInvoke = place;
     // IContextMenu::InvokeCommand
     let invoke: unsafe extern "system" fn(*mut c_void, *const CMINVOKECOMMANDINFOEX) -> HRESULT =
         unsafe { method(menu.0, 4) };
-    unsafe { invoke(menu.0, info) };
+    unsafe { invoke(menu.0, &info) };
 }
 
-/// Makes the menu, as Windows has it and as one that can be shown.
+/// Gives a drive a new name, as Explorer does. If that takes an administrator, Windows asks, and it
+/// shows its own message if it can't be done.
+pub fn rename_drive(owner: HWND, root: &str, name: &str) -> bool {
+    unsafe {
+        let pidl = ILCreateFromPathW(wide(root).as_ptr());
+        if pidl.is_null() {
+            return false;
+        }
+        let folder = get(|out| SHBindToParent(pidl, &IID_ISHELLFOLDER, out, null_mut()));
+        let done = folder.is_ok_and(|folder| {
+            // IShellFolder::SetNameOf
+            let set_name: unsafe extern "system" fn(
+                *mut c_void,
+                HWND,
+                *const ITEMIDLIST,
+                PCWSTR,
+                u32,
+                *mut *mut ITEMIDLIST,
+            ) -> HRESULT = method(folder.0, 13);
+            let (item, name) = (ILFindLastID(pidl), wide(name));
+            let how = SHGDN_INFOLDER | SHGDN_FOREDITING;
+            set_name(folder.0, owner, item, name.as_ptr(), how, null_mut()) >= 0
+        });
+        ILFree(pidl);
+        done
+    }
+}
+
+/// The part of a drive's name that can be changed: without its letter.
+pub fn drive_name(root: &str) -> String {
+    unsafe {
+        let pidl = ILCreateFromPathW(wide(root).as_ptr());
+        let mut name = null_mut();
+        if pidl.is_null() || SHGetNameFromIDList(pidl, SIGDN_PARENTRELATIVEEDITING, &mut name) < 0 {
+            ILFree(pidl);
+            return String::new();
+        }
+        ILFree(pidl);
+        let text = from_wide_ptr(name);
+        CoTaskMemFree(name.cast());
+        text
+    }
+}
+
+/// Makes the menu, as Windows has it and as one that can be shown. `background` is for that of the
+/// empty space in a folder.
 unsafe fn make_menu(
     window: HWND,
     paths: &[PathBuf],
@@ -579,7 +804,16 @@ unsafe fn make_menu(
         // IContextMenu::QueryContextMenu
         let fill: unsafe extern "system" fn(*mut c_void, HMENU, u32, u32, u32, u32) -> HRESULT =
             method(shell_menu.0, 3);
-        if fill(shell_menu.0, menu, 0, FIRST, LAST, flags) < 0 {
+        let is_added = background && flags & CMF_ITEMMENU != 0;
+        let (first, last, flags) = match is_added {
+            true => (
+                FOLDER_FIRST,
+                FOLDER_LAST,
+                flags & !(CMF_ITEMMENU | CMF_CANRENAME),
+            ),
+            false => (FIRST, LAST, flags),
+        };
+        if fill(shell_menu.0, menu, 0, first, last, flags) < 0 {
             DestroyMenu(menu);
             return None;
         }
@@ -587,12 +821,27 @@ unsafe fn make_menu(
     }
 }
 
+/// The number that a menu itself has for one of its commands, from the one it was given.
+fn command_of(id: u32) -> Option<u32> {
+    match id {
+        FIRST..=LAST => Some(id - FIRST),
+        FOLDER_FIRST..=FOLDER_LAST => Some(id - FOLDER_FIRST),
+        _ => None,
+    }
+}
+
+unsafe fn item_text(menu: HMENU, place: u32) -> String {
+    let mut text = [0u16; 256];
+    let length = text.len() as i32;
+    unsafe { GetMenuStringW(menu, place, text.as_mut_ptr(), length, MF_BYPOSITION) };
+    from_wide(&text)
+}
+
 /// The verbs on a menu, with their places. Not those on its submenus.
 unsafe fn verbs(shell_menu: &Com, menu: HMENU) -> impl Iterator<Item = (u32, String)> {
     let count = unsafe { GetMenuItemCount(menu) }.max(0);
     (0..count).filter_map(move |place| unsafe {
-        let id = GetMenuItemID(menu, place);
-        let command = (FIRST..=LAST).contains(&id).then(|| id - FIRST)?;
+        let command = command_of(GetMenuItemID(menu, place))?;
         Some((place as u32, verb(shell_menu, command)))
     })
 }
@@ -602,8 +851,85 @@ unsafe fn has_packaged(shell_menu: &Com, menu: HMENU) -> bool {
     unsafe { verbs(shell_menu, menu) }.any(|(_, verb)| verb.starts_with('{'))
 }
 
-/// Puts Open in new window after Open, as in Explorer. Windows leaves it out elsewhere.
-unsafe fn add_new_window(shell_menu: &Com, menu: HMENU) {
+/// Has Expand or Collapse in place of Open, with a line under it, as Explorer's navigation pane
+/// does. The app does it when Open is picked.
+unsafe fn replace_open(shell_menu: &Com, menu: HMENU, text: &str) {
+    unsafe {
+        let Some((place, _)) = verbs(shell_menu, menu).find(|(_, verb)| verb == "open") else {
+            return;
+        };
+        let mut text = wide(text);
+        let mut info: MENUITEMINFOW = std::mem::zeroed();
+        info.cbSize = size_of::<MENUITEMINFOW>() as u32;
+        info.fMask = MIIM_STRING;
+        info.dwTypeData = text.as_mut_ptr();
+        SetMenuItemInfoW(menu, place, 1, &info);
+        InsertMenuW(menu, place + 1, MF_BYPOSITION | MF_SEPARATOR, 0, null());
+    }
+}
+
+/// Adds what is on the menu of a drive's empty space to the drive's own, where Explorer's
+/// navigation pane has it: New above Properties and the rest above Copy. Create shortcut isn't
+/// there. The added items keep their numbers, which are of `folder_menu`.
+unsafe fn add_folder_items(shell_menu: &Com, menu: HMENU, folder_menu: &Com, items: HMENU) {
+    unsafe {
+        let place_of = |wanted: &str| {
+            let found = verbs(shell_menu, menu).find(|(_, verb)| verb == wanted);
+            found.map(|(place, _)| place)
+        };
+        if let Some(link) = place_of("link") {
+            DeleteMenu(menu, link, MF_BYPOSITION);
+        }
+        let end = GetMenuItemCount(menu).max(0) as u32;
+        let known: Vec<String> = (0..end)
+            .map(|place| item_text(menu, place).replace('&', ""))
+            .collect();
+        let properties = place_of("properties").unwrap_or(end);
+        let copy = place_of("copy").unwrap_or(properties);
+        // From the last, so that the places stay right: first New, then the others.
+        for (is_new, at) in [(true, properties), (false, copy)] {
+            let mut added = false;
+            for place in (0..GetMenuItemCount(items).max(0) as u32).rev() {
+                let mut text = [0u16; 256];
+                let mut info: MENUITEMINFOW = std::mem::zeroed();
+                info.cbSize = size_of::<MENUITEMINFOW>() as u32;
+                info.fMask = MIIM_FTYPE
+                    | MIIM_STATE
+                    | MIIM_ID
+                    | MIIM_SUBMENU
+                    | MIIM_STRING
+                    | MIIM_BITMAP
+                    | MIIM_DATA;
+                info.dwTypeData = text.as_mut_ptr();
+                info.cch = text.len() as u32;
+                if GetMenuItemInfoW(items, place, 1, &mut info) == 0
+                    || info.fType & MFT_SEPARATOR != 0
+                {
+                    continue;
+                }
+                // One with a submenu has a verb too.
+                let verb = command_of(info.wID).map(|command| verb(folder_menu, command));
+                let verb = verb.unwrap_or_default();
+                if verb.eq_ignore_ascii_case("new") != is_new
+                    || !fs_model::is_added_in_pane(&from_wide(&text), &verb, &known)
+                {
+                    continue;
+                }
+                if !added {
+                    InsertMenuW(menu, at, MF_BYPOSITION | MF_SEPARATOR, 0, null());
+                    added = true;
+                }
+                // Its submenu goes with it.
+                RemoveMenu(items, place, MF_BYPOSITION);
+                InsertMenuItemW(menu, at, 1, &info);
+            }
+        }
+    }
+}
+
+/// Puts Open in new window after Open, as in Explorer, or at the end of that group. Windows leaves
+/// it out elsewhere.
+unsafe fn add_new_window(shell_menu: &Com, menu: HMENU, at_end: bool) {
     unsafe {
         let mut open = None;
         for (place, verb) in verbs(shell_menu, menu) {
@@ -620,7 +946,15 @@ unsafe fn add_new_window(shell_menu: &Com, menu: HMENU) {
             && found >= 0
         {
             let flags = MF_BYPOSITION | MF_STRING;
-            InsertMenuW(menu, open + 1, flags, NEW_WINDOW as usize, text.as_ptr());
+            let mut place = open + 1;
+            while at_end
+                && place < GetMenuItemCount(menu) as u32
+                && GetMenuState(menu, place, MF_BYPOSITION) & (MF_SEPARATOR | MF_POPUP)
+                    != MF_SEPARATOR
+            {
+                place += 1;
+            }
+            InsertMenuW(menu, place, flags, NEW_WINDOW as usize, text.as_ptr());
         }
     }
 }
@@ -834,32 +1168,65 @@ unsafe extern "system" fn window_proc(
         msg,
         WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
     ) {
-        // Not borrowed during the call, which can lead back here.
-        let (third, second) = MENU.with_borrow(|(third, second)| {
+        // Not borrowed during the calls, which can lead back here.
+        let menus: Vec<_> = MENUS.with_borrow(|menus| {
             let pointer = |menu: &Option<Com>| menu.as_ref().map(|menu| menu.0);
-            (pointer(third), pointer(second))
+            (menus.iter())
+                .map(|(third, second)| (pointer(third), pointer(second)))
+                .collect()
         });
-        if let Some(menu) = third {
-            // IContextMenu3::HandleMenuMsg2
-            let handle: unsafe extern "system" fn(
-                *mut c_void,
-                u32,
-                WPARAM,
-                LPARAM,
-                *mut LRESULT,
-            ) -> HRESULT = unsafe { method(menu, 7) };
-            let mut result = 0;
-            if unsafe { handle(menu, msg, wparam, lparam, &mut result) } == S_OK {
+        // Which of them an item to be drawn is on follows from its number, but not which one a
+        // submenu is on, so they are all told of those.
+        let item = unsafe {
+            match msg {
+                WM_DRAWITEM => (*(lparam as *const DRAWITEMSTRUCT)).itemID,
+                WM_MEASUREITEM => (*(lparam as *const MEASUREITEMSTRUCT)).itemID,
+                _ => 0,
+            }
+        };
+        let first = (item >= FOLDER_FIRST && menus.len() > 1) as usize;
+        for &(third, second) in &menus[first.min(menus.len())..] {
+            if msg == WM_INITMENUPOPUP {
+                unsafe { tell_menu(third, second, msg, wparam, lparam) };
+            } else if let Some(result) = unsafe { tell_menu(third, second, msg, wparam, lparam) } {
                 return result;
             }
-        } else if let Some(menu) = second {
-            // IContextMenu2::HandleMenuMsg
-            let handle: unsafe extern "system" fn(*mut c_void, u32, WPARAM, LPARAM) -> HRESULT =
-                unsafe { method(menu, 6) };
-            if unsafe { handle(menu, msg, wparam, lparam) } == S_OK {
-                return if msg == WM_INITMENUPOPUP { 0 } else { 1 };
-            }
+        }
+        if msg == WM_INITMENUPOPUP {
+            return 0;
         }
     }
     unsafe { DefWindowProcW(window, msg, wparam, lparam) }
+}
+
+/// Passes a message on to a menu, as an IContextMenu3 or IContextMenu2. None if it isn't for it.
+unsafe fn tell_menu(
+    third: Option<*mut c_void>,
+    second: Option<*mut c_void>,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    if let Some(menu) = third {
+        // IContextMenu3::HandleMenuMsg2
+        let handle: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            WPARAM,
+            LPARAM,
+            *mut LRESULT,
+        ) -> HRESULT = unsafe { method(menu, 7) };
+        let mut result = 0;
+        if unsafe { handle(menu, msg, wparam, lparam, &mut result) } == S_OK {
+            return Some(result);
+        }
+    } else if let Some(menu) = second {
+        // IContextMenu2::HandleMenuMsg
+        let handle: unsafe extern "system" fn(*mut c_void, u32, WPARAM, LPARAM) -> HRESULT =
+            unsafe { method(menu, 6) };
+        if unsafe { handle(menu, msg, wparam, lparam) } == S_OK {
+            return Some(if msg == WM_INITMENUPOPUP { 0 } else { 1 });
+        }
+    }
+    None
 }
