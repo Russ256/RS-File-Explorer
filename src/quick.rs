@@ -666,12 +666,10 @@ pub fn change(wparam: WPARAM, lparam: LPARAM) -> Option<QuickChange> {
             }
             fs_model::quick_access_file(&String::from_utf16_lossy(&path))
         };
-        let changed = if pidls.is_null() {
-            None
-        } else if event as u32 == SHCNE_UPDATEDIR {
-            Some(QuickChange::Folders)
-        } else {
-            list_of(*pidls).max(list_of(*pidls.add(1)))
+        let changed = match fs_model::read_pair(pidls) {
+            None => None,
+            Some(_) if event as u32 == SHCNE_UPDATEDIR => Some(QuickChange::Folders),
+            Some([file, new_name]) => list_of(file).max(list_of(new_name)),
         };
         SHChangeNotification_Unlock(lock);
         changed

@@ -228,7 +228,8 @@ review comes when they are resolved. Claude doesn't review drafts, pull requests
 pull requests that change `claude-review.yml` itself. To have it look again after changes, comment
 `@claude review`. Mention `@claude` in a pull request or issue to ask it a question or have it change
 the code (`claude.yml`). Only people who can write to the repository can do that, and not on pull
-requests from forks.
+requests from forks. If the branch is pushed to after the comment but before Claude has fetched it,
+the run stops with an error: comment again.
 
 The reviews need two things set up once:
 
