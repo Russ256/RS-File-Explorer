@@ -65,7 +65,7 @@ pub struct Request {
     /// Whether to have the commands that are only there with Shift held.
     pub extended: bool,
     pub can_rename: bool,
-    /// Whether it is for one folder, which the app opens itself.
+    /// Whether it is for one item that the app opens itself: a folder, or one in a ZIP file.
     pub opens_here: bool,
 }
 

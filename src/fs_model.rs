@@ -2331,7 +2331,7 @@ impl ShellCommand {
     ];
 
     /// The command with one of Windows' own names for them. `opens_here` is whether the menu is
-    /// for one folder, which the app can show. None for what is left to Windows and to other
+    /// for one item that the app opens itself, such as a folder. None for what is left to Windows and to other
     /// programs.
     pub fn from_verb(verb: &str, opens_here: bool) -> Option<ShellCommand> {
         Some(match verb.to_ascii_lowercase().as_str() {

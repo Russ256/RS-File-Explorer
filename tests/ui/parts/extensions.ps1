@@ -117,7 +117,8 @@ try {
     Click-Item 'one.txt' -Right
     Click-Menu 'Show more options'
     Wait-OldMenu
-    Click-Item 'two.txt'
+    # Above the menu, which covers the items under one.txt.
+    Click-Item 'Alpha'
     Check 'a click elsewhere closes it' { Test-Closed }
     Click-Item 'two.txt' -Right
     Click-Menu 'Show more options'

@@ -259,6 +259,13 @@ Check 'but not deleted, renamed or cut' {
     -not (Get-MenuButtons)
 }
 Save-Screen '13-search-in-zip-menu'
+Click-Menu 'Show more options'
+Check 'Show more options opens for what is in a ZIP file' {
+    (Find-MenuItem 'Properties') -and -not (Find-MenuItem 'Show more options')
+}
+Save-Screen '13-search-in-zip-more-options'
+Send-Keys '{ESC}'
+Click-Item 'zebraword packed.txt' -Right
 Click-Menu 'Properties'
 Start-Sleep 1
 Save-Screen '13-search-in-zip-properties'

@@ -8481,7 +8481,10 @@ impl App {
             background,
             extended,
             can_rename: self.can_delete(target),
-            opens_here: !background && paths.len() == 1 && self.folder_of(target).is_some(),
+            // Windows' own Open for what is in a ZIP file only works in Explorer.
+            opens_here: !background
+                && paths.len() == 1
+                && (self.folder_of(target).is_some() || self.archived_selected()),
             paths,
         };
         let focus = unsafe { GetFocus() };
