@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::recycle;
 
@@ -2312,6 +2313,17 @@ pub fn package_family(full_name: &str) -> Option<String> {
     Some(format!("{name}_{publisher}"))
 }
 
+/// Whether the process that showed "Show more options" can end after what was picked there, given
+/// how long ago it last had a window or something on the clipboard, and how long ago an extension
+/// last held on to it. It stays for a while after either, for extensions that go on working
+/// without telling Windows, as they can in Explorer. But some never let go, and the program's file
+/// can't be deleted or replaced while the process is there, so that only counts for a minute.
+pub fn menu_process_is_done(last_used: Duration, last_held: Duration) -> bool {
+    const LINGER: Duration = Duration::from_secs(10);
+    const LONGEST_HELD: Duration = Duration::from_secs(60);
+    last_used >= LINGER && (last_held >= LINGER || last_used >= LONGEST_HELD)
+}
+
 /// What the app does itself when it is picked from "Show more options", which has Windows' own
 /// commands. It does them in its own window, can undo them, and shows what was cut.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3854,6 +3866,23 @@ mod tests {
         // With a resource id.
         assert_eq!(package_family("A_1.0_x86_en_p"), Some("A_p".to_owned()));
         assert_eq!(package_family("A"), None);
+    }
+
+    #[test]
+    fn menu_process_ends() {
+        let done =
+            |used, held| menu_process_is_done(Duration::from_secs(used), Duration::from_secs(held));
+        assert!(!done(0, 0));
+        assert!(!done(9, 9));
+        assert!(done(10, 10));
+        // An extension still works without a window, or has just finished.
+        assert!(!done(30, 0));
+        assert!(!done(30, 5));
+        assert!(done(30, 10));
+        // It never lets go.
+        assert!(done(60, 0));
+        // But a window can stay open for as long as it likes.
+        assert!(!done(0, 600));
     }
 
     #[test]

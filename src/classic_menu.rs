@@ -22,6 +22,7 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
@@ -30,7 +31,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{DROPEFFECT_COPY, OleFlushClipboard, OleInitialize};
 use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessId, TerminateProcess,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessId, INFINITE,
+    TerminateProcess,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -41,7 +43,7 @@ use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, w};
 use crate::com::{Com, create, from_wide, get, method, wide_path};
 use crate::dnd;
 use crate::extensions::IID_IEXPLORERCOMMAND;
-use crate::fs_model::{ShellCommand, ShellCommands};
+use crate::fs_model::{self, ShellCommand, ShellCommands};
 use crate::new_menu;
 use crate::registry;
 use crate::search;
@@ -66,10 +68,6 @@ const NEW_WINDOW_TEXT: PCWSTR = w!("@windows.storage.dll,-8517");
 /// own, which start with the first menu in a process, and until then leaves them off the menus.
 /// It takes them up to a second, and nothing says when they are done.
 const LONGEST_WAIT: Duration = Duration::from_millis(1000);
-
-/// How long the process stays after its last window has closed, for extensions that go on
-/// working without telling Windows, as they can in Explorer.
-const LINGER: Duration = Duration::from_secs(10);
 
 /// What the process writes. The second is followed by the verb of what the app is to do, or
 /// nothing, and the third by the path of something that was made and is to be named.
@@ -302,6 +300,9 @@ pub fn track(
 
 // ---- The process that shows the menu ----
 
+/// Whether what was picked has been started, and returned.
+static HAS_RETURNED: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     /// The menu that is open, as an IContextMenu3 or, if it isn't one, an IContextMenu2.
     static MENU: RefCell<(Option<Com>, Option<Com>)> = const { RefCell::new((None, None)) };
@@ -456,11 +457,10 @@ fn show() -> Option<()> {
         info.lpDirectoryW = folder.as_ref().map_or(null(), |folder| folder.as_ptr());
         info.nShow = SW_SHOWNORMAL;
         info.ptInvoke = place;
-        let before = references.read_volatile();
+        end_when_done(references, references.read_volatile(), app);
         invoke(&shell_menu, &info);
-        finish(|| references.read_volatile() > before);
+        handle_messages()
     }
-    Some(())
 }
 
 /// Prepares for extensions. They hold on to what this returns the count of while they are working,
@@ -491,8 +491,6 @@ fn run_errand(errand: Errand, paths: &[PathBuf]) -> Option<()> {
     };
     unsafe {
         let references = set_up();
-        let before = references.read_volatile();
-        let is_held = || references.read_volatile() > before;
         let (class, extension) = match errand {
             Errand::CompressToZip => (CLSID_ZIP_TARGET, "zip"),
             Errand::CompressTo7z => (CLSID_COMPRESS_7Z, "7z"),
@@ -500,6 +498,7 @@ fn run_errand(errand: Errand, paths: &[PathBuf]) -> Option<()> {
             Errand::CompressMore => (CLSID_COMPRESS_MORE, ""),
         };
         let old = archives(extension);
+        end_when_done(references, references.read_volatile(), null_mut());
         if errand == Errand::CompressToZip {
             drop_on(&class, &dnd::data_object_for(paths)?)?;
         } else {
@@ -532,9 +531,8 @@ fn run_errand(errand: Errand, paths: &[PathBuf]) -> Option<()> {
             }
             last = size;
         }
-        finish(is_held);
+        handle_messages()
     }
-    Some(())
 }
 
 /// Drops some items on an object of a class.
@@ -726,25 +724,48 @@ unsafe fn verb(menu: &Com, command: u32) -> String {
     }
 }
 
-/// Handles messages until what was picked is done: nothing holds on to the process, and it has
-/// had no window for a while. What it copied can be such that only it can give it, as with files
-/// in a ZIP file, so it also stays until something else is copied.
-unsafe fn finish(is_held: impl Fn() -> bool) {
-    let mut idle = Instant::now();
-    while idle.elapsed() < LINGER {
-        unsafe {
-            wait_handling_messages(250);
-            let mut has_window = false;
-            EnumWindows(Some(find_own), &raw mut has_window as LPARAM);
-            let mut copied_by = 0;
-            let clipboard = GetClipboardOwner();
-            if !clipboard.is_null() {
-                GetWindowThreadProcessId(clipboard, &mut copied_by);
-            }
-            if has_window || copied_by == GetCurrentProcessId() || is_held() {
-                idle = Instant::now();
+/// Ends the process once what was picked is done (`fs_model::menu_process_is_done`), from a thread
+/// of its own, as an extension may never return. What it copied can be such that only it can give
+/// it, as with files in a ZIP file, so the process also stays until something else is copied.
+///
+/// `references` counts what holds on to the process, and `before` is how many did already. `app`
+/// is the app's window, if it is known. While an extension is at work, the process isn't ended
+/// before the app is.
+unsafe fn end_when_done(references: *const i32, before: i32, app: HWND) {
+    let (references, app) = (references as usize, app as usize);
+    std::thread::spawn(move || {
+        let mut last_used = Instant::now();
+        let mut last_held = last_used;
+        while !fs_model::menu_process_is_done(last_used.elapsed(), last_held.elapsed()) {
+            std::thread::sleep(Duration::from_millis(250));
+            unsafe {
+                let mut has_window = false;
+                EnumWindows(Some(find_own), &raw mut has_window as LPARAM);
+                let mut copied_by = 0;
+                let clipboard = GetClipboardOwner();
+                if !clipboard.is_null() {
+                    GetWindowThreadProcessId(clipboard, &mut copied_by);
+                }
+                let app = app as HWND;
+                let is_at_work =
+                    !HAS_RETURNED.load(Ordering::Relaxed) && (app.is_null() || IsWindow(app) != 0);
+                if has_window || copied_by == GetCurrentProcessId() || is_at_work {
+                    last_used = Instant::now();
+                }
+                if (references as *const i32).read_volatile() > before {
+                    last_held = Instant::now();
+                }
             }
         }
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    });
+}
+
+/// Handles messages once an extension has returned, until `end_when_done` ends the process.
+unsafe fn handle_messages() -> ! {
+    HAS_RETURNED.store(true, Ordering::Relaxed);
+    loop {
+        unsafe { wait_handling_messages(INFINITE) };
     }
 }
 

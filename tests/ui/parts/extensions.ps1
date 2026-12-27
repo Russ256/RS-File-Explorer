@@ -4,6 +4,9 @@ $package = Join-Path ([System.IO.Path]::GetTempPath()) 'rsfe-extension'
 $ran = "$package\ran.txt"
 $classes = 'HKCU\Software\Classes'
 $oldCommands = "$classes\*\shell\RsfeTest", "$classes\Directory\Background\shell\RsfeTest"
+$holdCommand = "$classes\*\shell\RsfeHold"
+$holder = '{5B0E6C1B-6F0D-4B0A-9C55-0D6B3C1D7E21}'
+$holderClass = "HKLM\Software\Classes\CLSID\$holder"
 $developer = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
 function Get-Picked { Get-Content -Raw "$package\picked.txt" -ErrorAction SilentlyContinue }
 function Get-Ran { "$(Get-Content -Raw $ran -ErrorAction SilentlyContinue)".Trim() }
@@ -39,6 +42,17 @@ try {
         reg.exe add $key /ve /d 'Old test command' /f | Out-Null
         reg.exe add "$key\command" /ve /d "cmd.exe /c echo $what> `"$ran`"" /f | Out-Null
     }
+    # One that never lets go of its process.
+    Add-Type -Path "$PSScriptRoot\..\extension\Holder.cs" -OutputAssembly "$package\Holder.dll" -OutputType Library
+    reg.exe add $holdCommand /ve /d 'Hold test command' /f | Out-Null
+    reg.exe add "$holdCommand\command" /v DelegateExecute /d $holder /f | Out-Null
+    $server = "$holderClass\InprocServer32"
+    reg.exe add $server /ve /d mscoree.dll /f | Out-Null
+    foreach ($value in @{
+        ThreadingModel = 'Both'; Class = 'Holder'; RuntimeVersion = 'v4.0.30319'
+        Assembly = 'Holder, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null'
+        CodeBase = ([Uri] "$package\Holder.dll").AbsoluteUri
+    }.GetEnumerator()) { reg.exe add $server /v $value.Key /d $value.Value /f | Out-Null }
 
     # On the menu itself.
     Click-Item 'one.txt' -Right
@@ -113,6 +127,14 @@ try {
     Save-Screen '17-more-options-file'
     Click-Menu 'Old test command'
     Check 'an older command is run for the file' { (Get-Ran) -eq "$folder\one.txt" }
+    # The end of this part checks that its process ends all the same.
+    Click-Item 'one.txt' -Right
+    Click-Menu 'Show more options'
+    Wait-OldMenu
+    Click-Menu 'Hold test command'
+    Check 'a command that never lets go of its process is run' {
+        (Get-Content -Raw "$package\held.txt" -ErrorAction SilentlyContinue) -eq 'held'
+    }
     Check 'the app is in front again' { [Native]::GetForegroundWindow() -eq $app.MainWindowHandle }
     Click-Item 'one.txt' -Right
     Click-Menu 'Show more options'
@@ -224,12 +246,13 @@ try {
     Remove-Item $linked
     Check 'the folder with a link is gone' { -not (Find-Item 'Linked') }
 
-    if (-not (Wait-For { (Get-Started) -eq 0 } 25)) { Write-Host "      $(Get-Started) left" }
+    # The one that is held on to stays for a minute.
+    if (-not (Wait-For { (Get-Started) -eq 0 } 75)) { Write-Host "      $(Get-Started) left" }
     Check 'the processes that showed the menus have ended' { (Get-Started) -eq 0 }
 } finally {
     Get-AppxPackage RsfeTestExtension | Remove-AppxPackage
     Get-Process Extension -ErrorAction SilentlyContinue | Stop-Process -Force
-    foreach ($key in $oldCommands) { reg.exe delete $key /f | Out-Null }
+    foreach ($key in $oldCommands + $holdCommand + $holderClass) { reg.exe delete $key /f | Out-Null }
     reg.exe delete $developer /v AllowDevelopmentWithoutDevLicense /f | Out-Null
     Remove-Item -Recurse -Force $package -ErrorAction SilentlyContinue
 }
