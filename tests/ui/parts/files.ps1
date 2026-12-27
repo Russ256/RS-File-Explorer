@@ -14,10 +14,12 @@ function Get-AboutParts {
     if (-not $box) { $box = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst('Children', $title) }
     if ($box) { $box.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) }
 }
+# The text with the link, which UI Automation doesn't list as a part of its own. The smallest, as
+# what the text is in can have its name too.
 function Find-AboutLink {
-    Get-AboutParts | Where-Object {
-        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Hyperlink -and $_.Current.Name -eq $repository
-    } | Select-Object -First 1
+    Get-AboutParts | Where-Object { $repository -and $_.Current.Name.Contains($repository) } |
+        Sort-Object { $_.Current.BoundingRectangle.Width * $_.Current.BoundingRectangle.Height } |
+        Select-Object -First 1
 }
 # The programs that were started with the address of the repository, as a browser is.
 function Get-Browsers {
@@ -26,13 +28,18 @@ function Get-Browsers {
 Check 'About shows the version' {
     Get-AboutParts | Where-Object { $_.Current.Name -match "Version $([regex]::Escape($version))(\s|$)" }
 }
-Check 'About has a link to the repository' { $repository -and (Find-AboutLink) }
+Check 'About has the address of the repository' { Find-AboutLink }
+if (-not (Find-AboutLink)) {
+    Get-AboutParts | ForEach-Object { Write-Host "      $($_.Current.ClassName): $($_.Current.Name)" }
+}
 Save-Screen 'about'
 $before = (Get-Browsers).ProcessId
 $link = Find-AboutLink
 if ($link) {
+    # The link is the last line of the text, at the left.
     $place = $link.Current.BoundingRectangle
-    Click-At ($place.Left + $place.Width / 2) ($place.Top + $place.Height / 2)
+    Write-Host "      the text is at $place"
+    Click-At ($place.Left + 40) ($place.Bottom - 8)
 }
 Check 'the link opens the repository in the browser' { Get-Browsers | Where-Object ProcessId -notin $before }
 Save-Screen 'about-link'
