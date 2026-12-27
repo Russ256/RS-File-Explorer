@@ -9647,7 +9647,6 @@ impl App {
                 continue;
             }
             let grey = info.fState & MFS_GRAYED != 0;
-            let empty = info.hbmpItem.is_null() && info.fState & MFS_CHECKED == 0;
             let (pixels, width) = if info.hbmpItem.is_null() {
                 let mark = match info.fState & MFS_CHECKED != 0 {
                     true if info.fType & MFT_RADIOCHECK != 0 => Mark::Dot,
@@ -9687,16 +9686,14 @@ impl App {
             }
             let above = (height as usize - pixels.len() / width) / 2;
             unsafe {
-                // The rest of a new bitmap is see-through.
-                let start = bits.add(width * above);
-                std::slice::from_raw_parts_mut(start, pixels.len()).copy_from_slice(&pixels);
-                if empty && grey {
-                    // Beside an item that can't be picked, Windows draws a see-through picture
-                    // as a grey block.
-                    fill_with_menu(
-                        picture,
-                        std::slice::from_raw_parts_mut(bits, width * height as usize),
-                    );
+                // A new bitmap is see-through. Beside an item that can't be picked, Windows can
+                // draw what is see-through as a grey or black block, so nothing there is.
+                let all = std::slice::from_raw_parts_mut(bits, width * height as usize);
+                if grey {
+                    fill_with_menu(picture, all);
+                }
+                for (to, &pixel) in all[width * above..].iter_mut().zip(&pixels) {
+                    *to = if grey { icons::over(pixel, *to) } else { pixel };
                 }
                 info.fMask = MIIM_BITMAP;
                 info.hbmpItem = picture;

@@ -204,6 +204,11 @@ try {
     Save-Screen '17-extra-large-scaled'
     Check 'the toolbars show their icons when the screen is scaled' { Test-ButtonIcons 1.25 }
     Write-Host "      $script:icons"
+    Click-Button 'See more'
+    Check 'a greyed-out item has a grey icon when the screen is scaled' { Test-GreyIcon 'Select none' }
+    Write-Host "      $script:grey"
+    Save-Screen '18-grey-icons-scaled'
+    Send-Keys '{ESC}'
     [Native]::ScaleScreen(0) | Out-Null
     Check 'the toolbars show their icons without the scaling again' { Test-ButtonIcons 1 }
     Write-Host "      $script:icons"

@@ -1153,6 +1153,32 @@ function Check-MenuIcons([string] $what) {
     Save-Screen "15-menu-of-$($what -replace '\W+', '-')"
 }
 
+# Whether the icon beside an item of the open menu that can't be picked is grey, on the menu's own
+# background and not on a block of another colour.
+function Test-GreyIcon([string] $name) {
+    $item = Find-MenuItem $name
+    if (-not $item) { return $false }
+    # The icon is in a square at the start, and the text comes after it.
+    $picture = New-Object System.Drawing.Bitmap $item.Height, $item.Height
+    $canvas = [System.Drawing.Graphics]::FromImage($picture)
+    $canvas.CopyFromScreen($item.Left, $item.Top, 0, 0, $picture.Size)
+    $back = $picture.GetPixel(1, [int] ($item.Height / 2))
+    $same = 0
+    $least = 1
+    foreach ($x in 0..($picture.Width - 1)) {
+        foreach ($y in 0..($picture.Height - 1)) {
+            $color = $picture.GetPixel($x, $y)
+            if ($color -eq $back) { $same++ }
+            $least = [Math]::Min($least, $color.GetBrightness())
+        }
+    }
+    $canvas.Dispose()
+    $picture.Dispose()
+    $share = $same / ($item.Height * $item.Height)
+    $script:grey = "background $([int] (100 * $share))%, darkest $([int] (100 * $least))%"
+    $back.GetBrightness() -gt 0.9 -and $share -gt 0.6 -and $least -gt 0.35 -and $least -lt 0.85
+}
+
 function Group-By([string] $column) {
     Click-Button 'Sort'
     Click-Menu 'Group by'
