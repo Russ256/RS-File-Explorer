@@ -53,13 +53,15 @@ use crate::archive;
 use crate::classic_menu::{self, DriveCommand, Errand, Prepared};
 use crate::cloud::{self, Cloud, Keep, Statuses, WM_CLOUD_STATUS};
 use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
+use crate::details;
 use crate::dnd::{self, DropEvent};
+use crate::drives::{self, WM_DRIVE_READ};
 use crate::extensions::Extensions;
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
-    self, CloudStatus, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group,
+    self, CloudStatus, Column, ColumnSizes, Columns, Drive, DropAction, Entry, Filters, Group,
     GroupColumns, GroupRun, Grouping, History, MenuItemKind, PinChoice, QuickChange,
-    SEARCH_FILTERS, ShellCommand, ShellCommands, View, Widths,
+    SEARCH_FILTERS, ShellCommand, ShellCommands, Space, View, Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -120,6 +122,8 @@ const TIMER_TREE_STATES: usize = 10;
 const TIMER_KEEP_FAILED: usize = 11;
 /// Runs from when a drive came or went until there is a good moment to show that.
 const TIMER_DRIVES_CHANGED: usize = 12;
+/// Runs from when a drive was read until there is a good moment to show that.
+const TIMER_DRIVES_READ: usize = 13;
 /// How long to wait first, in ms: Windows tells of it before it has the drive's name, and a disk
 /// can have several.
 const DRIVES_CHANGED_DELAY: u32 = 500;
@@ -494,6 +498,33 @@ struct ItemParts {
     picture: RECT,
     /// Lines of text, the item's name first.
     texts: Vec<(String, RECT)>,
+    /// The bar that shows how full a drive is.
+    bar: Option<(RECT, Space)>,
+}
+
+/// The kinds of place the contents pane shows, each of which has a look of its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    /// Folders, the results of a search and the Linux distributions.
+    Folder,
+    /// This PC, unless it is being searched.
+    Drives,
+    Home,
+}
+
+/// How the contents pane shows its items, as `App::view`, `App::sort` and `App::group_by` have it.
+#[derive(Clone, Copy)]
+struct Look {
+    view: View,
+    sort: (Column, bool),
+    group_by: Option<(Column, bool)>,
+}
+
+/// A drive that is being read.
+struct DriveReading {
+    root: String,
+    /// Read it once more afterwards, as something may have changed since it began.
+    again: bool,
 }
 
 /// The fonts the window uses, at the size for the monitor it is on.
@@ -652,8 +683,15 @@ struct App {
     home_closed: Cell<[bool; 2]>,
     /// Whether the Folder Options dialog is open.
     options_open: Cell<bool>,
-    /// The view to go back to from the Home page, which always has the details view.
-    folder_view: Cell<View>,
+    /// Which kind of place the contents pane is set up for (see `set_page`).
+    page_kind: Cell<Page>,
+    /// How the other kinds of place looked when they were left, by `Page`.
+    looks: [Cell<Look>; 3],
+    /// What is known of the drives in This PC.
+    drives: RefCell<Vec<Drive>>,
+    drive_readings: RefCell<Vec<DriveReading>>,
+    /// What was read of drives and isn't shown yet.
+    drives_read: RefCell<Vec<Drive>>,
     /// The shell's change notifications for Quick access, 0 while they aren't shown.
     quick_watch: Cell<u32>,
     /// Pixels per 96 DPI unit, for sizing. It is that of the monitor the window is on, and
@@ -1475,11 +1513,69 @@ impl App {
     fn columns_of(&self, options: Options) -> Columns {
         if self.at_home() {
             Columns::for_home()
+        } else if self.showing_drives() {
+            options.drive_columns
         } else {
             options
                 .columns
                 .for_page(self.searching(), self.in_cloud.get())
         }
+    }
+
+    /// How wide the options have the columns shown now.
+    fn widths_of(&self, options: Options) -> Widths {
+        if self.showing_drives() {
+            options.drive_widths
+        } else {
+            options.widths
+        }
+    }
+
+    /// The columns to choose from in the place being shown.
+    fn column_choices(&self) -> &'static [Column] {
+        match self.showing_drives() {
+            true => &Column::FOR_DRIVES,
+            // Without Folder path, which isn't a choice.
+            false => Column::choices(false),
+        }
+    }
+
+    /// Shows the Choose Details dialog, and does what is picked in it.
+    fn choose_details(&self) {
+        let focus = unsafe { GetFocus() };
+        // It starts with the widths as they are now.
+        self.save_column_widths();
+        let mut options = self.options.get();
+        self.options_open.set(true);
+        let picked = details::choose(
+            self.main,
+            self.columns(),
+            self.column_choices(),
+            self.widths_of(options),
+            self.scale.get(),
+        );
+        self.options_open.set(false);
+        unsafe { SetFocus(focus) };
+        let Some((columns, widths)) = picked else {
+            return;
+        };
+        if self.showing_drives() {
+            (options.drive_columns, options.drive_widths) = (columns, widths);
+        } else {
+            (options.columns, options.widths) = (columns, widths);
+        }
+        self.change_options(options);
+    }
+
+    /// Picks which columns to show in places like this one, and saves that.
+    fn pick_columns(&self, columns: Columns) {
+        let mut options = self.options.get();
+        if self.showing_drives() {
+            options.drive_columns = columns;
+        } else {
+            options.columns = columns;
+        }
+        self.change_options(options);
     }
 
     /// Whether the search box has a cross at its end: while there is a search, or something in
@@ -1620,6 +1716,11 @@ impl App {
             self.forward.borrow_mut().clear();
         }
         self.clear_filters();
+        if self.showing_drives() {
+            // What is found in them are files and folders.
+            self.save_column_widths();
+            self.set_page(Page::Folder);
+        }
         unsafe { SetWindowTextW(self.search_box, wide(&query.text).as_ptr()) };
         let folder = self.current.borrow().clone();
         let running = search::Running::start(
@@ -1651,7 +1752,7 @@ impl App {
         let old = self.columns();
         drop(self.search.replace(search));
         if old != self.columns() && self.view.get() == View::Details {
-            self.update_columns(old, self.options.get().widths);
+            self.update_columns(old, self.widths_of(self.options.get()));
         }
         for command in [CMD_SEARCH_SEPARATOR, CMD_SEARCH_OPTIONS, CMD_CLOSE_SEARCH] {
             let hide = !self.searching() as isize;
@@ -1691,7 +1792,7 @@ impl App {
         let old = self.columns();
         self.in_cloud.set(in_cloud);
         if old != self.columns() && self.view.get() == View::Details {
-            self.update_columns(old, self.options.get().widths);
+            self.update_columns(old, self.widths_of(self.options.get()));
         }
     }
 
@@ -2249,6 +2350,11 @@ impl App {
         fs_model::is_linux_root(&self.current.borrow()) && !self.searching()
     }
 
+    /// Whether the contents pane lists the drives.
+    fn showing_drives(&self) -> bool {
+        self.page_kind.get() == Page::Drives
+    }
+
     /// Whether the contents pane lists the drives or the Linux distributions. Those can't be
     /// renamed, deleted and so on, and nothing can be put beside them.
     fn showing_roots(&self) -> bool {
@@ -2375,15 +2481,92 @@ impl App {
         self.quiet_select.set(true);
         self.sync_drives();
         self.quiet_select.set(false);
-        if self.showing_this_pc() && !self.searching() {
-            self.replace_entries(self.prepare_entries(self.drive_entries()));
-            // The names aren't in the entries.
-            unsafe { InvalidateRect(self.list, null(), 1) };
+        if self.showing_drives() {
+            self.read_drives();
+            self.redraw_drives();
         }
         // They can have the name of a drive that was renamed.
         self.set_crumbs();
         self.update_title();
         self.rows_changed();
+    }
+
+    /// Has the contents pane show what is now known of the drives, keeping the selection.
+    fn redraw_drives(&self) {
+        self.replace_entries(self.prepare_entries(self.drive_entries()));
+        // The names and sizes aren't in the entries.
+        unsafe { InvalidateRect(self.list, null(), 1) };
+    }
+
+    /// Finds out how full the drives are. What was known of them shows until then.
+    fn read_drives(&self) {
+        let old = self.drives.take();
+        let drives = self.drive_entries().into_iter().map(|entry| {
+            let known = old.iter().find(|drive| drive.root == entry.name).cloned();
+            known.unwrap_or_else(|| Drive {
+                is_network: drives::is_network(&entry.name),
+                root: entry.name,
+                ..Drive::default()
+            })
+        });
+        let drives: Vec<Drive> = drives.collect();
+        let roots: Vec<String> = drives.iter().map(|drive| drive.root.clone()).collect();
+        *self.drives.borrow_mut() = drives;
+        // It may only be passing through This PC then.
+        if !self.opening.get() {
+            roots.into_iter().for_each(|root| self.read_drive(root));
+        }
+    }
+
+    fn read_drive(&self, root: String) {
+        let mut readings = self.drive_readings.borrow_mut();
+        // One that doesn't answer isn't asked over and over.
+        if let Some(reading) = readings.iter_mut().find(|reading| reading.root == root) {
+            reading.again = true;
+            return;
+        }
+        let columns = self.options.get().drive_columns;
+        let texts = [
+            Column::Comments,
+            Column::NetworkLocation,
+            Column::DriveStatus,
+        ];
+        let texts = texts.into_iter().any(|column| columns.contains(column));
+        readings.push(DriveReading {
+            root: root.clone(),
+            again: false,
+        });
+        drives::start_reading(self.main, root, texts);
+    }
+
+    /// Shows what was read of the drives. Called when `TIMER_DRIVES_READ` goes off, which it does
+    /// again if this returns early.
+    fn show_drives_read(&self) {
+        if self.items_in_use() {
+            return;
+        }
+        unsafe { KillTimer(self.main, TIMER_DRIVES_READ) };
+        let mut changed = false;
+        for read in self.drives_read.take() {
+            let mut readings = self.drive_readings.borrow_mut();
+            let reading = readings.iter().position(|r| r.root == read.root);
+            let again = reading.is_some_and(|i| readings.swap_remove(i).again);
+            drop(readings);
+            if again && self.showing_drives() {
+                self.read_drive(read.root.clone());
+            }
+            let mut drives = self.drives.borrow_mut();
+            // It may be gone since.
+            if let Some(drive) = drives.iter_mut().find(|drive| drive.root == read.root)
+                && *drive != read
+            {
+                *drive = read;
+                changed = true;
+            }
+        }
+        if changed && self.showing_drives() {
+            self.redraw_drives();
+        }
     }
 
     /// Notes a drive's icon and type name for the contents pane. Each drive has its own.
@@ -2808,7 +2991,7 @@ impl App {
             (CMD_PASTE, can_paste),
             (CMD_RENAME, can_copy),
             (CMD_DELETE, selected),
-            (CMD_SORT, in_folder && !self.at_home()),
+            (CMD_SORT, !self.showing_linux() && !self.at_home()),
         ] {
             send(
                 self.command_bar,
@@ -2922,34 +3105,42 @@ impl App {
         unsafe { SetFocus(self.list) };
         let (by, ascending) = self.sort.get();
         const COLUMNS: usize = Column::ALL.len();
-        /// Name, Date modified and Type.
-        const FIRST: usize = 3;
         const ASCENDING: usize = COLUMNS + 1;
         const DESCENDING: usize = COLUMNS + 2;
+        const CHOOSE: usize = 99;
         // For grouping, the columns come after this, by number.
         const GROUP: usize = 100;
         const GROUP_NONE: usize = GROUP + COLUMNS;
         const GROUP_ASCENDING: usize = GROUP + COLUMNS + 1;
         const GROUP_DESCENDING: usize = GROUP + COLUMNS + 2;
         let group_by = self.group_by.get();
-        let columns = Column::choices(self.searching());
+        // The first are Name, Date modified and Type or, for drives, Explorer's four columns.
+        let (columns, on_menu) = match self.showing_drives() {
+            true => (&Column::FOR_DRIVES[..], 4),
+            false => (Column::choices(self.searching()), 3),
+        };
         let picked = unsafe {
             let menu = CreatePopupMenu();
             let more = CreatePopupMenu();
-            for (i, column) in columns.iter().enumerate() {
-                let menu = if i < FIRST { menu } else { more };
-                AppendMenuW(menu, MF_STRING, i + 1, wide(column.title()).as_ptr());
+            for (i, &column) in columns.iter().enumerate() {
+                let menu = if i < on_menu { menu } else { more };
+                let id = column as usize + 1;
+                AppendMenuW(menu, MF_STRING, id, wide(column.title()).as_ptr());
             }
             // Destroyed with the menu it is on.
             AppendMenuW(menu, MF_POPUP, more as usize, w!("&More"));
             // A column under More has a dot there, and More has one too.
-            let used = by as u32;
-            let first = FIRST as u32;
+            let used = columns.iter().position(|&column| column == by);
+            let used = used.unwrap_or_default() as u32;
+            let first = on_menu as u32;
             CheckMenuRadioItem(menu, 0, first, used.min(first), MF_BYPOSITION);
             if used >= first {
                 let last = columns.len() as u32 - 1 - first;
                 CheckMenuRadioItem(more, 0, last, used - first, MF_BYPOSITION);
             }
+            // Here it can be found in every view, as only one has headings with a menu.
+            AppendMenuW(more, MF_SEPARATOR, 0, null());
+            AppendMenuW(more, MF_STRING, CHOOSE, w!("&Choose details..."));
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, ASCENDING, w!("&Ascending"));
             AppendMenuW(menu, MF_STRING, DESCENDING, w!("&Descending"));
@@ -3001,6 +3192,7 @@ impl App {
             0 => {}
             ASCENDING => self.sort_by(by, true),
             DESCENDING => self.sort_by(by, false),
+            CHOOSE => self.choose_details(),
             GROUP_NONE => self.set_group_by(None),
             GROUP_ASCENDING | GROUP_DESCENDING => {
                 let ascending = picked == GROUP_ASCENDING;
@@ -3725,7 +3917,12 @@ impl App {
         // Groups collapsed in another folder don't matter to this one.
         let same_folder = recycle::same_path(&self.current.borrow(), &path);
         let home = fs_model::is_home(&path);
-        let turned = home != self.at_home();
+        let page = match home {
+            true => Page::Home,
+            false if path.as_os_str().is_empty() => Page::Drives,
+            false => Page::Folder,
+        };
+        let turned = page != self.page_kind.get();
         if turned {
             // While they are still the folder's.
             self.save_column_widths();
@@ -3733,7 +3930,10 @@ impl App {
         self.set_in_cloud(&path);
         *self.current.borrow_mut() = path;
         if turned {
-            self.set_up_page(home);
+            self.set_page(page);
+        }
+        if page == Page::Drives {
+            self.read_drives();
         }
         self.show_entries(entries, same_folder);
         *self.address_error.borrow_mut() = error;
@@ -3788,10 +3988,15 @@ impl App {
     /// can while Explorer shows the folder.)
     fn watch_folder(&self, folder: &Path) {
         self.stop_watching();
-        let nowhere = folder.as_os_str().is_empty();
-        if nowhere || fs_model::is_home(folder) || fs_model::is_linux_root(folder) {
+        if fs_model::is_home(folder) || fs_model::is_linux_root(folder) {
             return;
         }
+        let this_pc = folder.as_os_str().is_empty();
+        // Of the drives, only that there is more or less free space on one.
+        let events = match this_pc {
+            true => SHCNE_FREESPACE,
+            false => SHCNE_DISKEVENTS | SHCNE_DRIVEREMOVED | SHCNE_MEDIAREMOVED,
+        };
         // The folder holding it is watched too, to notice this one being renamed or deleted.
         let watch = |path: &Path, message: u32| unsafe {
             let pidl = ILCreateFromPathW(wide_path(path).as_ptr());
@@ -3800,12 +4005,12 @@ impl App {
             }
             let entry = SHChangeNotifyEntry {
                 pidl,
-                fRecursive: 0,
+                fRecursive: this_pc as i32,
             };
             let id = SHChangeNotifyRegister(
                 self.main,
                 SHCNRF_InterruptLevel | SHCNRF_ShellLevel | SHCNRF_NewDelivery,
-                (SHCNE_DISKEVENTS | SHCNE_DRIVEREMOVED | SHCNE_MEDIAREMOVED) as i32,
+                events as i32,
                 message,
                 1,
                 &entry,
@@ -3813,6 +4018,11 @@ impl App {
             ILFree(pidl);
             id
         };
+        if this_pc {
+            let folder = Path::new("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+            self.watches.set([watch(folder, WM_FOLDER_CHANGED), 0]);
+            return;
+        }
         self.watches.set([
             watch(folder, WM_FOLDER_CHANGED),
             folder
@@ -4077,7 +4287,8 @@ impl App {
     /// Shows a new reading of the folder being shown, keeping the selected items, the
     /// focused one and the scroll position. Does nothing if nothing changed.
     fn replace_entries(&self, entries: Vec<Entry>) {
-        if *self.entries.borrow() == entries {
+        // Which groups the drives are in depends on more than their entries.
+        if *self.entries.borrow() == entries && !self.showing_drives() {
             return;
         }
         let next = |from: isize, flags: u32| {
@@ -4868,20 +5079,24 @@ impl App {
         }
     }
 
-    /// Gives the contents pane the parts of the Home page, or of a folder again.
-    fn set_up_page(&self, home: bool) {
+    /// Sets the contents pane up for another kind of place: each has a view, sorting and
+    /// grouping of its own, and Home has more parts. The caller then fills it.
+    fn set_page(&self, page: Page) {
         // Emptied in the old view. A list that is scrolled down in a view with icons can stay so
         // when it turns to details, with too few items to ever scroll back to them.
         self.scroll_to_top();
         self.home_scroll.set(0);
         self.show_entries(Vec::new(), false);
-        self.view.set(if home {
-            self.folder_view.replace(self.view.get());
-            View::Details
-        } else {
-            self.folder_view.get()
+        let look = self.looks[page as usize].get();
+        let old = self.page_kind.replace(page);
+        self.looks[old as usize].set(Look {
+            view: self.view.replace(look.view),
+            sort: self.sort.replace(look.sort),
+            group_by: self.group_by.replace(look.group_by),
         });
-        self.fill_tiles();
+        if page == Page::Home || old == Page::Home {
+            self.fill_tiles();
+        }
         self.show_view();
     }
 
@@ -5544,9 +5759,15 @@ impl App {
         let old = self.options.replace(options);
         let old_columns = self.columns_of(old);
         // Those of the Home page stay as they are. The rest get theirs when it is left.
-        if !self.at_home() && (old_columns, old.widths) != (self.columns(), options.widths) {
+        let old_widths = self.widths_of(old);
+        let widths = self.widths_of(options);
+        if !self.at_home() && (old_columns, old_widths) != (self.columns(), widths) {
+            if self.showing_drives() {
+                // A column that wasn't there may need something that wasn't asked for.
+                self.read_drives();
+            }
             if self.view.get() == View::Details {
-                self.update_columns(old_columns, old.widths);
+                self.update_columns(old_columns, old_widths);
             } else {
                 // The columns are put right when they are next shown (see `show_view`).
                 self.columns_changed();
@@ -5672,7 +5893,7 @@ impl App {
     /// sorted by is gone.
     fn update_columns(&self, old: Columns, old_widths: Widths) {
         let new = self.columns();
-        let widths = self.options.get().widths;
+        let widths = self.widths_of(self.options.get());
         let removed: Vec<usize> = old
             .by_index()
             .enumerate()
@@ -5711,9 +5932,13 @@ impl App {
             return;
         }
         let mut options = self.options.get();
+        let widths = match self.showing_drives() {
+            true => &mut options.drive_widths,
+            false => &mut options.widths,
+        };
         for (index, column) in self.columns().by_index().enumerate() {
             let width = send(self.list, LVM_GETCOLUMNWIDTH, index, 0) as i32;
-            options.widths.set_pixels(column, width, self.scale.get());
+            widths.set_pixels(column, width, self.scale.get());
         }
         // The list already has these widths, so there is nothing to apply. Not worth a
         // message if they can't be saved.
@@ -5728,7 +5953,6 @@ impl App {
             set_column_order(self.list, self.columns());
             return;
         }
-        let options = self.options.get();
         let mut order = vec![0i32; self.columns().order().len()];
         let read = send(
             self.list,
@@ -5738,7 +5962,7 @@ impl App {
         );
         let columns = self.columns().reordered(&order);
         if read != 0 && columns != self.columns() {
-            self.change_options(Options { columns, ..options });
+            self.pick_columns(columns);
         }
     }
 
@@ -5818,6 +6042,7 @@ impl App {
     /// hidden, as in Explorer.
     fn columns_menu(&self, x: i32, y: i32) {
         // These come after the numbers of the columns.
+        const CHOOSE: usize = 99;
         const FIT: usize = 100;
         const FIT_ALL: usize = 101;
         if self.at_home() {
@@ -5832,8 +6057,7 @@ impl App {
             }
             AppendMenuW(menu, MF_STRING, FIT_ALL, w!("Size &All Columns to Fit"));
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            // Without Folder path, which isn't a choice.
-            for (i, &column) in Column::choices(false).iter().enumerate() {
+            for &column in self.column_choices() {
                 let mut flags = MF_STRING;
                 if columns.contains(column) {
                     flags |= MF_CHECKED;
@@ -5841,8 +6065,11 @@ impl App {
                 if column == Column::Name {
                     flags |= MF_GRAYED;
                 }
-                AppendMenuW(menu, flags, i + 1, wide(column.title()).as_ptr());
+                let id = column as usize + 1;
+                AppendMenuW(menu, flags, id, wide(column.title()).as_ptr());
             }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, CHOOSE, w!("&More..."));
             let command = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -5857,14 +6084,12 @@ impl App {
         };
         match picked {
             0 => {}
+            CHOOSE => self.choose_details(),
             FIT => clicked.into_iter().for_each(|c| self.fit_column(c)),
             FIT_ALL => columns.by_index().for_each(|c| self.fit_column(c)),
             _ => {
                 if let Some(&column) = Column::ALL.get(picked - 1) {
-                    self.change_options(Options {
-                        columns: columns.toggled(column),
-                        ..self.options.get()
-                    });
+                    self.pick_columns(columns.toggled(column));
                 }
             }
         }
@@ -6000,31 +6225,29 @@ impl App {
         }
         let (by, ascending) = self.sort.get();
         let kinds = self.kinds.borrow();
-        fs_model::sort_entries(entries, by, ascending, &|e| {
-            kinds[e.kind as usize].type_name.as_str()
-        });
-        if let Some((column, ascending)) = self.grouped_by(entries) {
-            self.grouping(&kinds)
+        let type_name = |e: &Entry| kinds[e.kind as usize].type_name.as_str();
+        let drives = self.drives.borrow();
+        fs_model::sort_entries(entries, by, ascending, &type_name, &drives);
+        if let Some((column, ascending)) = self.grouped_by() {
+            self.grouping(&kinds, &drives)
                 .sort_groups(entries, column, ascending);
         }
     }
 
-    /// How to group these items. Drives and Linux distributions aren't grouped, as they have none
-    /// of the columns, nor are the files on the Home page.
-    fn grouped_by(&self, entries: &[Entry]) -> Option<(Column, bool)> {
-        let drives = entries
-            .first()
-            .is_some_and(|entry| fs_model::is_drive_root(&entry.name));
+    /// How to group the items shown. Linux distributions aren't grouped, as they have none of the
+    /// columns, nor are the files on the Home page.
+    fn grouped_by(&self) -> Option<(Column, bool)> {
         self.group_by
             .get()
-            .filter(|_| !drives && !self.showing_linux() && !self.at_home())
+            .filter(|_| !self.showing_linux() && !self.at_home())
     }
 
     /// The groups that items sorted by `sort_entries` are in. None if they aren't grouped.
     fn group_runs(&self, entries: &[Entry]) -> Vec<GroupRun> {
-        self.grouped_by(entries).map_or(Vec::new(), |(column, _)| {
+        self.grouped_by().map_or(Vec::new(), |(column, _)| {
             let kinds = self.kinds.borrow();
-            self.grouping(&kinds).runs(entries, column)
+            self.grouping(&kinds, &self.drives.borrow())
+                .runs(entries, column)
         })
     }
 
@@ -6130,8 +6353,10 @@ impl App {
     fn grouping<'k>(
         &self,
         kinds: &'k [Kind],
-    ) -> Grouping<impl Fn(&Entry) -> &'k str, impl Fn(u64) -> Option<i64>> {
+        drives: &'k [Drive],
+    ) -> Grouping<'k, impl Fn(&Entry) -> &'k str, impl Fn(u64) -> Option<i64>> {
         Grouping {
+            drives,
             type_name: |e: &Entry| kinds[e.kind as usize].type_name.as_str(),
             local_day,
             today: local_day(filetime_now()).unwrap_or_default(),
@@ -6146,7 +6371,8 @@ impl App {
         let mut rest = Vec::new();
         if !filters.is_empty() {
             let kinds = self.kinds.borrow();
-            let grouping = self.grouping(&kinds);
+            let drives = self.drives.borrow();
+            let grouping = self.grouping(&kinds, &drives);
             (entries, rest) = entries
                 .into_iter()
                 .partition(|e| filters.allow(e, &grouping));
@@ -6197,8 +6423,11 @@ impl App {
             let (entries, filtered_out) = (self.entries.borrow(), self.filtered_out.borrow());
             let kinds = self.kinds.borrow();
             let all = entries.iter().chain(filtered_out.iter());
-            self.grouping(&kinds)
-                .choices(all, column, &self.filters.borrow())
+            self.grouping(&kinds, &self.drives.borrow()).choices(
+                all,
+                column,
+                &self.filters.borrow(),
+            )
         };
         if choices.is_empty() {
             return;
@@ -6362,7 +6591,11 @@ impl App {
             self.pictures.clear();
             self.show_view();
         });
-        options::save_view(view);
+        if self.showing_drives() {
+            options::save_drive_view(view);
+        } else {
+            options::save_view(view);
+        }
     }
 
     /// Makes a change to how the list lays out its items, and scrolls it back to the item in
@@ -6546,7 +6779,7 @@ impl App {
             return;
         }
         let columns = self.columns();
-        let widths = self.options.get().widths;
+        let widths = self.widths_of(self.options.get());
         for (index, column) in columns.by_index().enumerate() {
             let width = widths.pixels(column, self.scale.get());
             if index == 0 {
@@ -6586,7 +6819,7 @@ impl App {
         }
         let entries = self.entries.borrow().len();
         let mut runs = self.group_runs(&self.entries.borrow());
-        // The drives aren't in groups.
+        // The Linux distributions aren't in groups.
         let headings = !runs.is_empty();
         if !headings {
             runs.push(GroupRun {
@@ -6791,6 +7024,9 @@ impl App {
             kinds[entry.kind as usize].type_name.clone()
         };
         let size = (!entry.is_dir).then(|| fs_model::format_size(entry.size));
+        let drives = self.drives.borrow();
+        let drive = Drive::of(entry, &drives).filter(|_| self.showing_drives());
+        let space = drive.and_then(|drive| drive.space);
 
         let pad = self.px(ITEM_PAD);
         let picture_size = self.px(f32::from(self.view.get().picture_size()?));
@@ -6822,7 +7058,10 @@ impl App {
         let mut lines = vec![self.label(entry)];
         let mut texts = Vec::new();
         if content {
-            if self.searching() {
+            if space.is_some() {
+                // The bar's place.
+                lines.push(String::new());
+            } else if self.searching() {
                 lines.push(entry.folder().to_owned());
             } else if !entry.is_dir {
                 lines.push(format!("Type: {type_name}"));
@@ -6834,21 +7073,62 @@ impl App {
                 end.push(format!("Date modified: {}", from_wide(&date)));
             }
             end.extend(size.map(|size| format!("Size: {size}")));
-            if bounds.right - bounds.left >= self.px(CONTENT_END_FROM) {
-                let start = right - self.px(CONTENT_END);
+            let width = bounds.right - bounds.left;
+            if let (Some(drive), Some(space)) = (drive, space) {
+                end = vec![drive.file_system.clone(), space.text()];
+            }
+            if width >= self.px(CONTENT_END_FROM) || space.is_some() {
+                // How full a drive is shows however narrow the row is, as in Explorer.
+                let start = right - self.px(CONTENT_END).min(width * 2 / 5);
                 texts.extend(place(end, start, right));
                 right = start - pad;
             }
+        } else if let Some(space) = space {
+            lines.extend([String::new(), space.text()]);
         } else {
             lines.push(type_name);
             lines.extend(size);
         }
         texts.splice(0..0, place(lines, left, right));
+        let bar = space.map(|space| (self.bar_in(&texts[1].1), space));
         Some(ItemParts {
             bounds,
             picture,
             texts,
+            bar,
         })
+    }
+
+    /// The place of a bar in the middle of a line or cell, as high as Explorer's.
+    fn bar_in(&self, line: &RECT) -> RECT {
+        let height = self.px(13.0).min(line.bottom - line.top);
+        let top = (line.top + line.bottom - height) / 2;
+        RECT {
+            top,
+            bottom: top + height,
+            ..*line
+        }
+    }
+
+    /// Draws a drive's bar in its cell of the Percent Full column.
+    fn paint_percent_full(&self, dc: HDC, index: i32, cell: &RECT) {
+        let space = {
+            let entries = self.entries.borrow();
+            let drives = self.drives.borrow();
+            let entry = entries.get(index as usize);
+            let drive = entry.and_then(|entry| Drive::of(entry, &drives));
+            drive.and_then(|drive| drive.space)
+        };
+        let pad = self.px(6.0);
+        let cell = RECT {
+            left: cell.left + pad,
+            right: cell.right - pad,
+            ..*cell
+        };
+        // There may be no room, in a column that was made narrow.
+        if let Some(space) = space.filter(|_| cell.right - cell.left > 2) {
+            paint_bar(dc, &self.bar_in(&cell), space);
+        }
     }
 
     /// Draws an item in the tiles or content view, all of it.
@@ -6858,6 +7138,7 @@ impl App {
             bounds,
             picture,
             texts,
+            bar,
         }) = self.item_parts(index)
         else {
             return;
@@ -6928,6 +7209,9 @@ impl App {
                     &mut rect,
                     DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
+            }
+            if let Some((place, space)) = bar {
+                paint_bar(dc, &place, space);
             }
             // Only while the keyboard is being used, as Windows does elsewhere.
             let hidden = send(self.list, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS != 0;
@@ -7136,6 +7420,13 @@ impl App {
                         write_text(dst, cap, status.map_or("", CloudStatus::text))
                     }
                     Some(Column::Size) | None => write_text(dst, cap, ""),
+                    // The rest are about drives. `paint_percent_full` draws one of them.
+                    Some(column) => {
+                        let drives = self.drives.borrow();
+                        let drive = Drive::of(entry, &drives);
+                        let text = drive.map_or(String::new(), |drive| drive.cell(column));
+                        write_text(dst, cap, &text)
+                    }
                 }
             }
         }
@@ -9617,7 +9908,10 @@ impl App {
                 }
                 let pictures = view.picture_size().is_some();
                 let colors = self.options.get().explorer.color;
-                let statuses = view == View::Details && self.columns().contains(Column::Status);
+                let columns = self.columns();
+                // Whether any of the cells are ours to draw.
+                let cells = view == View::Details
+                    && (columns.contains(Column::Status) || columns.contains(Column::PercentFull));
                 Some(match draw.dwDrawStage {
                     CDDS_PREPAINT if self.groups.in_columns() => {
                         CDRF_NOTIFYPOSTPAINT | if colors { CDRF_NOTIFYITEMDRAW } else { 0 }
@@ -9626,7 +9920,7 @@ impl App {
                         self.paint_column_headings(draw.hdc);
                         CDRF_DODEFAULT
                     }
-                    CDDS_PREPAINT if pictures || colors || statuses => CDRF_NOTIFYITEMDRAW,
+                    CDDS_PREPAINT if pictures || colors || cells => CDRF_NOTIFYITEMDRAW,
                     CDDS_ITEMPREPAINT if matches!(view, View::Tiles | View::Content) => {
                         self.paint_item(draw);
                         CDRF_SKIPDEFAULT
@@ -9638,7 +9932,7 @@ impl App {
                         if let Some(color) = color {
                             list_draw.clrText = color;
                         }
-                        if statuses || color.is_some() && view == View::Details {
+                        if cells || color.is_some() && view == View::Details {
                             CDRF_NOTIFYSUBITEMDRAW
                         } else if pictures {
                             CDRF_NOTIFYPOSTPAINT
@@ -9647,9 +9941,15 @@ impl App {
                         }
                     }
                     CDDS_SUBITEMPREPAINT
-                        if self.columns().at(list_draw.iSubItem) == Some(Column::Status) =>
+                        if columns.at(list_draw.iSubItem) == Some(Column::Status) =>
                     {
                         self.paint_status(draw.hdc, index, &draw.rc);
+                        CDRF_SKIPDEFAULT
+                    }
+                    CDDS_SUBITEMPREPAINT
+                        if columns.at(list_draw.iSubItem) == Some(Column::PercentFull) =>
+                    {
+                        self.paint_percent_full(draw.hdc, index, &draw.rc);
                         CDRF_SKIPDEFAULT
                     }
                     // Only the name has the color, which would go on to the other columns.
@@ -9932,6 +10232,12 @@ impl App {
             WM_FIT_CONTENT => self.fit_content(),
             WM_PICTURES_READY => self.show_pictures(),
             WM_CLOUD_STATUS => self.show_statuses(),
+            WM_DRIVE_READ => {
+                let drive = unsafe { Box::from_raw(lparam as *mut Drive) };
+                self.drives_read.borrow_mut().push(*drive);
+                // Several answer at about the same time.
+                unsafe { SetTimer(hwnd, TIMER_DRIVES_READ, 30, None) };
+            }
             WM_KEEP_FAILED => unsafe {
                 SetTimer(hwnd, TIMER_KEEP_FAILED, 50, None);
             },
@@ -9948,6 +10254,9 @@ impl App {
             // Back from another app, which may have saved a file. That doesn't change its folder,
             // so `check_cloud_folder` can't tell.
             WM_ACTIVATEAPP if wparam != 0 => {
+                if self.showing_drives() {
+                    self.read_drives();
+                }
                 if self.in_cloud.get() {
                     self.folder_event(true);
                 }
@@ -10117,7 +10426,14 @@ impl App {
                         SHChangeNotification_Unlock(lock);
                     }
                 }
-                self.folder_event(msg == WM_FOLDER_CHANGED);
+                if self.showing_this_pc() {
+                    // Not while it is being searched.
+                    if self.showing_drives() {
+                        self.read_drives();
+                    }
+                } else {
+                    self.folder_event(msg == WM_FOLDER_CHANGED);
+                }
             }
             // Also sent to the window that saved them, which finds nothing new.
             _ if msg == self.options_message => {
@@ -11064,7 +11380,7 @@ fn insert_column(list: HWND, index: usize, column: Column, width: i32) {
     let mut col: LVCOLUMNW = unsafe { std::mem::zeroed() };
     col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
     col.fmt = match column {
-        Column::Size => LVCFMT_RIGHT,
+        Column::Size | Column::TotalSize | Column::FreeSpace => LVCFMT_RIGHT,
         _ => LVCFMT_LEFT,
     };
     col.cx = width;
@@ -11564,6 +11880,39 @@ impl Drop for MenuIcons {
     }
 }
 
+/// Draws the bar that shows how full a drive is, in Explorer's colours unless other colours are in
+/// use, as with a contrast theme.
+fn paint_bar(dc: HDC, place: &RECT, space: Space) {
+    let ordinary = unsafe { GetSysColor(COLOR_WINDOW) } == 0x00FF_FFFF;
+    let [border, empty, full] = match ordinary {
+        true if space.is_nearly_full() => [0x00BC_BCBC, 0x00E6_E6E6, 0x001C_2BC4],
+        true => [0x00BC_BCBC, 0x00E6_E6E6, 0x00CB_7000],
+        false => [COLOR_WINDOWTEXT, COLOR_WINDOW, COLOR_HIGHLIGHT]
+            .map(|color| unsafe { GetSysColor(color) }),
+    };
+    let inside = RECT {
+        left: place.left + 1,
+        top: place.top + 1,
+        right: place.right - 1,
+        bottom: place.bottom - 1,
+    };
+    let width = (inside.right - inside.left).max(0) as u64;
+    let used = RECT {
+        right: inside.left + space.used_of(width) as i32,
+        ..inside
+    };
+    unsafe {
+        let brush = GetStockObject(DC_BRUSH);
+        let old = SetDCBrushColor(dc, border);
+        FillRect(dc, place, brush);
+        SetDCBrushColor(dc, empty);
+        FillRect(dc, &inside, brush);
+        SetDCBrushColor(dc, full);
+        FillRect(dc, &used, brush);
+        SetDCBrushColor(dc, old);
+    }
+}
+
 /// The colour of group headings: Explorer's, unless other colours are in use, as with a
 /// contrast theme.
 fn group_color() -> COLORREF {
@@ -11828,7 +12177,24 @@ pub fn run() {
             home_hover: Cell::new(None),
             home_closed: Cell::new([false; 2]),
             options_open: Cell::new(false),
-            folder_view: Cell::new(View::Details),
+            page_kind: Cell::new(Page::Folder),
+            looks: [
+                // Set when a folder is left.
+                (options::load_view(), None),
+                // Explorer's groups there: the computer's own drives, and those of a network.
+                (options::load_drive_view(), Some((Column::Type, true))),
+                (View::Details, None),
+            ]
+            .map(|(view, group_by)| {
+                Cell::new(Look {
+                    view,
+                    sort: (Column::Name, true),
+                    group_by,
+                })
+            }),
+            drives: RefCell::new(Vec::new()),
+            drive_readings: RefCell::new(Vec::new()),
+            drives_read: RefCell::new(Vec::new()),
             quick_watch: Cell::new(quick::watch(main, WM_QUICK_CHANGED)),
             scale: Cell::new(scale),
             split_x: Cell::new(options::load_splitter(scale)),
@@ -11964,6 +12330,11 @@ pub fn run() {
         if let Some(folder) = folder {
             start_at(folder);
         }
+        app(&|app| {
+            if app.showing_drives() {
+                app.read_drives();
+            }
+        });
 
         // What was read and wasn't waited for. If there is nothing yet, `WM_QUICK_READ` comes later.
         app(&App::show_quick_links);
@@ -11983,6 +12354,7 @@ pub fn run() {
                         | TIMER_SEARCH
                         | TIMER_KEEP_FAILED
                         | TIMER_DRIVES_CHANGED
+                        | TIMER_DRIVES_READ
                 )
             {
                 APP.with(|cell| match cell.get() {
@@ -11991,6 +12363,7 @@ pub fn run() {
                     Some(app) if msg.wParam == TIMER_QUICK_LINKS => app.show_quick_links(),
                     Some(app) if msg.wParam == TIMER_KEEP_FAILED => app.say_keep_failed(),
                     Some(app) if msg.wParam == TIMER_DRIVES_CHANGED => app.update_drives(),
+                    Some(app) if msg.wParam == TIMER_DRIVES_READ => app.show_drives_read(),
                     Some(app) => app.load_options(),
                     None => {}
                 });

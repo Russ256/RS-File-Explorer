@@ -15,7 +15,11 @@ mod cloud;
 #[cfg(windows)]
 mod com;
 #[cfg(windows)]
+mod details;
+#[cfg(windows)]
 mod dnd;
+#[cfg(windows)]
+mod drives;
 #[cfg(windows)]
 mod extensions;
 #[cfg(windows)]

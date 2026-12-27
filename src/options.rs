@@ -72,7 +72,7 @@ const SEARCH_BOXES: [(isize, i32, WindowsSetting); 4] = [
     (23, FILE_CONTENTS_BOX, FILE_CONTENTS),
 ];
 /// Where a dialog has room for a number of ours, which windows-sys doesn't say.
-const DWLP_USER: i32 = 2 * size_of::<isize>() as i32;
+pub const DWLP_USER: i32 = 2 * size_of::<isize>() as i32;
 
 /// The list on the View tab, laid out like Advanced settings in Explorer's Folder Options, whose
 /// words the shared ones have. Each has its place in `Options::ticks`, or None for a heading.
@@ -123,6 +123,9 @@ const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
 const COLUMNS: PCWSTR = w!("ColumnOrder");
 const WIDTHS: PCWSTR = w!("ColumnWidths");
 const VIEW: PCWSTR = w!("View");
+const DRIVE_VIEW: PCWSTR = w!("DriveView");
+const DRIVE_COLUMNS: PCWSTR = w!("DriveColumns");
+const DRIVE_WIDTHS: PCWSTR = w!("DriveColumnWidths");
 const HOME_CONTENT: PCWSTR = w!("HomeContent");
 const SEARCH: PCWSTR = w!("SearchOptions");
 const SPLITTER: PCWSTR = w!("SplitterPosition");
@@ -168,6 +171,9 @@ pub struct Options {
     pub columns: Columns,
     /// How wide the columns are.
     pub widths: Widths,
+    /// The columns of This PC, which has its own, and how wide they are there.
+    pub drive_columns: Columns,
+    pub drive_widths: Widths,
 }
 
 /// Which of Windows' lists of what was used the app shows.
@@ -202,6 +208,10 @@ impl Options {
             navigation_pane: number(NAVIGATION_PANE).is_none_or(|value| value != 0),
             columns: number(COLUMNS).map_or(Columns::default(), Columns::from_bits),
             widths: read(WIDTHS, RRF_RT_REG_BINARY).map_or(Widths::default(), Widths::from_bytes),
+            drive_columns: number(DRIVE_COLUMNS)
+                .map_or(Columns::for_drives(), Columns::from_drive_bits),
+            drive_widths: read(DRIVE_WIDTHS, RRF_RT_REG_BINARY)
+                .map_or(Widths::default(), Widths::from_bytes),
         }
     }
 
@@ -233,7 +243,10 @@ impl Options {
             && write(SHOW_FREQUENT, REG_DWORD, &show_frequent)
             && write(NAVIGATION_PANE, REG_DWORD, &navigation_pane)
             && write(COLUMNS, REG_QWORD, &self.columns.bits().to_le_bytes())
-            && write(WIDTHS, REG_BINARY, &self.widths.to_bytes());
+            // An older version of the app can't read more than it had columns.
+            && write(WIDTHS, REG_BINARY, &self.widths.to_bytes()[..Widths::FOLDER_BYTES])
+            && write(DRIVE_COLUMNS, REG_QWORD, &self.drive_columns.drive_bits().to_le_bytes())
+            && write(DRIVE_WIDTHS, REG_BINARY, &self.drive_widths.to_bytes());
         if saved {
             unsafe { PostMessageW(HWND_BROADCAST, changed_message(), 0, 0) };
         }
@@ -474,6 +487,18 @@ pub fn load_view() -> View {
 pub fn save_view(view: View) {
     // Not worth a message if it can't be saved: it still applies to this window.
     write(VIEW, REG_DWORD, &(view as u32).to_le_bytes());
+}
+
+/// The view last picked in This PC, which has its own. Tiles until then, as in Explorer.
+pub fn load_drive_view() -> View {
+    read(DRIVE_VIEW, RRF_RT_REG_DWORD)
+        .and_then(|value| View::from_number(u32::from_le_bytes(value).into()))
+        .unwrap_or(View::Tiles)
+}
+
+pub fn save_drive_view(view: View) {
+    // As in `save_view`.
+    write(DRIVE_VIEW, REG_DWORD, &(view as u32).to_le_bytes());
 }
 
 /// Whether the Home page was last seen in the content view, and not in tiles.
