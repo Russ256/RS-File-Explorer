@@ -189,6 +189,11 @@ try {
     Send-Keys '^+1'
     Check 'extra large icons are 256 pixels' { ($script:wide = Get-PictureWidth) -eq 256 }
     Write-Host "      $script:wide"
+    Check 'the toolbars show their icons' { Test-ButtonIcons 1 }
+    Write-Host "      $script:icons"
+    [Native]::ChangeTheme($app.MainWindowHandle)
+    Check 'the toolbars keep their icons when the theme changes' { Test-ButtonIcons 1 }
+    Write-Host "      $script:icons"
     Check 'the screen can be scaled to 125%' { [Native]::ScaleScreen(1) }
     Send-Keys '^+2'
     Check 'large icons grow with the scaling' { ($script:wide = Get-PictureWidth) -eq 120 }
@@ -197,6 +202,20 @@ try {
     Check 'extra large icons stay as big as in File Explorer' { ($script:wide = Get-PictureWidth) -eq 256 }
     Write-Host "      $script:wide"
     Save-Screen '17-extra-large-scaled'
+    Check 'the toolbars show their icons when the screen is scaled' { Test-ButtonIcons 1.25 }
+    Write-Host "      $script:icons"
+    Click-Button 'See more'
+    Check 'a greyed-out item has a grey icon when the screen is scaled' { Test-GreyIcon 'Select none' }
+    Write-Host "      $script:grey"
+    Save-Screen '18-grey-icons-scaled'
+    $item = Find-MenuItem 'Select none'
+    [Native]::SetCursorPos($item.Left + $item.Width / 2, $item.Top + $item.Height / 2) | Out-Null
+    Wait-Quiet
+    Save-Screen '18-grey-icon-pointed-at'
+    Send-Keys '{ESC}'
+    [Native]::ScaleScreen(0) | Out-Null
+    Check 'the toolbars show their icons without the scaling again' { Test-ButtonIcons 1 }
+    Write-Host "      $script:icons"
 } finally {
     [Native]::ScaleScreen(0) | Out-Null
     [Native]::SetThreadDpiAwarenessContext($awareness) | Out-Null

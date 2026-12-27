@@ -63,6 +63,7 @@ use crate::fs_model::{
     GroupColumns, GroupRun, Grouping, History, MenuItemKind, Neighbour, PinChoice, QuickChange,
     SEARCH_FILTERS, Sharing, ShellCommand, ShellCommands, Space, Transfer, View, Widths,
 };
+use crate::grey_icons;
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
 use crate::linux;
@@ -1249,14 +1250,7 @@ impl App {
         ] {
             send(control, WM_SETFONT, fonts.text as usize, 1);
         }
-        for (toolbar, width) in [
-            (self.toolbar, BUTTON_WIDTH),
-            (self.command_bar, COMMAND_WIDTH),
-        ] {
-            send(toolbar, WM_SETFONT, fonts.icon as usize, 1);
-            size_buttons(toolbar, width, scale);
-        }
-        size_drop_buttons(self.command_bar, fonts.text, scale);
+        self.set_up_toolbars();
         old_fonts.delete();
 
         self.keep_place(|| {
@@ -1280,6 +1274,20 @@ impl App {
         if selected != 0 {
             send(self.tree, TVM_ENSUREVISIBLE, 0, selected);
         }
+    }
+
+    /// Gives both toolbars the font of their icons, and their buttons the right sizes, which a
+    /// toolbar changes when it is given a font.
+    fn set_up_toolbars(&self) {
+        let (fonts, scale) = (self.fonts.get(), self.scale.get());
+        for (toolbar, width) in [
+            (self.toolbar, BUTTON_WIDTH),
+            (self.command_bar, COMMAND_WIDTH),
+        ] {
+            send(toolbar, WM_SETFONT, fonts.icon as usize, 1);
+            size_buttons(toolbar, width, scale);
+        }
+        size_drop_buttons(self.command_bar, fonts.text, scale);
     }
 
     // ---- Layout and splitter ----
@@ -10614,6 +10622,7 @@ impl App {
     /// its icon with space above and below, or its mark, which a picture hides, or nothing.
     fn space_menu(&self, menu: HMENU) {
         let height = self.menu_picture_height();
+        let fades = grey_icons::shown();
         for position in 0..unsafe { GetMenuItemCount(menu) }.max(0) as u32 {
             let mut info: MENUITEMINFOW = unsafe { std::mem::zeroed() };
             info.cbSize = size_of::<MENUITEMINFOW>() as u32;
@@ -10624,7 +10633,7 @@ impl App {
             }
             let grey = info.fState & MFS_GRAYED != 0;
             let empty = info.hbmpItem.is_null() && info.fState & MFS_CHECKED == 0;
-            let (pixels, width) = if info.hbmpItem.is_null() {
+            let (mut pixels, width) = if info.hbmpItem.is_null() {
                 let mark = match info.fState & MFS_CHECKED != 0 {
                     true if info.fType & MFT_RADIOCHECK != 0 => Mark::Dot,
                     true => Mark::Tick,
@@ -10661,6 +10670,11 @@ impl App {
             if bits.is_null() {
                 continue;
             }
+            if grey && fades {
+                pixels
+                    .iter_mut()
+                    .for_each(|pixel| *pixel = icons::faded(*pixel));
+            }
             let above = (height as usize - pixels.len() / width) / 2;
             unsafe {
                 // The rest of a new bitmap is see-through.
@@ -10677,6 +10691,9 @@ impl App {
                 info.fMask = MIIM_BITMAP;
                 info.hbmpItem = picture;
                 SetMenuItemInfoW(menu, position, 1, &info);
+            }
+            if grey && fades {
+                grey_icons::keep(picture);
             }
             self.menu_pictures.borrow_mut().push(picture);
         }
@@ -11644,7 +11661,9 @@ impl App {
             WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR | WM_MENUSELECT => {
                 return self.menu_message(msg, wparam, lparam);
             }
+            WM_EXITMENULOOP => grey_icons::stop(),
             WM_ENTERMENULOOP => {
+                grey_icons::start();
                 // The menu that these were on is gone.
                 for picture in self.menu_pictures.take() {
                     unsafe { DeleteObject(picture) };
@@ -12174,6 +12193,24 @@ unsafe extern "system" fn rename_box_proc(
         position.flags &= !(SWP_NOMOVE | SWP_NOSIZE);
     }
     unsafe { DefSubclassProc(edit, msg, wparam, lparam) }
+}
+
+/// Keeps the icons on the toolbars. A toolbar goes back to Windows' own font, which has dots in
+/// place of the icons, when it is told that the theme changed. Windows also does that after a
+/// change of scaling, once `App::rescale` is done.
+unsafe extern "system" fn toolbar_proc(
+    toolbar: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    let result = unsafe { DefSubclassProc(toolbar, msg, wparam, lparam) };
+    if msg == WM_THEMECHANGED {
+        APP.with(|cell| cell.get().map(App::set_up_toolbars));
+    }
+    result
 }
 
 /// Used on the list's headings while a column's filter is open: they don't hear of the mouse
@@ -13733,6 +13770,9 @@ pub fn run() {
         }
         set_column_order(list, columns);
         SetWindowSubclass(list, Some(list_proc), 1, main as usize);
+        for toolbar in [toolbar, command_bar] {
+            SetWindowSubclass(toolbar, Some(toolbar_proc), 1, 0);
+        }
         for list in [list, tiles] {
             SetWindowSubclass(list, Some(on_page_proc), 2, page as usize);
         }

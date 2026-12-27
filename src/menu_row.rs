@@ -577,7 +577,7 @@ unsafe extern "system" fn window_hook(code: i32, wparam: WPARAM, lparam: LPARAM)
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-fn is_menu(window: HWND) -> bool {
+pub fn is_menu(window: HWND) -> bool {
     let mut name = [0u16; 8];
     let length = unsafe { GetClassNameW(window, name.as_mut_ptr(), name.len() as i32) };
     name[..length.max(0) as usize] == *"#32768".encode_utf16().collect::<Vec<_>>()
@@ -586,19 +586,19 @@ fn is_menu(window: HWND) -> bool {
 /// Sent to a menu's window to have an item drawn, whenever it has to be: when the menu shows, or
 /// fades in, and when the item is selected or not any more. Windows' headers don't have it, or
 /// `DrawItem`. High contrast themes do without.
-const WM_UAHDRAWMENUITEM: u32 = 0x92;
+pub const WM_UAHDRAWMENUITEM: u32 = 0x92;
 
 /// The start of what comes with that.
 #[repr(C)]
-struct DrawItem {
-    item: DRAWITEMSTRUCT,
-    menu: DrawMenu,
-    position: i32,
+pub struct DrawItem {
+    pub item: DRAWITEMSTRUCT,
+    pub menu: DrawMenu,
+    pub position: i32,
 }
 
 #[repr(C)]
-struct DrawMenu {
-    menu: HMENU,
+pub struct DrawMenu {
+    pub menu: HMENU,
     dc: HDC,
     flags: u32,
 }

@@ -342,6 +342,13 @@ pub fn tinted(alpha: u32, color: u32) -> u32 {
     alpha << 24 | part(0) << 16 | part(8) << 8 | part(16)
 }
 
+/// A pixel, multiplied by its alpha, as faint as Windows makes those of items that can't be
+/// picked.
+pub fn faded(pixel: u32) -> u32 {
+    let part = |shift: u32| ((pixel >> shift & 0xFF) * 2 / 5) << shift;
+    part(24) | part(16) | part(8) | part(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +358,13 @@ mod tests {
         assert_eq!(tinted(0, 0x0012_3456), 0);
         assert_eq!(tinted(255, 0x0012_3456), 0xFF56_3412);
         assert_eq!(tinted(128, 0x0000_00FF), 0x8080_0000);
+    }
+
+    #[test]
+    fn faded_pixels_keep_their_colour() {
+        assert_eq!(faded(tinted(0, 0x0012_3456)), 0);
+        assert_eq!(faded(tinted(255, 0x006E_6E6E)), 0x662C_2C2C);
+        assert_eq!(faded(tinted(255, 0x0000_00FF)), 0x6666_0000);
     }
 
     #[test]
