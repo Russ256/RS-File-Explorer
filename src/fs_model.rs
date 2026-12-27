@@ -1966,6 +1966,18 @@ pub fn without_nested(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths.iter().filter(alone).cloned().collect()
 }
 
+/// Whether a folder is on a drive that isn't there, by the drives there are: a bit for each letter,
+/// the lowest for A.
+pub fn is_on_missing_drive(folder: &Path, drives: u32) -> bool {
+    let folder = folder.to_string_lossy();
+    match folder.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+            drives & (1 << (letter.to_ascii_uppercase() - b'A')) == 0
+        }
+        _ => false,
+    }
+}
+
 /// Whether a path is a drive's root, such as "C:\\".
 pub fn is_drive_root(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', b'\\'] if letter.is_ascii_alphabetic())
@@ -3894,6 +3906,20 @@ mod tests {
         // With a resource id.
         assert_eq!(package_family("A_1.0_x86_en_p"), Some("A_p".to_owned()));
         assert_eq!(package_family("A"), None);
+    }
+
+    #[test]
+    fn missing_drives() {
+        // C and D.
+        let missing = |folder: &str| is_on_missing_drive(Path::new(folder), 0b1100);
+        assert!(!missing("C:\\"));
+        assert!(!missing("d:\\Photos"));
+        assert!(missing("E:\\"));
+        assert!(missing("e:\\Photos\\2024"));
+        // This PC, Home, and what isn't on a drive.
+        assert!(!missing(""));
+        assert!(!missing(HOME));
+        assert!(!missing("\\\\server\\share"));
     }
 
     #[test]

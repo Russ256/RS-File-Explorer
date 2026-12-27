@@ -118,6 +118,11 @@ const CLOUD_CHANGED_EVERY: u32 = 1000;
 const TIMER_TREE_STATES: usize = 10;
 /// Runs until there is a good moment to say that `App::keep_on_device` failed.
 const TIMER_KEEP_FAILED: usize = 11;
+/// Runs from when a drive came or went until there is a good moment to show that.
+const TIMER_DRIVES_CHANGED: usize = 12;
+/// How long to wait first, in ms: Windows tells of it before it has the drive's name, and a disk
+/// can have several.
+const DRIVES_CHANGED_DELAY: u32 = 500;
 const TREE_STATES_EVERY: u32 = 10_000;
 /// How long to wait after a change before updating, in ms, so a burst (many files being
 /// copied in, say) is one update. Folders that are slow to read are left longer.
@@ -2331,6 +2336,40 @@ impl App {
             self.set_drive_kind(root, &info);
         }
         tree_set_has_children(self.tree, this_pc, after != TVI_FIRST);
+    }
+
+    /// Shows that a drive came or went. Called when `TIMER_DRIVES_CHANGED` goes off, which it does
+    /// again if this returns early.
+    fn update_drives(&self) {
+        if self.items_in_use() || self.options_open.get() {
+            return;
+        }
+        unsafe { KillTimer(self.main, TIMER_DRIVES_CHANGED) };
+        // Another disk may have its letter now.
+        self.drive_commands.borrow_mut().clear();
+        let current = self.current.borrow().clone();
+        let mask = unsafe { GetLogicalDrives() };
+        if fs_model::is_on_missing_drive(&current, mask) {
+            // Not recorded for Back, which would only lead to the missing drive.
+            let moving = self.moving_through_history.replace(true);
+            self.go_to(Path::new(""));
+            self.moving_through_history.set(moving);
+        }
+        self.show_drives();
+    }
+
+    /// Brings the drives up to date in both panes, without going anywhere.
+    fn show_drives(&self) {
+        // Removing the selected item from the tree would select, and show, another one.
+        self.quiet_select.set(true);
+        self.sync_drives();
+        self.quiet_select.set(false);
+        if self.showing_this_pc() && !self.searching() {
+            self.replace_entries(self.prepare_entries(self.drive_entries()));
+            // The names aren't in the entries.
+            unsafe { InvalidateRect(self.list, null(), 1) };
+        }
+        self.rows_changed();
     }
 
     /// Notes a drive's icon and type name for the contents pane. Each drive has its own.
@@ -5575,12 +5614,7 @@ impl App {
             unsafe { InvalidateRect(self.list, null(), 1) };
         }
         if was.hide_empty_drives != now.hide_empty_drives {
-            self.quiet_select.set(true);
-            self.sync_drives();
-            self.quiet_select.set(false);
-            if self.current.borrow().as_os_str().is_empty() && !self.searching() {
-                self.replace_entries(self.prepare_entries(self.drive_entries()));
-            }
+            self.show_drives();
         }
         if was.hidden_items() == now.hidden_items() {
             return;
@@ -9853,6 +9887,15 @@ impl App {
             WM_KEEP_FAILED => unsafe {
                 SetTimer(hwnd, TIMER_KEEP_FAILED, 50, None);
             },
+            // Windows tells every window of volumes, without being asked to.
+            WM_DEVICECHANGE
+                if matches!(wparam as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE)
+                    && lparam != 0
+                    && unsafe { (*(lparam as *const DEV_BROADCAST_HDR)).dbch_devicetype }
+                        == DBT_DEVTYP_VOLUME =>
+            unsafe {
+                SetTimer(hwnd, TIMER_DRIVES_CHANGED, DRIVES_CHANGED_DELAY, None);
+            },
             WM_TIMER if wparam == TIMER_CLOUD_CHANGED => self.check_cloud_folder(),
             // Back from another app, which may have saved a file. That doesn't change its folder,
             // so `check_cloud_folder` can't tell.
@@ -11891,6 +11934,7 @@ pub fn run() {
                         | TIMER_QUICK_LINKS
                         | TIMER_SEARCH
                         | TIMER_KEEP_FAILED
+                        | TIMER_DRIVES_CHANGED
                 )
             {
                 APP.with(|cell| match cell.get() {
@@ -11898,6 +11942,7 @@ pub fn run() {
                     Some(app) if msg.wParam == TIMER_SEARCH => app.update_search(),
                     Some(app) if msg.wParam == TIMER_QUICK_LINKS => app.show_quick_links(),
                     Some(app) if msg.wParam == TIMER_KEEP_FAILED => app.say_keep_failed(),
+                    Some(app) if msg.wParam == TIMER_DRIVES_CHANGED => app.update_drives(),
                     Some(app) => app.load_options(),
                     None => {}
                 });

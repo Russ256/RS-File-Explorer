@@ -440,3 +440,6 @@ Check 'Home opens in a new window all the same' {
 }
 Get-Process $appName | Where-Object Id -ne $app.Id | Stop-Process
 Focus-App
+Send-Keys '^l'
+Send-Keys "$folder{ENTER}"
+Check 'back in the folder after Home' { Find-Item 'one.txt' }

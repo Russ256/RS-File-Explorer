@@ -82,7 +82,7 @@ The release build is optimized for size, and some ordinary parts of the standard
 
 One `App` lives in a thread-local and is only ever borrowed as `&self`, so its fields are `Cell`/`RefCell`. `SendMessageW` and most control calls can re-enter `App::handle` or `on_notify` before returning. Do not hold a `RefCell` borrow across one that can lead back to the same field: clone the value out first, as in `self.current.borrow().clone()`.
 
-Shell file operations, menus, message boxes and drags run message loops of their own. Work that could move list items under them (`TIMER_FOLDER_CHANGED`, `TIMER_OPTIONS_CHANGED`), or a message from a thread (`TIMER_KEEP_FAILED`), is therefore handled in the main loop in `run()`, not in `handle`, and is put off while `items_in_use()`. `TIMER_QUICK_LINKS` (new Quick access links) is handled there too, but is not put off. Keyboard shortcuts that work across controls are also handled in that loop. Use `ctrl_held` for those with Ctrl: AltGr, which types letters such as é, looks like Ctrl and Alt together.
+Shell file operations, menus, message boxes and drags run message loops of their own. Work that could move list items under them (`TIMER_FOLDER_CHANGED`, `TIMER_OPTIONS_CHANGED`, `TIMER_DRIVES_CHANGED`), or a message from a thread (`TIMER_KEEP_FAILED`), is therefore handled in the main loop in `run()`, not in `handle`, and is put off while `items_in_use()`. `TIMER_QUICK_LINKS` (new Quick access links) is handled there too, but is not put off. Keyboard shortcuts that work across controls are also handled in that loop. Use `ctrl_held` for those with Ctrl: AltGr, which types letters such as é, looks like Ctrl and Alt together.
 
 ### Tree and list
 

@@ -131,10 +131,19 @@ try {
     Send-Keys '{ESC}'
     Check 'which closes again' { -not (Find-Window 'Format*(T:)*') }
     Focus-App
+    Click-InTree 'THIRD (T:)'
+    Check 'the drive is opened' { Find-Item 'Inside' }
     Click-InTree 'THIRD (T:)' -Right
     Click-Menu 'Eject'
     Check 'Eject takes the drive away' { -not (Test-Path 'T:\') -and -not (Find-InTree 'THIRD (T:)') }
+    Check 'and This PC is shown instead, without it' {
+        $app.Refresh()
+        $app.MainWindowTitle -like 'This PC*' -and -not (Find-Item 'THIRD (T:)')
+    }
     Focus-App
+    Send-Keys '^l'
+    Send-Keys "$folder{ENTER}"
+    Check 'back in the folder after the drives' { Find-Item 'one.txt' }
 } finally {
     if (Test-Path 'T:\') { Invoke-DiskPart "select vdisk file=`"$disk`"", 'detach vdisk' }
     Remove-Item $disk -ErrorAction SilentlyContinue
