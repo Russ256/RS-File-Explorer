@@ -94,11 +94,20 @@ try {
     $ready = Get-StartedIds
     # Nothing shows when it is done.
     Start-Sleep -Seconds 3
+    # Click-Menu would wait for the app after the click, which takes longer than the menu.
+    $item = Find-MenuItem 'Show more options'
+    [Native]::SetCursorPos($item.Left + $item.Width / 2, $item.Top + $item.Height / 2) | Out-Null
+    Start-Sleep -Milliseconds 300
     $time = [System.Diagnostics.Stopwatch]::StartNew()
-    Click-Menu 'Show more options'
-    Wait-For { Find-MenuItem 'Old test command' } | Out-Null
+    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    while (-not (Find-MenuItem 'Old test command') -and $time.ElapsedMilliseconds -lt 8000) {
+        Start-Sleep -Milliseconds 10
+    }
     $time.Stop()
-    Write-Host "      opened after $($time.ElapsedMilliseconds) ms, with the click"
+    Write-Host "      opened $($time.ElapsedMilliseconds) ms after the click"
+    Check 'it then opens in under half a second' { $time.ElapsedMilliseconds -lt 500 }
+    Wait-Quiet
     Check 'the menu that was got ready is the one that opens' { (Get-StartedIds) -eq $ready }
     Wait-OldMenu
     Save-Screen '17-more-options-file'
