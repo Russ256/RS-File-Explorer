@@ -26,6 +26,8 @@ mod extensions;
 mod filter;
 mod fs_model;
 #[cfg(windows)]
+mod grey_icons;
+#[cfg(windows)]
 mod groups;
 mod icons;
 #[cfg(windows)]
