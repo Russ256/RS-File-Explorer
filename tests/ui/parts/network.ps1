@@ -109,7 +109,12 @@ try {
         Start-Service $name
     }
     # Network is looked through again every few seconds, without being told to.
-    if (Wait-For { Find-Item $computer } 60) {
+    # Windows sometimes misses that the computer is there, until it says so again.
+    foreach ($attempt in 1..4) {
+        if (Wait-For { Find-Item $computer } 30) { break }
+        Restart-Service fdrespub -Force
+    }
+    if (Find-Item $computer) {
         Check 'Network shows a computer that appears' { Find-Item $computer }
         Check 'and says what it is' { (Get-Status $computer) -match 'Category: Computer' -or [Native]::Groups($app.MainWindowHandle) -ge 1 }
         Send-Keys '{RIGHT}'
