@@ -17,6 +17,7 @@ Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Text;
 using Accessibility;
 
@@ -54,6 +55,31 @@ public static class Native {
     [DllImport("kernel32.dll")] static extern bool QueryProcessCycleTime(IntPtr process, out ulong cycles);
     [DllImport("user32.dll")]
     static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint wait, out IntPtr result);
+
+    [DllImport("ole32.dll")]
+    static extern int OleGetClipboard([MarshalAs(UnmanagedType.Interface)] out IDataObject data);
+    [DllImport("ole32.dll")] static extern void ReleaseStgMedium(ref STGMEDIUM medium);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int RegisterClipboardFormatW(string name);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr memory);
+    [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr memory);
+
+    // What a paste is to do: 2 to move, and 1 or 5 to copy. 0 if the clipboard doesn't say. .NET's own
+    // Clipboard can't be asked: items in a ZIP file have this, but don't list it.
+    public static int ClipboardEffect() {
+        IDataObject data;
+        if (OleGetClipboard(out data) < 0) return 0;
+        FORMATETC format = new FORMATETC();
+        format.cfFormat = (short)RegisterClipboardFormatW("Preferred DropEffect");
+        format.dwAspect = DVASPECT.DVASPECT_CONTENT;
+        format.lindex = -1;
+        format.tymed = TYMED.TYMED_HGLOBAL;
+        STGMEDIUM medium;
+        try { data.GetData(ref format, out medium); } catch (COMException) { return 0; }
+        int effect = Marshal.ReadInt32(GlobalLock(medium.unionmember));
+        GlobalUnlock(medium.unionmember);
+        ReleaseStgMedium(ref medium);
+        return effect;
+    }
 
     // Windows takes the keyboard from the app for a moment during a file operation, even if it shows
     // nothing. Keys typed then are lost.
@@ -907,13 +933,7 @@ function Click-Menu([string] $name) {
 }
 
 # Whether what is on the clipboard was cut, not copied.
-function Test-Cut { (Get-ClipboardEffect) -eq 2 }
-
-# What a paste is to do: 2 to move, and 1 or 5 to copy. Empty if the clipboard doesn't say.
-function Get-ClipboardEffect {
-    $effect = [System.Windows.Forms.Clipboard]::GetDataObject().GetData('Preferred DropEffect')
-    if ($effect) { $effect.ReadByte() }
-}
+function Test-Cut { [Native]::ClipboardEffect() -eq 2 }
 
 # Waits until something that was told to be deleted is gone, and says yes if Windows asks first.
 function Confirm-Delete([scriptblock] $gone, [string] $shot) {

@@ -277,8 +277,8 @@ fn show() -> Option<()> {
         // Before what was picked can open a window.
         SetForegroundWindow(app);
         let command = picked.checked_sub(FIRST);
-        let verb = command.map_or(String::new(), |command| verb(&shell_menu, command));
-        let for_app = ShellCommand::from_verb(&verb, app_can)
+        let for_app = command
+            .and_then(|command| ShellCommand::from_verb(&verb(&shell_menu, command), app_can))
             .and_then(|command| ShellCommand::ALL.iter().position(|&known| known == command));
         let what = for_app.map_or(ENDED, |index| FIRST_COMMAND + index);
         tell(PICKED, &what.to_string());
@@ -308,9 +308,6 @@ fn show() -> Option<()> {
         ) -> HRESULT = method(shell_menu.0, 4);
         let before = references.read_volatile();
         invoke(shell_menu.0, &info);
-        if verb.eq_ignore_ascii_case("cut") {
-            dnd::mark_as_cut(&paths);
-        }
         finish(|| references.read_volatile() > before);
     }
     Some(())
