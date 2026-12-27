@@ -99,11 +99,9 @@ public static class Native {
         return before != 0;
     }
 
-    // Whether a name is being typed in the list, or in that of the favourites.
+    // Whether a name is being typed in the list.
     public static bool Naming(IntPtr main) {
-        foreach (IntPtr list in new IntPtr[] { List(main), FavouriteList(main) })
-            if (IsWindowVisible(SendMessageW(list, 0x1018 /* LVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero))) return true;
-        return false;
+        return IsWindowVisible(SendMessageW(List(main), 0x1018 /* LVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero));
     }
 
     [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO {
@@ -148,7 +146,7 @@ public static class Native {
         info.Size = Marshal.SizeOf(info);
         if (GetGUIThreadInfo(GetWindowThreadProcessId(main, IntPtr.Zero), ref info) && info.Focus != IntPtr.Zero) {
             IntPtr parent = GetParent(info.Focus);
-            if (parent == tree || parent == List(main) || parent == FavouriteList(main)) return true;
+            if (parent == tree || parent == List(main)) return true;
         }
         return SendMessageW(List(main), 0x1018, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero
             || SendMessageW(tree, 0x110F /* TVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero;
@@ -220,21 +218,6 @@ public static class Native {
         return parts.ToArray();
     }
 
-    static IntPtr FavouriteList(IntPtr main) {
-        return FindWindowExW(Page(main), IntPtr.Zero, "SysListView32", "Favourites");
-    }
-
-    // The favourites on the Home page. None elsewhere.
-    public static Part[] Favourites(IntPtr main) {
-        List<Part> parts = new List<Part>();
-        if (IsWindowVisible(FavouriteList(main))) AddParts(FavouriteList(main), parts);
-        return parts.ToArray();
-    }
-
-    public static bool HasFavourites(IntPtr main) {
-        return IsWindowVisible(FavouriteList(main));
-    }
-
     public static bool HasList(IntPtr main) {
         return IsWindowVisible(List(main));
     }
@@ -246,8 +229,8 @@ public static class Native {
     // Which of the contents pane and its lists have a scroll bar, up and down or across.
     public static string ScrollBars(IntPtr main) {
         List<string> having = new List<string>();
-        string[] names = { "page", "list", "tiles", "favourites" };
-        IntPtr[] windows = { Page(main), List(main), TileList(main), FavouriteList(main) };
+        string[] names = { "page", "list", "tiles" };
+        IntPtr[] windows = { Page(main), List(main), TileList(main) };
         for (int i = 0; i < windows.Length; i++)
             if (IsWindowVisible(windows[i]) && (GetWindowLongW(windows[i], -16) & 0x300000) != 0) having.Add(names[i]);
         return String.Join(" ", having.ToArray());
@@ -266,12 +249,19 @@ public static class Native {
         return rect.Bottom - rect.Top;
     }
 
-    // A place on one of the headings of the Home page, which are above the lists.
-    public static int[] HomeHeading(IntPtr main, string name) {
+    // The arrow of one of the two headings of the Home page, which are above the lists: that of
+    // Quick access or that of the files.
+    public static int[] HomeHeading(IntPtr main, bool files) {
         RECT rect;
-        IntPtr list = name == "Recent" ? List(main) : name == "Favourites" ? FavouriteList(main) : TileList(main);
-        GetWindowRect(list, out rect);
-        return new int[] { rect.Left + 20, rect.Top - 22 };
+        GetWindowRect(files ? List(main) : TileList(main), out rect);
+        return new int[] { rect.Left - 10, rect.Top - 22 };
+    }
+
+    // The middle of the Recent button in the second heading, or of the Favourites one.
+    public static int[] HomeButton(IntPtr main, bool favourites) {
+        RECT rect;
+        GetWindowRect(List(main), out rect);
+        return new int[] { rect.Left + (favourites ? 153 : 48), rect.Top - 22 };
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]

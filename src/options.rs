@@ -486,6 +486,20 @@ pub fn save_home_content(content: bool) {
     write(HOME_CONTENT, REG_DWORD, &u32::from(content).to_le_bytes());
 }
 
+/// The colour that Windows gives what is picked in light windows, which goes with the accent colour
+/// chosen in its settings. A little lighter while the mouse is on it.
+pub fn accent(hot: bool) -> COLORREF {
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent");
+    // Eight shades, from light to dark, with the accent colour itself fourth.
+    let shades: Option<[u8; 32]> = read_from(key, w!("AccentPalette"), RRF_RT_REG_BINARY);
+    let shade = shades.map_or([0x00, 0x67, 0xC0], |all| [all[16], all[17], all[18]]);
+    let [red, green, blue] = shade.map(|part| match hot {
+        true => u32::from(part) + (0xFF - u32::from(part)) / 10,
+        false => u32::from(part),
+    });
+    blue << 16 | green << 8 | red
+}
+
 /// What was last picked from Search options in any window. Read for each search, so the other
 /// windows use it too.
 pub fn load_search() -> SearchOptions {

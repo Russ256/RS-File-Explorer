@@ -84,7 +84,6 @@ use windows_sys::Win32::System::Ole::{
 const ID_TREE: usize = 1;
 const ID_LIST: usize = 2;
 const ID_TILES: usize = 4;
-const ID_FAVOURITES: usize = 5;
 /// Checks the folder again after a drag out of the window (see `dragged_out`).
 const TIMER_AFTER_DRAG: usize = 1;
 /// Updates the panes shortly after something changed the folder being shown (see
@@ -194,13 +193,19 @@ const TILE_WIDTH: f32 = 250.0;
 const TILE_HEIGHT: f32 = 62.0;
 const CONTENT_HEIGHT: f32 = 50.0;
 /// The Home page, measured from Explorer's: how far apart the Quick access tiles are, how tall
-/// its headings are, and how far in what is under them is.
+/// its two headings are, and how far in what is under them is.
 const HOME_TILE: (f32, f32) = (284.0, 60.0);
 const HOME_TILE_ICON: f32 = 48.0;
 const HOME_HEADING: f32 = 44.0;
-/// The height for the text that says that there are no favourites, or no recent files.
-const HOME_NONE: f32 = 60.0;
 const HOME_INDENT: f32 = 28.0;
+/// The buttons in the second heading: how tall they are and how far apart, and where the middle of
+/// the icon and the start of the text are in one. Then what they say, with their icons.
+const HOME_BUTTON: (f32, f32) = (31.0, 8.0);
+const HOME_BUTTON_PARTS: (f32, f32) = (20.0, 36.0);
+const HOME_BUTTONS: [(PCWSTR, PCWSTR); 2] = [
+    (w!("Recent"), w!("\u{E823}")),
+    (w!("Favourites"), w!("\u{E734}")),
+];
 /// The lParam of Home in the tree, and what `WM_QUICK_OPEN` has for it.
 const HOME_LINK: isize = -1;
 /// What `WM_QUICK_OPEN` has for a folder in a cloud's branch, which is the selected one. The
@@ -399,12 +404,11 @@ const OWN_ICON_EXTENSIONS: &[&str] = &[
 
 /// Where the parts of the Home page are, in `App::page`, before it is scrolled.
 struct HomeParts {
-    /// The headings of Quick access, Favourites and Recent. Empty for one that isn't there.
-    headings: [RECT; 3],
+    /// The headings of Quick access and of the files. Empty for one that isn't there.
+    headings: [RECT; 2],
     /// What is under each. Empty if it is closed.
     tiles: RECT,
-    favourites: RECT,
-    recent: RECT,
+    files: RECT,
     /// How tall they are together.
     height: i32,
 }
@@ -585,7 +589,7 @@ struct App {
     /// often. They are in the tree, above This PC, and on the Home page.
     quick_links: RefCell<Vec<QuickLink>>,
     /// The Quick access folders on the Home page, as tiles: a virtual list with `quick_links`.
-    /// Hidden elsewhere. The recent files under it are in `list`.
+    /// Hidden elsewhere. The files under it are in `list`.
     tiles: HWND,
     /// An image list with no images, for the size of the tiles.
     tile_size: Cell<HIMAGELIST>,
@@ -603,14 +607,13 @@ struct App {
     files_read: Cell<bool>,
     /// Whether Windows has favourites.
     has_favourites: bool,
-    /// The favourites on the Home page: a virtual list with the last of `entries`. Hidden
-    /// elsewhere.
-    favourites_list: HWND,
-    /// How many of `entries`, at the end, are in `favourites_list`. The others are in `list`, by
-    /// the same indexes. 0 away from the Home page.
-    favourites_shown: Cell<usize>,
-    /// Whether Quick access, Favourites and Recent on the Home page are closed.
-    home_closed: Cell<[bool; 3]>,
+    /// Which of them the Home page has under Quick access: the favourites, or the recent files.
+    /// Ask `shows_favourites`, as there may be no choice.
+    favourites_picked: Cell<bool>,
+    /// The one of `HOME_BUTTONS` that the mouse is on.
+    home_hover: Cell<Option<usize>>,
+    /// Whether Quick access and the files on the Home page are closed.
+    home_closed: Cell<[bool; 2]>,
     /// Whether the Folder Options dialog is open.
     options_open: Cell<bool>,
     /// The view to go back to from the Home page, which always has the details view.
@@ -1005,9 +1008,7 @@ impl App {
         // What the tree works out for itself at first, but doesn't always when the icons
         // get smaller.
         send(self.tree, TVM_SETINDENT, size as usize + 3, 0);
-        for list in [self.list, self.favourites_list] {
-            send(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, icons);
-        }
+        send(self.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, icons);
         self.size_tiles();
         let old = self.row_icons.replace(icons);
         if old != 0 {
@@ -1053,9 +1054,7 @@ impl App {
     fn rescale(&self, scale: f32, place: RECT) {
         self.close_filter();
         // A name being typed has a box in the old size.
-        for list in [self.list, self.favourites_list] {
-            send(list, LVM_CANCELEDITLABEL, 0, 0);
-        }
+        send(self.list, LVM_CANCELEDITLABEL, 0, 0);
         send(self.tree, TVM_ENDEDITLABELNOW, 1, 0);
         let old_scale = self.scale.replace(scale);
         let split = self.split_x.get() as f32 * scale / old_scale;
@@ -1074,7 +1073,6 @@ impl App {
             self.tree,
             self.list,
             self.tiles,
-            self.favourites_list,
         ] {
             send(control, WM_SETFONT, fonts.text as usize, 1);
         }
@@ -1216,10 +1214,9 @@ impl App {
             nTrackPos: 0,
         };
         unsafe { SetScrollInfo(self.page, SB_VERT, &bar, 1) };
-        let (tiles, favourites, list) = match &home {
-            Some(home) => (home.tiles, home.favourites, home.recent),
+        let (tiles, list) = match &home {
+            Some(home) => (home.tiles, home.files),
             None => (
-                RECT::default(),
                 RECT::default(),
                 RECT {
                     left: 0,
@@ -1234,13 +1231,9 @@ impl App {
         if list.right - list.left < client.right {
             // Before the list gets narrower, or it would add a scroll bar for the part of its
             // columns that no longer fits.
-            self.fit_recent();
+            self.fit_files();
         }
-        for (pane, place) in [
-            (self.tiles, tiles),
-            (self.favourites_list, favourites),
-            (self.list, list),
-        ] {
+        for (pane, place) in [(self.tiles, tiles), (self.list, list)] {
             let shown = place.bottom > place.top || home.is_none() && pane == self.list;
             unsafe {
                 if !shown && GetFocus() == pane {
@@ -1254,8 +1247,6 @@ impl App {
                 ShowWindow(pane, if shown { SW_SHOWNA } else { SW_HIDE });
             }
         }
-        // The list does this when its size changes, but not while it is hidden.
-        self.fit_recent();
         unsafe { InvalidateRect(self.page, null(), 1) };
     }
 
@@ -1951,14 +1942,7 @@ impl App {
             self.invalidate_address();
         }
         if part.is_some() {
-            // Hear when the mouse leaves the window, to take the highlight off.
-            let mut track = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.main,
-                dwHoverTime: 0,
-            };
-            unsafe { TrackMouseEvent(&mut track) };
+            hear_leaving(self.main);
         }
     }
 
@@ -2709,7 +2693,9 @@ impl App {
         let gathered = self.gathered();
         // Drives can't be cut, copied, renamed or deleted.
         // Nor can what is in a ZIP file.
-        let selected = in_folder && self.selected_count() > 0 && !self.archived_selected();
+        let selected = in_folder
+            && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0
+            && !self.archived_selected();
         let can_paste =
             in_folder && !gathered && unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0;
         for (command, enabled) in [
@@ -2757,10 +2743,19 @@ impl App {
     fn selected_target(&self) -> Option<Target> {
         match self.list_target() {
             // The item the keyboard is on isn't selected, but others may be.
-            Target::CurrentFolder => match self.selected_items().first() {
-                Some(&first) => Some(Target::Item(first as i32)),
-                None => self.selected_tile(),
-            },
+            Target::CurrentFolder => {
+                let first = send(
+                    self.list,
+                    LVM_GETNEXTITEM,
+                    usize::MAX,
+                    LVNI_SELECTED as isize,
+                );
+                if first >= 0 {
+                    Some(Target::Item(first as i32))
+                } else {
+                    self.selected_tile()
+                }
+            }
             target => Some(target),
         }
     }
@@ -3201,7 +3196,7 @@ impl App {
         const NAVIGATION_PANE: usize = 100;
         const COMPACT: usize = 101;
         // Finishes a name being typed, as changing the view moves the items.
-        if !self.at_home() || !self.recent_closed() {
+        if !self.at_home() || !self.files_closed() {
             unsafe { SetFocus(self.list) };
         }
         let options = self.options.get();
@@ -3394,7 +3389,7 @@ impl App {
 
     /// The root (`C:\`) of the one drive that a target is, if it is one.
     fn drive_of(&self, target: Target) -> Option<String> {
-        if self.selected_count() > 1 {
+        if send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 1 {
             return None;
         }
         let path = self.target_path(target)?.to_string_lossy().into_owned();
@@ -3646,12 +3641,10 @@ impl App {
     /// Fills the contents pane anew, with nothing selected.
     fn show_entries(&self, entries: Vec<Entry>, keep_collapsed: bool) {
         let entries = self.prepare_entries(entries);
-        let favourites = self.favourites_among(&entries);
-        let count = entries.len() - favourites;
+        let count = entries.len();
         let runs = self.group_runs(&entries);
         // Replacing the list frees the previous folder's entries.
         *self.entries.borrow_mut() = entries;
-        self.favourites_shown.set(favourites);
         self.file_icons.borrow_mut().clear();
         self.pictures.clear();
         self.statuses.leave();
@@ -3665,8 +3658,6 @@ impl App {
             usize::MAX,
             &none as *const _ as isize,
         );
-        self.deselect(self.favourites_list);
-        send(self.favourites_list, LVM_SETITEMCOUNT, favourites, 0);
         self.fit_names();
         self.groups.show(runs, keep_collapsed);
         self.groups.set_count(count, 0);
@@ -3675,10 +3666,8 @@ impl App {
             self.fill_page();
         }
         self.scroll_to_top();
-        for list in [self.list, self.favourites_list] {
-            send(list, LVM_RESETEMPTYTEXT, 0, 0);
-            unsafe { InvalidateRect(list, null(), 1) };
-        }
+        send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
+        unsafe { InvalidateRect(self.list, null(), 1) };
         self.update_status();
     }
 
@@ -3773,9 +3762,7 @@ impl App {
     /// Whether a name is being edited or files are being dragged over the window, during
     /// which list positions must not move.
     fn items_in_use(&self) -> bool {
-        let naming = |list| send(list, LVM_GETEDITCONTROL, 0, 0) != 0;
-        naming(self.list)
-            || naming(self.favourites_list)
+        send(self.list, LVM_GETEDITCONTROL, 0, 0) != 0
             || self.naming_in_tree()
             || !self.drop_files.borrow().is_empty()
     }
@@ -3982,21 +3969,23 @@ impl App {
     /// Shows a new reading of the folder being shown, keeping the selected items, the
     /// focused one and the scroll position. Does nothing if nothing changed.
     fn replace_entries(&self, entries: Vec<Entry>) {
-        let favourites = self.favourites_among(&entries);
-        if *self.entries.borrow() == entries && self.favourites_shown.get() == favourites {
+        if *self.entries.borrow() == entries {
             return;
         }
-        // Where the favourites start.
-        let (old_count, count) = (self.listed(), entries.len() - favourites);
-        let old_favourites: Vec<usize> = selected_in(self.favourites_list);
         let next = |from: isize, flags: u32| {
             send(self.list, LVM_GETNEXTITEM, from as usize, flags as isize)
         };
-        let selected = selected_in(self.list);
+        let mut selected = Vec::new();
+        let mut index = next(-1, LVNI_SELECTED);
+        while index >= 0 {
+            selected.push(index as usize);
+            index = next(index, LVNI_SELECTED);
+        }
         let focused = next(-1, LVNI_FOCUSED);
         // Where a Shift+click selects from.
         let mark = send(self.list, LVM_GETSELECTIONMARK, 0, 0);
         let in_rows = matches!(self.view.get(), View::Details | View::Content);
+        let old_count = self.entries.borrow().len();
         let top = if in_rows && old_count > 0 {
             self.first_in_sight(old_count)
         } else {
@@ -4004,14 +3993,7 @@ impl App {
         };
         let top_place = self.item_rect(top as i32, LVIR_BOUNDS).top;
 
-        // A file can be both a favourite and a recent one.
-        let new_place: Vec<Option<usize>> = {
-            let old = self.entries.borrow();
-            let list = fs_model::new_positions(&old[..old_count], &entries[..count]);
-            let others = fs_model::new_positions(&old[old_count..], &entries[count..]);
-            let others = others.into_iter().map(|place| Some(place? + count));
-            list.into_iter().chain(others).collect()
-        };
+        let new_place = fs_model::new_positions(&self.entries.borrow(), &entries);
         let moved = |index: isize| {
             let index = usize::try_from(index).ok()?;
             new_place.get(index).copied().flatten()
@@ -4027,17 +4009,9 @@ impl App {
                 }
             }
         }
+        let count = entries.len();
         let runs = self.group_runs(&entries);
         *self.entries.borrow_mut() = entries;
-        self.favourites_shown.set(favourites);
-        let keep = (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize;
-        send(self.favourites_list, LVM_SETITEMCOUNT, favourites, keep);
-        self.deselect(self.favourites_list);
-        for index in old_favourites {
-            if let Some(index) = moved((old_count + index) as isize) {
-                self.mark_selected(self.favourites_list, index - count, true);
-            }
-        }
         self.fit_names();
         // The control can work out how far it can scroll in any of what follows.
         self.groups.lift(true);
@@ -4088,9 +4062,7 @@ impl App {
         }
         send(self.list, WM_SETREDRAW, 1, 0);
         self.groups.lift(false);
-        for list in [self.list, self.favourites_list] {
-            unsafe { InvalidateRect(list, null(), 1) };
-        }
+        unsafe { InvalidateRect(self.list, null(), 1) };
         self.update_status();
     }
 
@@ -4205,9 +4177,7 @@ impl App {
             self.files_read.set(true);
             if self.at_home() {
                 self.replace_entries(self.prepare_entries(self.home_files()));
-                for list in [self.list, self.favourites_list] {
-                    send(list, LVM_RESETEMPTYTEXT, 0, 0);
-                }
+                send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
             }
         }
     }
@@ -4751,52 +4721,35 @@ impl App {
         fs_model::is_home(&self.current.borrow())
     }
 
-    /// What `entries` has on the Home page: the recent files and then the favourites.
+    /// Whether the files on the Home page are the favourites, and not the recent ones. The options
+    /// can say not to show those.
+    fn shows_favourites(&self) -> bool {
+        self.has_favourites && (self.favourites_picked.get() || !self.options.get().privacy.recent)
+    }
+
+    /// The files that the Home page has under Quick access.
     fn home_files(&self) -> Vec<Entry> {
-        let mut files = self.recent.borrow().clone();
-        files.extend_from_slice(&self.favourites.borrow());
-        files
-    }
-
-    /// How many of the items that are about to be shown are for the list of favourites.
-    fn favourites_among(&self, entries: &[Entry]) -> usize {
-        // There are none yet while the page is being set up.
-        if self.at_home() && !entries.is_empty() {
-            self.favourites.borrow().len()
+        if self.shows_favourites() {
+            self.favourites.borrow().clone()
         } else {
-            0
+            self.recent.borrow().clone()
         }
     }
 
-    /// How many of `entries` are in `list`. The rest are favourites on the Home page.
-    fn listed(&self) -> usize {
-        self.entries.borrow().len() - self.favourites_shown.get()
-    }
-
-    /// The list that an item is in, and its index there.
-    fn place_in_list(&self, index: i32) -> (HWND, usize) {
-        let (index, listed) = (index as usize, self.listed());
-        if index < listed {
-            (self.list, index)
-        } else {
-            (self.favourites_list, index - listed)
-        }
-    }
-
-    /// The list that a selection made with the keyboard is for: the favourites if the keyboard or
-    /// the selection is there.
-    fn list_in_use(&self) -> HWND {
-        let favourites = self.favourites_list;
-        let used = unsafe { GetFocus() } == favourites || !selected_in(favourites).is_empty();
-        if self.at_home() && used {
-            favourites
-        } else {
-            self.list
-        }
+    /// Has the Home page list the favourites or the recent files.
+    fn pick_home_files(&self, favourites: bool) {
+        // A name being typed belongs to the list there was.
+        send(self.list, LVM_CANCELEDITLABEL, 0, 0);
+        self.favourites_picked.set(favourites);
+        self.home_closed.set([self.home_closed.get()[0], false]);
+        self.select_none();
+        self.replace_entries(self.prepare_entries(self.home_files()));
+        send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
+        self.layout();
     }
 
     /// The view that the View menu has as the one in use. On the Home page that is about the Quick
-    /// access folders: `view` is the recent files', which always look the same.
+    /// access folders: `view` is the files', which always look the same.
     fn shown_view(&self) -> View {
         match (self.at_home(), self.home_content.get()) {
             (false, _) => self.view.get(),
@@ -4824,7 +4777,7 @@ impl App {
 
     /// Tells the list of tiles how many there are, with none selected, and makes room for them.
     fn fill_tiles(&self) {
-        self.deselect(self.tiles);
+        self.deselect_tiles();
         let count = self.quick_links.borrow().len();
         send(self.tiles, LVM_SETITEMCOUNT, count, 0);
         self.layout();
@@ -4832,12 +4785,11 @@ impl App {
         self.request_status_update();
     }
 
-    /// Leaves nothing selected in one of the lists, nor the keyboard on anything.
-    fn deselect(&self, list: HWND) {
+    fn deselect_tiles(&self) {
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
         let none = &none as *const _ as isize;
-        send(list, LVM_SETITEMSTATE, usize::MAX, none);
+        send(self.tiles, LVM_SETITEMSTATE, usize::MAX, none);
     }
 
     /// The tile that is selected, if the Home page is shown and one is.
@@ -4861,7 +4813,7 @@ impl App {
         rect
     }
 
-    /// Lays out the Home page, if it is shown. Its lists are as tall as what is in them, and the
+    /// Lays out the Home page, if it is shown. Both lists are as tall as what is in them, and the
     /// contents pane scrolls them together if they need more height than it has.
     fn home_parts(&self) -> Option<HomeParts> {
         if !self.at_home() {
@@ -4898,45 +4850,61 @@ impl App {
         };
         let heading = part(0, 0, self.px(HOME_HEADING));
         let tiles = part(inner, heading.bottom, height);
-        let rows_height = |count: usize| match count as i32 * self.list_row() {
-            // For the text that says there are none.
-            0 => self.px(HOME_NONE),
-            rows => rows + self.px(4.0),
-        };
-        let second = if self.has_favourites {
+        let second = if self.has_files() {
             part(0, tiles.bottom, self.px(HOME_HEADING))
         } else {
-            part(0, tiles.bottom, 0)
-        };
-        let favourites = if self.has_favourites && !self.home_closed.get()[1] {
-            let height = rows_height(self.favourites_shown.get());
-            part(inner, second.bottom, height)
-        } else {
-            part(inner, second.bottom, 0)
-        };
-        let third = if self.options.get().privacy.recent {
-            part(0, favourites.bottom, self.px(HOME_HEADING))
-        } else {
             RECT::default()
         };
-        let recent = if self.recent_closed() {
+        let files = if self.files_closed() {
             RECT::default()
         } else {
-            let height = self.recent_heading() + rows_height(self.listed());
+            let count = self.entries.borrow().len() as i32;
+            let rows = match count * self.list_row() {
+                // For the text that says there are none.
+                0 => self.px(60.0),
+                rows => rows + self.px(4.0),
+            };
+            let height = self.column_headings() + rows;
             // Down to the end of the pane, as a click on empty space there unselects.
-            part(inner, third.bottom, height.max(pane_height - third.bottom))
+            part(
+                inner,
+                second.bottom,
+                height.max(pane_height - second.bottom),
+            )
         };
         HomeParts {
-            headings: [heading, second, third],
-            height: favourites.bottom.max(third.bottom).max(recent.bottom),
+            headings: [heading, second],
+            height: tiles.bottom.max(second.bottom).max(files.bottom),
             tiles,
-            favourites,
-            recent,
+            files,
         }
     }
 
-    /// How tall the column headings of the recent files are, also while the list is hidden.
-    fn recent_heading(&self) -> i32 {
+    /// Where the two of `HOME_BUTTONS` are in the heading of the files, if there is a choice.
+    fn home_buttons(&self, heading: &RECT) -> Option<[RECT; 2]> {
+        if !self.has_favourites || !self.options.get().privacy.recent {
+            return None;
+        }
+        let (height, gap) = HOME_BUTTON;
+        let top = (heading.top + heading.bottom - self.px(height)) / 2;
+        // A little before the text of the other heading.
+        let mut left = heading.left + self.px(ITEM_PAD + GROUP_ARROW_SPACE + 2.0);
+        Some(HOME_BUTTONS.map(|(text, _)| {
+            let start = left;
+            let text = text_width(self.fonts.get().text, text);
+            let right = start + self.px(HOME_BUTTON_PARTS.1) + text + self.px(12.0);
+            left = right + self.px(gap);
+            RECT {
+                left: start,
+                top,
+                right,
+                bottom: top + self.px(height),
+            }
+        }))
+    }
+
+    /// How tall the column headings of the files are, also while the list is hidden.
+    fn column_headings(&self) -> i32 {
         let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
         let mut space = RECT {
             left: 0,
@@ -5033,12 +5001,9 @@ impl App {
         let tiles = pane == self.tiles;
         let (item, place, heading) = if tiles {
             (self.tile_rect(index), parts.tiles, parts.headings[0])
-        } else if pane == self.favourites_list {
-            let item = favourite_rect(pane, index);
-            (item, parts.favourites, parts.headings[1])
         } else {
             let item = self.item_rect(index as i32, LVIR_BOUNDS);
-            (item, parts.recent, parts.headings[2])
+            (item, parts.files, parts.headings[1])
         };
         let first = if tiles {
             item.top < self.tile_box.get().1
@@ -5076,36 +5041,39 @@ impl App {
         (self.page_size().1 / row.max(1) - 1).max(1)
     }
 
-    /// Whether the recent files on the Home page can't be seen: they are closed, or the options
-    /// say not to show them, and then they have no heading either.
-    fn recent_closed(&self) -> bool {
-        self.home_closed.get()[2] || !self.options.get().privacy.recent
+    /// Whether the Home page has files under Quick access: not if the options say not to show the
+    /// recent ones and Windows has no favourites.
+    fn has_files(&self) -> bool {
+        self.has_favourites || self.options.get().privacy.recent
     }
 
-    /// Draws the headings of the Home page, with the arrows that close and open its parts.
+    /// Whether the files on the Home page can't be seen.
+    fn files_closed(&self) -> bool {
+        self.home_closed.get()[1] || !self.has_files()
+    }
+
+    /// Draws the headings of the Home page, with the arrows that close and open its parts. The
+    /// second has buttons that say which files are under it.
     fn paint_home_headings(&self, dc: HDC) {
         let scrolled = self.home_scroll.get();
         let Some(parts) = self.home_parts() else {
             return;
         };
-        let texts = [w!("Quick access"), w!("Favourites"), w!("Recent")];
+        let files = usize::from(self.shows_favourites());
+        let texts = [w!("Quick access"), HOME_BUTTONS[files].0];
         let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-        for ((mut place, text), closed) in parts
-            .headings
-            .into_iter()
-            .zip(texts)
-            .zip(self.home_closed.get())
-        {
+        for (which, mut place) in parts.headings.into_iter().enumerate() {
             if place.bottom <= place.top {
                 continue;
             }
             place.top -= scrolled;
             place.bottom -= scrolled;
-            let arrow = if closed {
+            let arrow = if self.home_closed.get()[which] {
                 w!("\u{E76C}")
             } else {
                 w!("\u{E70D}")
             };
+            let buttons = self.home_buttons(&place).filter(|_| which == 1);
             unsafe {
                 let saved = SaveDC(dc);
                 SetBkMode(dc, TRANSPARENT as i32);
@@ -5115,30 +5083,116 @@ impl App {
                 place.right = place.left + self.px(GROUP_ARROW_SPACE);
                 SelectObject(dc, self.fonts.get().group_arrow);
                 DrawTextW(dc, arrow, -1, &mut place, format | DT_CENTER);
-                place.left = place.right + self.px(6.0);
-                place.right = right;
-                SelectObject(dc, self.fonts.get().heading);
-                DrawTextW(dc, text, -1, &mut place, format | DT_END_ELLIPSIS);
+                if let Some(buttons) = buttons {
+                    for (button, place) in buttons.iter().enumerate() {
+                        self.paint_home_button(dc, button, place, button == files);
+                    }
+                } else {
+                    place.left = place.right + self.px(6.0);
+                    place.right = right;
+                    SelectObject(dc, self.fonts.get().heading);
+                    DrawTextW(dc, texts[which], -1, &mut place, format | DT_END_ELLIPSIS);
+                }
                 RestoreDC(dc, saved);
             }
         }
     }
 
-    /// A click in the contents pane beside the lists: on a heading of the Home page, closes or
-    /// opens what is under it.
-    fn home_click(&self, x: i32, y: i32) {
-        let y = y + self.home_scroll.get();
-        let point = POINT { x, y };
+    /// Draws one of `HOME_BUTTONS`, in Explorer's colours unless there is a contrast theme.
+    fn paint_home_button(&self, dc: HDC, button: usize, place: &RECT, picked: bool) {
+        let hot = self.home_hover.get() == Some(button);
+        let plain = unsafe { GetSysColor(COLOR_WINDOW) } != 0x00FF_FFFF;
+        let (fill, color) = match (plain, picked) {
+            (false, true) => (options::accent(hot), 0x00FF_FFFF),
+            (false, false) if hot => (0x00EA_EAEA, 0),
+            (false, false) => (0x00F6_F6F6, 0),
+            (true, true) => unsafe {
+                (
+                    GetSysColor(COLOR_HIGHLIGHT),
+                    GetSysColor(COLOR_HIGHLIGHTTEXT),
+                )
+            },
+            (true, false) => unsafe { (GetSysColor(COLOR_BTNFACE), GetSysColor(COLOR_BTNTEXT)) },
+        };
+        let (text, glyph) = HOME_BUTTONS[button];
+        let fonts = self.fonts.get();
+        let (icon, start) = HOME_BUTTON_PARTS;
+        let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP;
+        let mut middle = RECT {
+            left: place.left + self.px(icon),
+            right: place.left + self.px(icon),
+            ..*place
+        };
+        let mut rest = RECT {
+            left: place.left + self.px(start),
+            ..*place
+        };
+        fill_pill(dc, place, fill);
+        unsafe {
+            SetTextColor(dc, color);
+            SelectObject(dc, fonts.icon);
+            DrawTextW(dc, glyph, -1, &mut middle, format | DT_CENTER);
+            SelectObject(dc, fonts.text);
+            DrawTextW(dc, text, -1, &mut rest, format);
+        }
+    }
+
+    /// The one of `HOME_BUTTONS` at a place in the contents pane.
+    fn home_button_at(&self, x: i32, y: i32) -> Option<usize> {
+        let point = POINT {
+            x,
+            y: y + self.home_scroll.get(),
+        };
+        let buttons = self.home_buttons(&self.home_parts()?.headings[1])?;
         let on = |place: &RECT| unsafe { PtInRect(place, point) } != 0;
-        let parts = self.home_parts();
-        let Some(which) = parts.and_then(|parts| parts.headings.iter().position(on)) else {
+        buttons.iter().position(on)
+    }
+
+    /// The mouse is at this place in the contents pane, or has left it if there is none.
+    fn home_hover_at(&self, place: Option<(i32, i32)>) {
+        let button = place.and_then(|(x, y)| self.home_button_at(x, y));
+        if self.home_hover.replace(button) != button
+            && let Some(parts) = self.home_parts()
+        {
+            let mut heading = parts.headings[1];
+            unsafe {
+                OffsetRect(&mut heading, 0, -self.home_scroll.get());
+                InvalidateRect(self.page, &heading, 1);
+            }
+        }
+        if button.is_some() {
+            hear_leaving(self.page);
+        }
+    }
+
+    /// A click in the contents pane beside the lists: on a button in a heading of the Home page,
+    /// shows those files, and on the rest of one, closes or opens what is under it.
+    fn home_click(&self, x: i32, y: i32) {
+        if let Some(button) = self.home_button_at(x, y) {
+            self.pick_home_files(button == 1);
+            return;
+        }
+        let point = POINT {
+            x,
+            y: y + self.home_scroll.get(),
+        };
+        let on = |place: &RECT| unsafe { PtInRect(place, point) } != 0;
+        let Some(parts) = self.home_parts() else {
             return;
         };
+        let Some(which) = parts.headings.iter().position(on) else {
+            return;
+        };
+        // A click that just missed a button isn't for the arrow.
+        let buttons = self.home_buttons(&parts.headings[1]);
+        if which == 1 && buttons.is_some_and(|buttons| x >= buttons[0].left) {
+            return;
+        }
         let mut closed = self.home_closed.get();
         closed[which] = !closed[which];
         self.home_closed.set(closed);
         // Nothing should stay selected where it can't be seen.
-        self.deselect(self.tiles);
+        self.deselect_tiles();
         self.select_none();
         self.layout();
     }
@@ -5191,10 +5245,10 @@ impl App {
             let color = |normal| GetSysColor(if plain { COLOR_HIGHLIGHTTEXT } else { normal });
             let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
             if content {
-                // In line with the columns of the recent files, and without a pin.
+                // In line with the columns of the files, and without a pin.
                 let mut date = [0u16; 80];
                 write_filetime(date.as_mut_ptr(), date.len() as i32, link.accessed);
-                let [name, accessed, _] = self.recent_widths();
+                let [name, accessed, _] = self.file_widths();
                 let pad = self.px(6.0);
                 SetTextColor(dc, color(COLOR_WINDOWTEXT));
                 for (font, text, left, right) in [
@@ -5247,10 +5301,9 @@ impl App {
         }
     }
 
-    /// How wide the columns of the recent files and favourites are: the name, the date and where
-    /// each is.
-    fn recent_widths(&self) -> [i32; 3] {
-        // The lists are as wide, and this one is also right while it is closed.
+    /// How wide the columns of the files on the Home page are: the name, the date and where each is.
+    fn file_widths(&self) -> [i32; 3] {
+        // Both lists are as wide, and this one is also right while it is closed.
         let width = self
             .home_parts()
             .map_or(0, |parts| parts.tiles.right - parts.tiles.left);
@@ -5260,12 +5313,12 @@ impl App {
         [name, date, (width - date - name).max(least)]
     }
 
-    /// Makes the columns of the recent files and favourites as wide as their lists together.
-    fn fit_recent(&self) {
+    /// Makes the columns of the files on the Home page as wide as the list together.
+    fn fit_files(&self) {
         if !self.at_home() {
             return;
         }
-        let [name, date, place] = self.recent_widths();
+        let [name, date, place] = self.file_widths();
         // By the columns' indexes in the control.
         for (index, column) in self.columns().by_index().enumerate() {
             let width = match column {
@@ -5273,9 +5326,7 @@ impl App {
                 Column::Accessed => date,
                 _ => place,
             };
-            for list in [self.list, self.favourites_list] {
-                send(list, LVM_SETCOLUMNWIDTH, index, width as isize);
-            }
+            send(self.list, LVM_SETCOLUMNWIDTH, index, width as isize);
         }
     }
 
@@ -5366,13 +5417,13 @@ impl App {
             | LVS_EX_UNDERLINEHOT
             | LVS_EX_UNDERLINECOLD;
         let set = LVM_SETEXTENDEDLISTVIEWSTYLE;
-        let lists = [self.list, self.tiles, self.favourites_list];
-        for list in lists {
+        for list in [self.list, self.tiles] {
             send(list, set, all as usize, style as isize);
         }
         if self.underline.replace(underline) != underline {
-            for list in lists {
-                unsafe { InvalidateRect(list, null(), 1) };
+            unsafe {
+                InvalidateRect(self.list, null(), 1);
+                InvalidateRect(self.tiles, null(), 1);
             }
         }
     }
@@ -5769,15 +5820,31 @@ impl App {
         self.update_commands();
         let (total, selected) = {
             let entries = self.entries.borrow();
-            let selected = self.selected_items();
-            let count = selected.len();
-            // None as soon as there is a folder.
-            let size = selected
-                .into_iter()
-                .filter_map(|index| entries.get(index))
-                .try_fold(0u64, |size, entry| {
-                    (!entry.is_dir).then_some(size + entry.size)
-                });
+            let count = send(self.list, LVM_GETSELECTEDCOUNT, 0, 0).max(0) as usize;
+            let mut size = Some(0u64);
+            if count > 0 {
+                let mut index = -1isize;
+                loop {
+                    index = send(
+                        self.list,
+                        LVM_GETNEXTITEM,
+                        index as usize,
+                        LVNI_SELECTED as isize,
+                    );
+                    let Some(entry) = (index >= 0).then(|| entries.get(index as usize)).flatten()
+                    else {
+                        break;
+                    };
+                    size = if entry.is_dir {
+                        None
+                    } else {
+                        size.map(|s| s + entry.size)
+                    };
+                    if size.is_none() {
+                        break;
+                    }
+                }
+            }
             // The tiles on the Home page count too.
             let tiles = if self.at_home() {
                 self.quick_links.borrow().len()
@@ -5823,7 +5890,7 @@ impl App {
     /// within each.
     fn sort_entries(&self, entries: &mut Vec<Entry>) {
         if self.at_home() {
-            // Recent files stay as Windows gives them, the latest first, and so do favourites.
+            // Recent files stay as Windows gives them, the latest first.
             return;
         }
         let (by, ascending) = self.sort.get();
@@ -5838,7 +5905,7 @@ impl App {
     }
 
     /// How to group these items. Drives and Linux distributions aren't grouped, as they have none
-    /// of the columns, nor are recent files.
+    /// of the columns, nor are the files on the Home page.
     fn grouped_by(&self, entries: &[Entry]) -> Option<(Column, bool)> {
         let drives = entries
             .first()
@@ -5929,7 +5996,7 @@ impl App {
             item.mask = HDI_FORMAT;
             send(header, HDM_GETITEMW, index, &mut item as *mut _ as isize);
             item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN | HDF_SPLITBUTTON);
-            // The recent files can't be sorted or filtered.
+            // The files on the Home page can't be sorted or filtered.
             if !home && column.can_sort() {
                 item.fmt |= HDF_SPLITBUTTON;
             }
@@ -6201,7 +6268,7 @@ impl App {
         if keep < 0 {
             keep = next(LVNI_SELECTED);
         }
-        let count = self.listed();
+        let count = self.entries.borrow().len();
         let hidden = keep >= 0 && self.groups.is_hidden(keep as usize);
         if (keep < 0 || hidden) && count > 0 {
             keep = self.first_in_sight(count) as isize;
@@ -6385,7 +6452,7 @@ impl App {
         }
         set_column_order(self.list, columns);
         self.update_headings();
-        self.fit_recent();
+        self.fit_files();
     }
 
     /// In the content view, makes the rows as wide as the list.
@@ -6481,7 +6548,7 @@ impl App {
             self.select_none();
         }
         for index in items {
-            self.mark_selected(self.list, index, true);
+            self.mark_selected(index, true);
         }
     }
 
@@ -7114,34 +7181,12 @@ impl App {
         holds_files.then_some(path)
     }
 
-    /// The indexes in `entries` of the selected items. On the Home page they can be favourites or
-    /// recent files, but not both.
-    fn selected_items(&self) -> Vec<usize> {
-        let mut selected = selected_in(self.list);
-        if self.favourites_shown.get() > 0 {
-            let listed = self.listed();
-            let favourites = selected_in(self.favourites_list).into_iter();
-            selected.extend(favourites.map(|index| listed + index));
-        }
-        selected
-    }
-
-    /// How many of them there are.
-    fn selected_count(&self) -> usize {
-        let count = |list| send(list, LVM_GETSELECTEDCOUNT, 0, 0).max(0) as usize;
-        let mut selected = count(self.list);
-        if self.favourites_shown.get() > 0 {
-            selected += count(self.favourites_list);
-        }
-        selected
-    }
-
     /// The item the keyboard is on in the focused pane, for the menu key and Alt+Enter.
     fn focused_target(&self) -> Option<Target> {
         let focus = unsafe { GetFocus() };
         if focus == self.tree {
             self.target_of(self.caret())
-        } else if focus == self.list || focus == self.favourites_list {
+        } else if focus == self.list {
             Some(self.list_target())
         } else if focus == self.tiles {
             self.selected_tile()
@@ -7153,14 +7198,17 @@ impl App {
     /// The list's focused item if it is selected, else the folder itself. A right-click
     /// selects the item under the mouse, and one on empty space clears the selection.
     fn list_target(&self) -> Target {
-        let list = self.list_in_use();
-        let both = (LVNI_FOCUSED | LVNI_SELECTED) as isize;
-        let index = send(list, LVM_GETNEXTITEM, usize::MAX, both);
-        if index < 0 {
-            return Target::CurrentFolder;
+        let index = send(
+            self.list,
+            LVM_GETNEXTITEM,
+            usize::MAX,
+            (LVNI_FOCUSED | LVNI_SELECTED) as isize,
+        );
+        if index >= 0 {
+            Target::Item(index as i32)
+        } else {
+            Target::CurrentFolder
         }
-        let from = if list == self.list { 0 } else { self.listed() };
-        Target::Item((from as isize + index) as i32)
     }
 
     /// The folder or drive a target is, if it is one (not a file).
@@ -7266,11 +7314,10 @@ impl App {
                 parent != 0
                     && (!self.is_under_line(item) || tree_next(self.tree, TVGN_PARENT, parent) != 0)
             }
-            // Not while the recent files are closed, and can't be seen.
+            // Not while the files on the Home page are closed, and can't be seen.
             Target::Item(index) => {
-                let recent = self.place_in_list(index).0 == self.list;
                 !self.showing_roots()
-                    && !(self.at_home() && recent && self.recent_closed())
+                    && !(self.at_home() && self.files_closed())
                     && !self.is_in_archive(index)
                     && !self.archived_selected()
             }
@@ -7288,11 +7335,23 @@ impl App {
     fn selected_list_items(&self) -> Vec<(PathBuf, bool)> {
         let entries = self.entries.borrow();
         let current = self.current.borrow();
-        self.selected_items()
-            .into_iter()
-            .filter_map(|index| entries.get(index))
-            .map(|entry| (current.join(&entry.name), entry.is_dir))
-            .collect()
+        let mut items = Vec::new();
+        let mut index = -1isize;
+        loop {
+            index = send(
+                self.list,
+                LVM_GETNEXTITEM,
+                index as usize,
+                LVNI_SELECTED as isize,
+            );
+            if index < 0 {
+                break;
+            }
+            if let Some(entry) = entries.get(index as usize) {
+                items.push((current.join(&entry.name), entry.is_dir));
+            }
+        }
+        items
     }
 
     /// Moves files or folders to the Recycle Bin, using the shell so the user gets Windows'
@@ -7510,10 +7569,9 @@ impl App {
                 SendMessageW(self.tree, TVM_EDITLABELW, 0, item);
             },
             Target::Item(index) => unsafe {
-                let (list, index) = self.place_in_list(index);
-                SetFocus(list);
-                self.show_on_page(list, index);
-                SendMessageW(list, LVM_EDITLABELW, index, 0);
+                SetFocus(self.list);
+                self.show_on_page(self.list, index as usize);
+                SendMessageW(self.list, LVM_EDITLABELW, index as usize, 0);
             },
             Target::Quick(_) | Target::Cloud(_) | Target::CurrentFolder | Target::Home => {}
         }
@@ -7671,31 +7729,8 @@ impl App {
     /// Selects only the item with this name, if the list shows it, and scrolls to it. Returns
     /// its index.
     fn select_entry(&self, name: &str) -> Option<usize> {
-        // On the Home page the keyboard's list goes first, as a file can be in both.
-        let favourites_first = unsafe { GetFocus() } == self.favourites_list;
-        let index = {
-            let entries = self.entries.borrow();
-            let (list, favourites) = entries.split_at(self.listed());
-            let listed = list.iter().position(|e| e.name == name);
-            let favourite = favourites.iter().position(|e| e.name == name);
-            let favourite = favourite.map(|index| list.len() + index);
-            if favourites_first {
-                favourite.or(listed)?
-            } else {
-                listed.or(favourite)?
-            }
-        };
+        let index = self.entries.borrow().iter().position(|e| e.name == name)?;
         let state = LVIS_SELECTED | LVIS_FOCUSED;
-        let (list, place) = self.place_in_list(index as i32);
-        if list == self.favourites_list {
-            self.deselect(list);
-            let mut item: LVITEMW = unsafe { std::mem::zeroed() };
-            item.state = state;
-            item.stateMask = state;
-            send(list, LVM_SETITEMSTATE, place, &item as *const _ as isize);
-            self.show_on_page(list, place);
-            return Some(index);
-        }
         for (index, state) in [(usize::MAX, 0), (index, state)] {
             let mut item: LVITEMW = unsafe { std::mem::zeroed() };
             item.state = state;
@@ -7915,59 +7950,55 @@ impl App {
     /// text instead.
     fn select_all(&self) {
         let focus = unsafe { GetFocus() };
-        if focus == self.favourites_list {
-            self.mark_selected(focus, usize::MAX, true);
-        } else if [self.tree, self.list, self.tiles, self.main].contains(&focus) {
-            self.mark_selected(self.list, usize::MAX, true);
+        if [self.tree, self.list, self.tiles, self.main].contains(&focus) {
+            self.mark_selected(usize::MAX, true);
             unsafe { SetFocus(self.list) };
         } else if !focus.is_null() {
             let parent = unsafe { GetParent(focus) };
             if [self.address, self.search_box].contains(&focus)
-                || [self.tree, self.list, self.favourites_list].contains(&parent)
+                || [self.tree, self.list].contains(&parent)
             {
                 send(focus, EM_SETSEL, 0, -1);
             }
         }
     }
 
-    /// Selects or unselects an item in one of the lists, or every item if `index` is `usize::MAX`.
-    fn mark_selected(&self, list: HWND, index: usize, selected: bool) {
+    /// Selects or unselects an item in the list, or every item if `index` is `usize::MAX`.
+    fn mark_selected(&self, index: usize, selected: bool) {
         let mut item: LVITEMW = unsafe { std::mem::zeroed() };
         item.state = if selected { LVIS_SELECTED } else { 0 };
         item.stateMask = LVIS_SELECTED;
-        send(list, LVM_SETITEMSTATE, index, &item as *const _ as isize);
+        send(
+            self.list,
+            LVM_SETITEMSTATE,
+            index,
+            &item as *const _ as isize,
+        );
     }
 
     fn select_none(&self) {
-        for list in [self.list, self.favourites_list] {
-            self.mark_selected(list, usize::MAX, false);
-        }
+        self.mark_selected(usize::MAX, false);
     }
 
     /// Selects the items that aren't selected, and only those.
     fn invert_selection(&self) {
-        let list = self.list_in_use();
-        let count = if list == self.list {
-            self.listed()
-        } else {
-            self.favourites_shown.get()
-        };
+        let count = self.entries.borrow().len();
         let selected = |index| {
-            let state = send(list, LVM_GETITEMSTATE, index, LVIS_SELECTED as isize);
+            let state = send(self.list, LVM_GETITEMSTATE, index, LVIS_SELECTED as isize);
             state as u32 & LVIS_SELECTED != 0
         };
         let unselected: Vec<usize> = (0..count).filter(|&index| !selected(index)).collect();
         // Marking them all is one step for the list, so change the smaller part one by one.
         if unselected.len() <= count / 2 {
-            self.mark_selected(list, usize::MAX, false);
+            self.mark_selected(usize::MAX, false);
             for index in unselected {
-                self.mark_selected(list, index, true);
+                self.mark_selected(index, true);
             }
         } else {
             let was_selected: Vec<usize> = (0..count).filter(|&index| selected(index)).collect();
-            self.mark_selected(list, usize::MAX, true);
+            self.mark_selected(usize::MAX, true);
             for index in was_selected {
-                self.mark_selected(list, index, false);
+                self.mark_selected(index, false);
             }
         }
     }
@@ -7988,7 +8019,7 @@ impl App {
     /// Ctrl+C, Ctrl+X and Ctrl+V while the tree or the list has the keyboard.
     fn clipboard_key(&self, key: u8) -> bool {
         let focus = unsafe { GetFocus() };
-        if ![self.tree, self.list, self.tiles, self.favourites_list].contains(&focus) {
+        if ![self.tree, self.list, self.tiles].contains(&focus) {
             return false;
         }
         match key {
@@ -8116,11 +8147,6 @@ impl App {
             target
         } else if control == self.list {
             self.list_target()
-        } else if control == self.favourites_list {
-            let target @ Target::Item(_) = self.list_target() else {
-                return;
-            };
-            target
         } else if control == self.tiles {
             let Some(target) = self.selected_tile() else {
                 return;
@@ -8140,9 +8166,6 @@ impl App {
         if from_keyboard {
             // Put the menu at the item the keyboard is on.
             let rc = match target {
-                Target::Item(index) if control == self.favourites_list => {
-                    Some(favourite_rect(control, self.place_in_list(index).1))
-                }
                 Target::Item(index) => Some(self.item_rect(index, LVIR_BOUNDS)),
                 Target::Quick(index) if control == self.tiles => Some(self.tile_rect(index)),
                 Target::Tree(_) | Target::Quick(_) | Target::Cloud(_) | Target::Home => {
@@ -8168,8 +8191,9 @@ impl App {
         let attributes: Vec<u32> = cloud_items.iter().map(|&(_, a)| a).collect();
         let (always_kept, can_free_up) = fs_model::cloud_choices(&attributes);
         let is_folder = self.folder_of(target).is_some();
-        let in_results =
-            self.gathered() && matches!(target, Target::Item(_)) && self.selected_count() == 1;
+        let in_results = self.gathered()
+            && matches!(target, Target::Item(_))
+            && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) == 1;
         let open_with = self.open_with_for(target).map(Rc::new);
         *self.open_with.borrow_mut() = open_with.clone();
         let new_menu = self.new_menu_for(target);
@@ -8464,7 +8488,7 @@ impl App {
     /// Whether the right-click menu has "Run as administrator": for one program, a script such as
     /// a .bat file, or a shortcut to either. Not for one in a ZIP file, which has to be unpacked.
     fn can_run_as_admin(&self, target: Target, open_with: Option<&OpenWith>) -> bool {
-        self.selected_count() <= 1
+        send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) <= 1
             && !self.archived_selected()
             && (self.opened_extension(target, open_with))
                 .is_some_and(|extension| open_with::runs_as_admin(&extension))
@@ -8541,7 +8565,7 @@ impl App {
         let Target::Item(_) = target else {
             return None;
         };
-        let several = self.selected_count() > 1;
+        let several = send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 1;
         // The apps couldn't open what is in a ZIP file.
         if several || self.folder_of(target).is_some() || self.archived_selected() {
             return None;
@@ -8622,7 +8646,7 @@ impl App {
                 return (Some(folder), (self.list, index));
             }
         }
-        // Search results and recent files are in folders of their own, so there is nowhere to put it.
+        // Search results and the files on the Home page are in folders of their own, so there is nowhere to put it.
         let current = self.current.borrow().clone();
         let can_drop = !current.as_os_str().is_empty() && !self.gathered();
         (can_drop.then_some(current), none)
@@ -8861,11 +8885,6 @@ impl App {
 
     fn on_notify(&self, hdr: *const NMHDR) -> Option<isize> {
         let (from, code) = unsafe { ((*hdr).idFrom, (*hdr).code) };
-        // The index in `entries` of an item of one of the lists.
-        let in_entries = |index: i32| match from {
-            ID_FAVOURITES if index >= 0 => self.listed() as i32 + index,
-            _ => index,
-        };
         match (from, code) {
             (ID_TREE, TVN_ITEMEXPANDINGW) => {
                 let nm = unsafe { &*(hdr as *const NMTREEVIEWW) };
@@ -8974,18 +8993,19 @@ impl App {
                 Some(0)
             }
             // What the list says when it has no items.
-            (ID_LIST | ID_FAVOURITES, LVN_GETEMPTYMARKUP) => {
+            (ID_LIST, LVN_GETEMPTYMARKUP) => {
                 let nm = unsafe { &mut *(hdr as *mut NMLVEMPTYMARKUP) };
                 let text = match &*self.search.borrow() {
                     Some(search) if search.stopped => {
                         "The search was stopped before it found anything."
                     }
                     Some(search) if search.running.is_none() => "No items match your search.",
-                    None if from == ID_FAVOURITES && self.files_read.get() => {
-                        "Files you add to Favourites will be listed here."
-                    }
                     None if self.at_home() && self.files_read.get() => {
-                        "Files you open will be listed here."
+                        if self.shows_favourites() {
+                            "Files you add to Favourites will be listed here."
+                        } else {
+                            "Files you open will be listed here."
+                        }
                     }
                     _ => return Some(0),
                 };
@@ -8994,7 +9014,7 @@ impl App {
                 unsafe { write_text(nm.szMarkup.as_mut_ptr(), size, text) };
                 Some(1)
             }
-            (ID_TREE, TVN_KEYDOWN) | (ID_LIST | ID_FAVOURITES, LVN_KEYDOWN) => {
+            (ID_TREE, TVN_KEYDOWN) | (ID_LIST, LVN_KEYDOWN) => {
                 // NMTVKEYDOWN and NMLVKEYDOWN have the same layout.
                 let key = unsafe { (*(hdr as *const NMLVKEYDOWN)).wVKey };
                 match key {
@@ -9022,19 +9042,16 @@ impl App {
                 }
                 Some(0)
             }
-            (ID_LIST | ID_FAVOURITES, LVN_GETDISPINFOW) => {
+            (ID_LIST, LVN_GETDISPINFOW) => {
                 let nm = unsafe { &mut *(hdr as *mut NMLVDISPINFOW) };
-                let index = nm.item.iItem;
-                nm.item.iItem = in_entries(index);
                 self.cell(&mut nm.item);
-                nm.item.iItem = index;
                 Some(0)
             }
-            (ID_LIST | ID_FAVOURITES, NM_CUSTOMDRAW) => {
+            (ID_LIST, NM_CUSTOMDRAW) => {
                 let list_draw = unsafe { &mut *(hdr as *mut NMLVCUSTOMDRAW) };
                 let draw = &list_draw.nmcd;
                 let view = self.view.get();
-                let index = in_entries(draw.dwItemSpec as i32);
+                let index = draw.dwItemSpec as i32;
                 if draw.dwDrawStage == CDDS_PREPAINT
                     && view == View::Content
                     && self.content_width().is_some()
@@ -9172,34 +9189,32 @@ impl App {
                 // The tree's text is updated by `after_rename` if the rename happened.
                 Some(0)
             }
-            (ID_LIST | ID_FAVOURITES, LVN_BEGINLABELEDITW) => {
+            (ID_LIST, LVN_BEGINLABELEDITW) => {
                 let nm = unsafe { &*(hdr as *const NMLVDISPINFOW) };
-                let index = in_entries(nm.item.iItem);
-                if !self.can_delete(Target::Item(index)) {
+                if !self.can_delete(Target::Item(nm.item.iItem)) {
                     return Some(1);
                 }
                 // Select the name without its extension, as Explorer does.
-                let stem = self.entries.borrow().get(index as usize).map(|e| {
+                let stem = self.entries.borrow().get(nm.item.iItem as usize).map(|e| {
                     match self.hides_extension(e) {
                         true => -1, // all of it
                         false => fs_model::name_stem_len(e.file_name(), e.is_dir) as isize,
                     }
                 });
                 let Some(stem) = stem else { return Some(1) };
-                let edit = send(nm.hdr.hwndFrom, LVM_GETEDITCONTROL, 0, 0) as HWND;
+                let edit = send(self.list, LVM_GETEDITCONTROL, 0, 0) as HWND;
                 if !edit.is_null() {
                     // First, as the box scrolls to what is selected.
-                    self.place_rename_box(edit, index);
+                    self.place_rename_box(edit, nm.item.iItem);
                     send(edit, EM_SETSEL, 0, stem);
                 }
                 Some(0)
             }
-            (ID_LIST | ID_FAVOURITES, LVN_ENDLABELEDITW) => {
+            (ID_LIST, LVN_ENDLABELEDITW) => {
                 let nm = unsafe { &*(hdr as *const NMLVDISPINFOW) };
                 if !nm.item.pszText.is_null() {
                     let typed = unsafe { from_wide_ptr(nm.item.pszText) };
-                    let index = in_entries(nm.item.iItem);
-                    let entry = self.entries.borrow().get(index as usize).map(|e| {
+                    let entry = self.entries.borrow().get(nm.item.iItem as usize).map(|e| {
                         let typed = match self.hides_extension(e) {
                             true => fs_model::with_hidden_extension(&typed, e),
                             false => typed,
@@ -9260,23 +9275,28 @@ impl App {
                 }
                 Some(0)
             }
-            // The parts of the Home page have one selection between them.
-            (ID_TILES | ID_LIST | ID_FAVOURITES, LVN_ITEMCHANGED | LVN_ODSTATECHANGED) => {
-                let list = unsafe { (*hdr).hwndFrom };
-                let count = |list| send(list, LVM_GETSELECTEDCOUNT, 0, 0);
-                if self.at_home() && count(list) > 0 {
-                    for other in [self.tiles, self.favourites_list, self.list] {
-                        if other != list && count(other) > 0 {
-                            self.deselect(other);
-                        }
-                    }
+            // The two parts of the Home page have one selection between them.
+            (ID_TILES, LVN_ITEMCHANGED) => {
+                let new = unsafe { (*(hdr as *const NMLISTVIEW)).uNewState };
+                if new & LVIS_SELECTED != 0 {
+                    self.select_none();
                 }
                 self.request_status_update();
                 Some(0)
             }
-            (ID_LIST | ID_FAVOURITES, LVN_BEGINDRAG) => {
+            (ID_LIST, LVN_ITEMCHANGED) | (ID_LIST, LVN_ODSTATECHANGED) => {
+                if self.at_home()
+                    && self.selected_tile().is_some()
+                    && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0
+                {
+                    self.deselect_tiles();
+                }
+                self.request_status_update();
+                Some(0)
+            }
+            (ID_LIST, LVN_BEGINDRAG) => {
                 let nm = unsafe { &*(hdr as *const NMLISTVIEW) };
-                self.begin_drag(Target::Item(in_entries(nm.iItem)));
+                self.begin_drag(Target::Item(nm.iItem));
                 Some(0)
             }
             (ID_TREE, TVN_BEGINDRAGW) => {
@@ -9291,9 +9311,9 @@ impl App {
                 self.sort_by_column(nm.iSubItem);
                 Some(0)
             }
-            (ID_LIST | ID_FAVOURITES, LVN_ITEMACTIVATE) => {
+            (ID_LIST, LVN_ITEMACTIVATE) => {
                 let nm = unsafe { &*(hdr as *const NMITEMACTIVATE) };
-                self.activate(in_entries(nm.iItem));
+                self.activate(nm.iItem);
                 Some(0)
             }
             _ => None,
@@ -9550,6 +9570,11 @@ unsafe extern "system" fn page_proc(
             WM_LBUTTONDOWN => {
                 with(&|app| app.home_click(lparam as i16 as i32, (lparam >> 16) as i16 as i32))
             }
+            WM_MOUSEMOVE => {
+                let place = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+                with(&|app| app.home_hover_at(Some(place)))
+            }
+            WM_MOUSELEAVE => with(&|app| app.home_hover_at(None)),
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let dc = BeginPaint(page, &mut ps);
@@ -9562,7 +9587,7 @@ unsafe extern "system" fn page_proc(
     }
 }
 
-/// Used on all the lists: while they are on the Home page, which scrolls as one, they leave the mouse
+/// Used on both lists: while they are on the Home page, which scrolls as one, they leave the mouse
 /// wheel to it, it follows the keyboard, and they have no scroll bars of their own.
 unsafe extern "system" fn on_page_proc(
     list: HWND,
@@ -9717,7 +9742,7 @@ unsafe extern "system" fn list_proc(
             APP.with(|cell| {
                 if let Some(app) = cell.get() {
                     app.fit_content();
-                    app.fit_recent();
+                    app.fit_files();
                     app.arrange_columns(false);
                 }
             });
@@ -10077,6 +10102,50 @@ fn fill_status(dc: HDC, status: CloudStatus, place: RECT) {
     }
 }
 
+/// Asks for `WM_MOUSELEAVE` when the mouse leaves a window, to take a highlight off.
+fn hear_leaving(window: HWND) {
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: window,
+        dwHoverTime: 0,
+    };
+    unsafe { TrackMouseEvent(&mut track) };
+}
+
+/// Fills a shape with round ends, on the window's background. It is drawn larger and then shrunk,
+/// as Windows would leave its edges jagged.
+fn fill_pill(dc: HDC, place: &RECT, color: COLORREF) {
+    const LARGER: i32 = 4;
+    let (w, h) = (place.right - place.left, place.bottom - place.top);
+    let (large_w, large_h) = (w * LARGER, h * LARGER);
+    unsafe {
+        let from = CreateCompatibleDC(dc);
+        let bitmap = CreateCompatibleBitmap(dc, large_w, large_h);
+        let old_bitmap = SelectObject(from, bitmap);
+        let all = RECT {
+            left: 0,
+            top: 0,
+            right: large_w,
+            bottom: large_h,
+        };
+        FillRect(from, &all, GetSysColorBrush(COLOR_WINDOW));
+        SelectObject(from, GetStockObject(NULL_PEN));
+        SelectObject(from, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(from, color);
+        // Without a line around it, it ends a pixel early.
+        RoundRect(from, 0, 0, large_w + 1, large_h + 1, large_h, large_h);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, null_mut());
+        StretchBlt(
+            dc, place.left, place.top, w, h, from, 0, 0, large_w, large_h, SRCCOPY,
+        );
+        SelectObject(from, old_bitmap);
+        DeleteDC(from);
+        DeleteObject(bitmap);
+    }
+}
+
 /// The icon that a folder's desktop.ini gives it, in the system image list. None if it has none,
 /// or if reading that would download it.
 fn own_folder_icon(path: &Path, attributes: u32) -> Option<i32> {
@@ -10344,34 +10413,6 @@ unsafe fn clipboard_clear(owner: HWND) {
             CloseClipboard();
         }
     }
-}
-
-/// The indexes of the selected items of a list control.
-fn selected_in(list: HWND) -> Vec<usize> {
-    let mut selected = Vec::new();
-    let mut index = -1isize;
-    loop {
-        index = send(
-            list,
-            LVM_GETNEXTITEM,
-            index as usize,
-            LVNI_SELECTED as isize,
-        );
-        if index < 0 {
-            return selected;
-        }
-        selected.push(index as usize);
-    }
-}
-
-/// Where a file is in the list of favourites.
-fn favourite_rect(list: HWND, index: usize) -> RECT {
-    let mut rect = RECT {
-        left: LVIR_BOUNDS as i32,
-        ..RECT::default()
-    };
-    send(list, LVM_GETITEMRECT, index, &mut rect as *mut _ as isize);
-    rect
 }
 
 /// The text and icon of the menu item that does something with Quick access or the favourites.
@@ -11071,26 +11112,11 @@ pub fn run() {
             font,
         );
         SetWindowTextW(tiles, w!("Quick access"));
-        let favourites_list = create_child(
-            page,
-            WC_LISTVIEWW,
-            LVS_REPORT
-                | LVS_NOCOLUMNHEADER
-                | LVS_OWNERDATA
-                | LVS_SHAREIMAGELISTS
-                | LVS_SHOWSELALWAYS
-                | LVS_EDITLABELS,
-            0,
-            ID_FAVOURITES,
-            font,
-        );
-        SetWindowTextW(favourites_list, w!("Favourites"));
 
         // The modern Explorer look for both panes.
         SetWindowTheme(list, w!("Explorer"), null());
         SetWindowTheme(page, w!("Explorer"), null());
         SetWindowTheme(tiles, w!("Explorer"), null());
-        SetWindowTheme(favourites_list, w!("Explorer"), null());
         let tiles_ex = (LVS_EX_DOUBLEBUFFER | LVS_EX_HIDELABELS | LVS_EX_INFOTIP) as usize;
         let set_ex = LVM_SETEXTENDEDLISTVIEWSTYLE;
         SendMessageW(tiles, set_ex, tiles_ex, tiles_ex as isize);
@@ -11102,10 +11128,12 @@ pub fn run() {
             TVS_EX_DOUBLEBUFFER as isize,
         );
         let list_ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP;
-        SendMessageW(list, set_ex, list_ex as usize, list_ex as isize);
-        let plain_ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
-        let size = plain_ex as usize;
-        SendMessageW(favourites_list, set_ex, size, plain_ex as isize);
+        SendMessageW(
+            list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            list_ex as usize,
+            list_ex as isize,
+        );
 
         // Icons come from the system image list, which Windows already has loaded.
         let folder = shell_info(
@@ -11125,12 +11153,8 @@ pub fn run() {
             insert_column(list, index, column, width);
         }
         set_column_order(list, columns);
-        for (index, column) in Columns::for_home().by_index().enumerate() {
-            insert_column(favourites_list, index, column, 100);
-        }
-        set_column_order(favourites_list, Columns::for_home());
         SetWindowSubclass(list, Some(list_proc), 1, main as usize);
-        for list in [list, tiles, favourites_list] {
+        for list in [list, tiles] {
             SetWindowSubclass(list, Some(on_page_proc), 2, page as usize);
         }
 
@@ -11166,9 +11190,9 @@ pub fn run() {
             favourites: RefCell::new(Vec::new()),
             files_read: Cell::new(false),
             has_favourites: quick::has_favourites(),
-            favourites_list,
-            favourites_shown: Cell::new(0),
-            home_closed: Cell::new([false; 3]),
+            favourites_picked: Cell::new(false),
+            home_hover: Cell::new(None),
+            home_closed: Cell::new([false; 2]),
             options_open: Cell::new(false),
             folder_view: Cell::new(View::Details),
             quick_watch: Cell::new(0),
@@ -11357,8 +11381,7 @@ pub fn run() {
                 let cancelled = APP.with(|cell| {
                     let app = cell.get()?;
                     let focus = GetFocus();
-                    let panes = [app.tree, app.list, app.tiles, app.favourites_list];
-                    let in_panes = panes.contains(&focus);
+                    let in_panes = [app.tree, app.list, app.tiles].contains(&focus);
                     (in_panes && !app.cut.borrow().is_empty()).then(|| app.cancel_cut())
                 });
                 if cancelled.is_some() {
@@ -11374,8 +11397,7 @@ pub fn run() {
                         key @ (b'Z' | b'Y') if msg.wParam < 0x100 => {
                             // While a name is being edited, they belong to the edit box.
                             let focus = GetFocus();
-                            let panes = [app.tree, app.list, app.tiles, app.favourites_list, main];
-                            if !panes.contains(&focus) {
+                            if ![app.tree, app.list, app.tiles, main].contains(&focus) {
                                 return None;
                             }
                             if key == b'Z' {
