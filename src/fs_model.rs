@@ -144,6 +144,16 @@ impl View {
         }
     }
 
+    /// The size of the items' pictures in pixels, at a scaling where 1.0 is 100%. Explorer
+    /// scales them all but the largest, which stay as big as Windows' largest icons.
+    pub fn picture_pixels(self, scale: f32) -> Option<i32> {
+        let size = self.picture_size()?;
+        Some(match self {
+            View::ExtraLargeIcons => i32::from(size),
+            _ => (f32::from(size) * scale).round() as i32,
+        })
+    }
+
     /// The view that Ctrl and the mouse wheel change to, stopping at either end.
     pub fn zoomed(self, larger: bool) -> View {
         let number = self as u64;
@@ -3129,6 +3139,17 @@ mod tests {
         assert_eq!(View::Details.zoomed(false), View::Tiles);
         assert_eq!(View::ExtraLargeIcons.zoomed(true), View::ExtraLargeIcons);
         assert_eq!(View::Content.zoomed(false), View::Content);
+    }
+
+    #[test]
+    fn pictures_grow_with_the_scaling_except_the_largest() {
+        // As measured in File Explorer.
+        for (scale, large, medium) in [(1.0, 96, 48), (1.25, 120, 60), (1.5, 144, 72)] {
+            assert_eq!(View::ExtraLargeIcons.picture_pixels(scale), Some(256));
+            assert_eq!(View::LargeIcons.picture_pixels(scale), Some(large));
+            assert_eq!(View::MediumIcons.picture_pixels(scale), Some(medium));
+        }
+        assert_eq!(View::Details.picture_pixels(1.5), None);
     }
 
     #[test]
