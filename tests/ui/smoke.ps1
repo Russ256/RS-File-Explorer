@@ -563,6 +563,30 @@ public static class Native {
         return new int[] { icon[0] + 33, icon[1] + 8 };
     }
 
+    // The buttons that the toolbars draw themselves, which have only an icon: Back to Refresh, Cut
+    // to Delete and See more.
+    public static Part[] IconButtons(IntPtr main) {
+        List<Part> parts = new List<Part>();
+        IntPtr bar = IntPtr.Zero;
+        while ((bar = FindWindowExW(main, bar, "ToolbarWindow32", null)) != IntPtr.Zero) {
+            IAccessible all = Accessible(bar);
+            int[] places = all.accChildCount < 10 ? new int[] { 1, 2, 3, 4 } : new int[] { 3, 4, 5, 6, 7, 15 };
+            foreach (int place in places) {
+                Part part = new Part();
+                all.accLocation(out part.Left, out part.Top, out part.Width, out part.Height, place);
+                parts.Add(part);
+            }
+        }
+        return parts.ToArray();
+    }
+
+    // Tells the toolbars that the theme changed, as Windows does.
+    public static void ChangeTheme(IntPtr main) {
+        IntPtr bar = IntPtr.Zero;
+        while ((bar = FindWindowExW(main, bar, "ToolbarWindow32", null)) != IntPtr.Zero)
+            SendMessageW(bar, 0x31A /* WM_THEMECHANGED */, IntPtr.Zero, IntPtr.Zero);
+    }
+
     // The top left corner of the icon at the start of the address bar, at 100% scaling.
     public static int[] AddressIcon(IntPtr main) {
         RECT rect;
@@ -1190,6 +1214,40 @@ function Get-PictureWidth {
     $canvas.Dispose()
     $row.Dispose()
     @($orange).Count
+}
+
+# How wide the icon on each of the toolbars' buttons is, and the buttons themselves, in pixels:
+# "icon/button" for Back to Refresh, Cut to Delete and See more.
+function Get-ButtonIcons {
+    $widths = foreach ($button in [Native]::IconButtons($app.MainWindowHandle)) {
+        $picture = New-Object System.Drawing.Bitmap $button.Width, $button.Height
+        $canvas = [System.Drawing.Graphics]::FromImage($picture)
+        $canvas.CopyFromScreen($button.Left, $button.Top, 0, 0, $picture.Size)
+        $back = $picture.GetPixel(2, 2).GetBrightness()
+        $columns = foreach ($x in 0..($picture.Width - 1)) {
+            foreach ($y in 0..($picture.Height - 1)) {
+                if ([Math]::Abs($picture.GetPixel($x, $y).GetBrightness() - $back) -gt 0.1) { $x; break }
+            }
+        }
+        $canvas.Dispose()
+        $picture.Dispose()
+        $icon = if ($columns) { @($columns)[-1] - @($columns)[0] + 1 } else { 0 }
+        "$icon/$($button.Width)"
+    }
+    "$widths"
+}
+
+# Whether the toolbars' buttons are as wide as they should be at a scaling, and show whole icons.
+# One that is too narrow for its icon has a dot instead.
+function Test-ButtonIcons([double] $scale) {
+    $script:icons = Get-ButtonIcons
+    $wrong = foreach ($button in $script:icons -split ' ') {
+        $icon, $width = [int[]] ($button -split '/')
+        # 34 and 40 at 100%. Half a pixel is rounded up.
+        $right = 34, 40 | ForEach-Object { [Math]::Floor($_ * $scale + 0.5) }
+        if ($icon -lt 12 * $scale -or $width -notin $right) { $button }
+    }
+    -not $wrong
 }
 
 # The names shown in the File Explorer window that is open.

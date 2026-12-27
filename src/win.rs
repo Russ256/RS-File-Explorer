@@ -1198,14 +1198,10 @@ impl App {
         ] {
             send(control, WM_SETFONT, fonts.text as usize, 1);
         }
-        for (toolbar, width) in [
-            (self.toolbar, BUTTON_WIDTH),
-            (self.command_bar, COMMAND_WIDTH),
-        ] {
+        for toolbar in [self.toolbar, self.command_bar] {
             send(toolbar, WM_SETFONT, fonts.icon as usize, 1);
-            size_buttons(toolbar, width, scale);
         }
-        size_drop_buttons(self.command_bar, fonts.text, scale);
+        self.size_toolbars();
         old_fonts.delete();
 
         self.keep_place(|| {
@@ -1229,6 +1225,14 @@ impl App {
         if selected != 0 {
             send(self.tree, TVM_ENSUREVISIBLE, 0, selected);
         }
+    }
+
+    /// Gives the buttons on both toolbars their sizes.
+    fn size_toolbars(&self) {
+        let scale = self.scale.get();
+        size_buttons(self.toolbar, BUTTON_WIDTH, scale);
+        size_buttons(self.command_bar, COMMAND_WIDTH, scale);
+        size_drop_buttons(self.command_bar, self.fonts.get().text, scale);
     }
 
     // ---- Layout and splitter ----
@@ -10947,6 +10951,24 @@ unsafe extern "system" fn rename_box_proc(
     unsafe { DefSubclassProc(edit, msg, wparam, lparam) }
 }
 
+/// Keeps the sizes of the toolbars' buttons. A toolbar forgets them when it is told that the
+/// theme changed, which Windows also does after a change of scaling, once `App::rescale` is done.
+/// The buttons are then too narrow for their icons, which are drawn as dots.
+unsafe extern "system" fn toolbar_proc(
+    toolbar: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    let result = unsafe { DefSubclassProc(toolbar, msg, wparam, lparam) };
+    if msg == WM_THEMECHANGED {
+        APP.with(|cell| cell.get().map(App::size_toolbars));
+    }
+    result
+}
+
 /// Used on the list's headings while a column's filter is open: they don't hear of the mouse
 /// moving away, so the heading that was clicked stays highlighted, as in Explorer.
 unsafe extern "system" fn hold_highlight_proc(
@@ -12461,6 +12483,9 @@ pub fn run() {
         }
         set_column_order(list, columns);
         SetWindowSubclass(list, Some(list_proc), 1, main as usize);
+        for toolbar in [toolbar, command_bar] {
+            SetWindowSubclass(toolbar, Some(toolbar_proc), 1, 0);
+        }
         for list in [list, tiles] {
             SetWindowSubclass(list, Some(on_page_proc), 2, page as usize);
         }
