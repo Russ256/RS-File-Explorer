@@ -878,6 +878,36 @@ function Test-MenuButtons {
     $buttons.Count -gt 0
 }
 
+# The space above the first button's icon, from the edge of the menu, and under its label, to the
+# line under the row, in pixels at 100% scaling. Cut has no letter that goes under the line.
+function Get-MenuButtonSpace {
+    $button = @(Get-MenuButtons)[0]
+    $edge = $button.Top - 3
+    $picture = New-Object System.Drawing.Bitmap 20, ($button.Height + 12)
+    $canvas = [System.Drawing.Graphics]::FromImage($picture)
+    $canvas.CopyFromScreen($button.Left + $button.Width / 2 - 10, $edge, 0, 0, $picture.Size)
+    # Under the edge itself: how dark the darkest pixel is, from the top down.
+    $rows = foreach ($y in 1..($picture.Height - 1)) {
+        (0..19 | ForEach-Object { $picture.GetPixel($_, $y).GetBrightness() } | Measure-Object -Minimum).Minimum
+    }
+    $drawn = @(0..($rows.Count - 1) | Where-Object { $rows[$_] -lt 0.6 })
+    $line = $drawn[-1] + 1
+    while ($line -lt $rows.Count -and $rows[$line] -gt 0.93) { $line++ }
+    $drawn[0], ($line - $drawn[-1] - 1)
+}
+
+# Whether there is an upright line between each two buttons: grey, and nothing beside it.
+function Test-MenuButtonBars {
+    foreach ($button in Get-MenuButtons | Select-Object -Skip 1) {
+        $picture = New-Object System.Drawing.Bitmap 5, 1
+        $canvas = [System.Drawing.Graphics]::FromImage($picture)
+        $canvas.CopyFromScreen($button.Left - 2, $button.Top + 25, 0, 0, $picture.Size)
+        $shades = 0..4 | ForEach-Object { $picture.GetPixel($_, 0).GetBrightness() }
+        if ($shades[2] -gt 0.9 -or $shades[1] -lt 0.95 -or $shades[3] -lt 0.95) { return $false }
+    }
+    $true
+}
+
 # Checks that the items of the open menu and submenu are as tall as those of all the others,
 # and takes a picture.
 $script:itemHeight = 0

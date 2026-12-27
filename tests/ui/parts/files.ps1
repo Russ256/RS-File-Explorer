@@ -216,6 +216,12 @@ Click-Item 'one.txt' -Right
 Start-Sleep -Milliseconds 500
 Check 'the buttons are drawn on a menu that fades in' { Test-MenuButtons }
 Save-Screen '15-buttons-after-fade'
+Check 'there are bars between them' { Test-MenuButtonBars }
+Check 'they are in the middle of their row' {
+    $above, $below = Get-MenuButtonSpace
+    Write-Host "      $above above, $below below"
+    [Math]::Abs($above - $below) -le 2
+}
 $last = (Get-MenuButtons)[-1]
 $open = Find-MenuItem 'Open'
 $stops = [ordered] @{
