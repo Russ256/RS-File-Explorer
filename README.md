@@ -211,10 +211,11 @@ merged (`.github/workflows/ci.yml`).
 
 Claude reviews each pull request when it is opened or marked ready for review
 (`claude-review.yml`), and then shows in its Reviewers list. If it is opened with conflicts, the
-review comes when they are resolved. Claude doesn't review drafts, or pull requests that change
-`claude-review.yml` itself. To have it look again after changes, comment `@claude review`. Mention
-`@claude` in any pull request or issue to ask it a question or have it change the code
-(`claude.yml`).
+review comes when they are resolved. Claude doesn't review drafts, pull requests from forks, or
+pull requests that change `claude-review.yml` itself. To have it look again after changes, comment
+`@claude review`. Mention `@claude` in a pull request or issue to ask it a question or have it change
+the code (`claude.yml`). Only people who can write to the repository can do that, and not on pull
+requests from forks.
 
 The reviews need two things set up once:
 
