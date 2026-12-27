@@ -1164,7 +1164,8 @@ function Test-GreyIcon([string] $name) {
     $canvas.CopyFromScreen($item.Left, $item.Top, 0, 0, $picture.Size)
     $back = $picture.GetPixel(1, [int] ($item.Height / 2))
     $same = 0
-    $least = 1
+    # Without the type, the smallest would be rounded to a whole number.
+    [double] $least = 1
     foreach ($x in 0..($picture.Width - 1)) {
         foreach ($y in 0..($picture.Height - 1)) {
             $color = $picture.GetPixel($x, $y)
