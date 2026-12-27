@@ -135,6 +135,9 @@ const TIMER_DRIVES_READ: usize = 15;
 const TIMER_NETWORK: usize = 16;
 /// Shows the message that network discovery couldn't be turned on.
 const TIMER_SHARING: usize = 17;
+/// Ends `App::set_waiting`.
+const TIMER_WAITING: usize = 19;
+const LONGEST_WAITING: u32 = 30_000;
 /// Looks through Network again while it is shown, as computers come and go. Windows doesn't tell.
 const TIMER_LOOK_NETWORK: usize = 18;
 const LOOK_NETWORK_EVERY: u32 = 10_000;
@@ -741,6 +744,8 @@ struct App {
     looking_again: Cell<bool>,
     /// A process to show the menu of a device with, while there are any on the page.
     device_menu: RefCell<Option<Ready>>,
+    /// See `set_waiting`.
+    waiting: Cell<bool>,
     /// Whether to open Network in the tree once there is something in it.
     network_opening: Cell<bool>,
     /// How Windows is set up for them, once that is known.
@@ -947,7 +952,7 @@ fn shell_info(path: &[u16], attributes: u32, flags: SHGFI_FLAGS) -> SHFILEINFOW 
 }
 
 /// One of Windows' own icons, in the system image list.
-fn stock_icon(id: SHSTOCKICONID) -> Option<i32> {
+pub fn stock_icon(id: SHSTOCKICONID) -> Option<i32> {
     let mut info: SHSTOCKICONINFO = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
     let flags = SHGSI_SYSICONINDEX | SHGSI_SMALLICON;
@@ -4358,7 +4363,9 @@ impl App {
             let (text, picture) = pin_text(choice);
             (PIN, text, glyph(picture), true)
         });
-        let copy_path = selected.map(|_| {
+        // Nor has Explorer it for a computer or a device in Network.
+        let has_path = selected.filter(|&target| !self.has_only_shell_menu(target));
+        let copy_path = has_path.map(|_| {
             let text = w!("Copy p&ath\tCtrl+Shift+C");
             (COPY_PATH, text, drawn(&icons::COPY_PATH), true)
         });
@@ -8607,8 +8614,29 @@ impl App {
     fn run_on_device(&self, target: Target, prepared: Option<Prepared>, verb: &str) {
         let prepared = prepared.or_else(|| self.prepare_more_options(target, false, false));
         if let Some(prepared) = prepared {
-            let _busy = BusyCursor::new();
             prepared.run(verb);
+            self.set_waiting(true);
+        }
+    }
+
+    /// Shows that something is about to open, with the mouse, until another program's window is in
+    /// front or it has taken too long. Windows can ask a device for ten seconds before it shows its
+    /// properties.
+    fn set_waiting(&self, waiting: bool) {
+        if waiting == self.waiting.replace(waiting) {
+            return;
+        }
+        unsafe {
+            if waiting {
+                SetTimer(self.main, TIMER_WAITING, LONGEST_WAITING, None);
+            } else {
+                KillTimer(self.main, TIMER_WAITING);
+            }
+            // Has Windows ask what the mouse is to look like, as it does when it moves.
+            let mut mouse = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut mouse) != 0 {
+                SetCursorPos(mouse.x, mouse.y);
+            }
         }
     }
 
@@ -10461,9 +10489,12 @@ impl App {
         let focus = unsafe { GetFocus() };
         self.classic_menu_open.set(true);
         let (message, made) = (WM_CLASSIC_MENU, WM_CLASSIC_MADE);
-        let (command, ready) = classic_menu::track(self.main, message, made, prepared, place);
-        if self.page_kind.get() == Page::Network && ready.is_some() {
-            *self.device_menu.borrow_mut() = ready;
+        let done = classic_menu::track(self.main, message, made, prepared, place);
+        if self.page_kind.get() == Page::Network && done.ready.is_some() {
+            *self.device_menu.borrow_mut() = done.ready;
+        }
+        if done.is_running && self.only_shell_knows(target) {
+            self.set_waiting(true);
         }
         self.classic_menu_open.set(false);
         unsafe {
@@ -10475,7 +10506,7 @@ impl App {
                 SendMessageW(self.main, WM_NCACTIVATE, 0, 0);
             }
         }
-        match command {
+        match done.command {
             Some(ShellCommand::Open) if self.branch_command(target).is_some() => {
                 self.toggle_branch(target)
             }
@@ -10532,6 +10563,8 @@ impl App {
             packaged,
             in_pane,
             instead_of_open,
+            unpins: self.is_server(target)
+                && matches!(self.pin_choice(target), Some((_, PinChoice::Unpin(_)))),
             app_can: ShellCommands {
                 // Windows' own Open for what is in a ZIP file only works in Explorer.
                 open: instead_of_open.is_some()
@@ -11845,6 +11878,16 @@ impl App {
             WM_CONTEXTMENU => {
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 self.context_menu(wparam as HWND, x, y);
+            }
+            WM_TIMER if wparam == TIMER_WAITING => self.set_waiting(false),
+            WM_ACTIVATEAPP => {
+                self.set_waiting(false);
+                return None;
+            }
+            // Also for the windows in this one, which ask it first.
+            WM_SETCURSOR if self.waiting.get() && (lparam & 0xFFFF) as u32 == HTCLIENT => {
+                unsafe { SetCursor(LoadCursorW(null_mut(), IDC_APPSTARTING)) };
+                return Some(1);
             }
             WM_SETCURSOR if wparam as HWND == hwnd && (lparam & 0xFFFF) as u32 == HTCLIENT => {
                 let mut pt = POINT { x: 0, y: 0 };
@@ -13840,6 +13883,7 @@ pub fn run() {
             looking: RefCell::new(None),
             looking_again: Cell::new(false),
             device_menu: RefCell::new(None),
+            waiting: Cell::new(false),
             network_opening: Cell::new(false),
             sharing: Cell::new(None),
             notice,

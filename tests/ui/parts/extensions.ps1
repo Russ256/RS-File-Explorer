@@ -173,8 +173,10 @@ try {
         Check 'and Scan with Microsoft Defender' { Find-MenuItem 'Scan with Microsoft Defender...' }
     }
     Save-Screen '17-more-options-folder'
-    # While that is open, a right-click on something else is for that.
-    Click-Item 'one.txt' -Right
+    # While that is open, a right-click on something else is for that. The menu covers all of it but
+    # its icon.
+    $row = Find-Item 'one.txt'
+    Click-At ($row.Left + 12) ($row.Top + $row.Height / 2) -Right
     Check 'a right-click on another item closes it and opens the menu of that one' {
         (Find-MenuItem 'Open with') -and (Find-MenuItem 'Show more options')
     }

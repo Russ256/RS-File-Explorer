@@ -1,6 +1,21 @@
 # Network: the bar that says it is turned off, and the computers and shared folders in it. The only
 # computer that can be found here is this one.
 $sharedName = "rsfe$PID"
+# Another window's processes, by what they are for.
+function Get-Left([int] $id) {
+    @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $id" | Where-Object Name -eq "$($app.ProcessName).exe")
+}
+# The computers that Windows says are pinned.
+function Get-PinnedComputers {
+    $items = (New-Object -ComObject Shell.Application).Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items()
+    @($items | ForEach-Object Path | Where-Object { $_ -match '^\\\\[^\\]+$' })
+}
+# Whether a computer is among the links above This PC.
+function Test-ComputerLink([string] $name) {
+    $names = @([Native]::TreeRows($app.MainWindowHandle).Name)
+    $place = [array]::FindIndex($names, [Predicate[object]] { param($n) $n -like "$name*" })
+    $place -ge 0 -and $place -lt [array]::IndexOf($names, 'This PC')
+}
 $sharedPrinter = "printer$PID"
 $computer = $env:COMPUTERNAME
 $mapped = "$sharedName (\\$computer) (Y:)"
@@ -21,6 +36,18 @@ function Click-Notice([string] $name) {
     Click-At ($part.Left + $part.Width / 2) ($part.Top + $part.Height / 2)
 }
 function Test-Title([string] $like) { [Native]::Title($app.MainWindowHandle) -like $like }
+
+# Opens the properties of what is selected from See more.
+function Test-MoreProperties([string] $name) {
+    Click-Button 'See more'
+    Click-Menu 'Properties'
+    Check "See more opens the properties of $name" {
+        $front = [Native]::GetForegroundWindow()
+        $front -ne $app.MainWindowHandle -and [Native]::Title($front) -like "$name*Properties"
+    }
+    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    Focus-App
+}
 
 # The buttons of Windows' question about public networks.
 function Find-Answer([string] $name) {
@@ -150,7 +177,16 @@ try {
         Write-Host "      $((Get-Names) -join ', ')"
         Check 'in the old style' { Test-OldMenu }
         Save-Screen '32-computer-menu'
-        Send-Keys '{ESC}'
+        Click-Menu 'Pin to Quick access'
+        Check 'a computer can be pinned from that' { (Get-PinnedComputers) -contains "\\$computer" }
+        Check 'and is in Quick access here too' { Test-ComputerLink $computer }
+        Click-Item $computer -Right
+        Check 'and its menu then unpins it' {
+            (Find-MenuItem 'Unpin from Quick access') -and -not (Find-MenuItem 'Pin to Quick access')
+        }
+        Save-Screen '32-pinned-computer'
+        Click-Menu 'Unpin from Quick access'
+        Check 'which takes it away again' { -not (Get-PinnedComputers) -and -not (Test-ComputerLink $computer) }
         Click-InTree $computer -Right
         Check "but the app's in the navigation pane" {
             (Find-MenuItem 'Open in new window') -and (Find-MenuItem 'Show more options') -and
@@ -186,6 +222,7 @@ try {
     Save-Screen '33-share-menu'
     Send-Keys '{ESC}'
     Click-Item $sharedName
+    Test-MoreProperties $sharedName
     Send-Keys '{DELETE}'
     Send-Keys '{F2}'
     Check 'nor renamed' { -not [Native]::Naming($app.MainWindowHandle) -and (Test-Path "$folder\one.txt") }
@@ -194,6 +231,7 @@ try {
     Check 'and is in the navigation pane' { Find-InTree $sharedName }
     Check 'and the address bar still has the icon of Network' { (Get-AddressIcon) -eq $networkIcon }
     Click-Item 'Alpha'
+    Test-MoreProperties 'Alpha'
     Send-Keys '{ENTER}'
     Check "but that of This PC in a folder in that, as in Explorer" {
         (Find-Item 'Inner') -and (Get-AddressIcon) -eq $computerIcon
@@ -224,6 +262,15 @@ try {
     Send-Keys '\\localhost{ENTER}'
     Check 'a computer can be typed' { (Test-Title 'localhost -*') -and (Find-Item $sharedName) }
     Check 'and is in the navigation pane too' { Find-InTree 'localhost' }
+    Click-InTree 'localhost' -Right
+    Click-Menu 'Pin to Quick access'
+    Check 'a computer can be pinned from the navigation pane' { (Get-PinnedComputers) -contains '\\localhost' }
+    Check 'and is among the links' { Test-ComputerLink 'localhost' }
+    Click-InTree 'localhost' -Right
+    Check 'which offer to unpin it' { Find-MenuItem 'Unpin from Quick access' }
+    Save-Screen '33-pinned-computer'
+    Click-Menu 'Unpin from Quick access'
+    Check 'and that takes it away' { -not (Get-PinnedComputers) -and -not (Test-ComputerLink 'localhost') }
     Send-Keys '^l'
     Send-Keys "\\localhost\$sharedName\Alpha{ENTER}"
     Check 'and a folder in what it shares' { Find-Item 'Inner' }
@@ -328,6 +375,20 @@ try {
         Save-Screen '34-device-properties'
         [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
         Focus-App
+        Click-Item 'Pretend router'
+        Click-Button 'See more'
+        Check 'See more has the properties of a device, but no path to copy' {
+            (Find-MenuItem 'Properties') -and -not (Find-MenuItem 'Copy path')
+        }
+        Click-Menu 'Properties'
+        $time = [Diagnostics.Stopwatch]::StartNew()
+        Check 'the mouse shows that they are on their way' { [Native]::IsStarting() }
+        Wait-For { (& $front) -ne 0 -and (& $front) -ne $app.MainWindowHandle } 30 | Out-Null
+        Write-Host "      the properties after $($time.ElapsedMilliseconds) ms"
+        Check 'they open from there too' { [Native]::Title((& $front)) -like 'Pretend router*Properties' }
+        Check 'and the mouse is as usual again' { -not [Native]::IsStarting() }
+        [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+        Focus-App
         # As in Explorer, Windows offers the desktop, as Network can't have one.
         $deviceLink = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Pretend router*.lnk'
         Click-Item 'Pretend router' -Right
@@ -366,6 +427,26 @@ try {
         Write-Host 'SKIP  a device in Network: Windows finds none'
         Add-Result ':heavy_minus_sign: Skipped' 'a device in Network: Windows finds none'
     }
+
+    # A window that is closed while it is still looking and has a menu ready. Its processes end too.
+    $other = Start-Process $Exe -ArgumentList $folder -PassThru
+    Wait-For { $other.Refresh(); $other.MainWindowHandle -ne 0 } | Out-Null
+    $first, $app = $app, $other
+    try {
+        Focus-App
+        Click-Item 'one.txt' -Right
+        Check 'another window has a process for its menu' { (Get-Left $other.Id).CommandLine -like '*--more-options*' }
+        Send-Keys '{ESC}'
+        Send-Keys '^l'
+        Send-Keys 'Network{ENTER}'
+        Check 'and one that looks for computers' { (Get-Left $other.Id).CommandLine -like '*--network*' }
+        if (Find-Item 'Pretend router') { Click-Item 'Pretend router' }
+        Write-Host "      $((Get-Left $other.Id).CommandLine -replace '^.*--' -join ', ')"
+        $other.CloseMainWindow() | Out-Null
+        $other.WaitForExit(5000) | Out-Null
+    } finally { $app = $first }
+    Check 'closing the window leaves none of them behind' { $other.HasExited -and -not (Get-Left $other.Id) }
+    Focus-App
 
     # A shared printer.
     Add-PrinterDriver -Name 'Generic / Text Only'

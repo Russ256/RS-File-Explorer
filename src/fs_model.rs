@@ -2463,6 +2463,13 @@ pub fn is_server(path: &Path) -> bool {
     network_path(path).is_some_and(|names| names.len() == 1)
 }
 
+/// The path of a computer in Network, from what the shell calls it if that isn't a path on a disk:
+/// "::{...}" for Network comes before it if it was found there. None for anything else.
+pub fn server_from_shell(name: &str) -> Option<&str> {
+    let path = &name[name.rfind("\\\\")?..];
+    is_server(Path::new(path)).then_some(path)
+}
+
 /// Whether a path is one that Windows can't list as a folder, but this app can: Linux, Network or a
 /// computer in it. Files can't be put there, and what is there can't be renamed or deleted.
 pub fn holds_only_roots(path: &Path) -> bool {
@@ -3725,6 +3732,22 @@ mod tests {
         assert_eq!(device_path("\\\\NAS"), None);
         assert_eq!(Neighbour::from_line("1111"), None);
         assert_eq!(Neighbour::from_line(""), None);
+    }
+
+    #[test]
+    fn pinned_computers_are_told_from_other_things_without_a_path() {
+        let network = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
+        for name in ["\\\\NAS".to_owned(), format!("{network}\\\\\\NAS")] {
+            assert_eq!(server_from_shell(&name), Some("\\\\NAS"), "{name}");
+        }
+        for name in [
+            network.to_owned(),
+            format!("{network}\\\\\\NAS\\Films"),
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\\\\?\\usb#phone".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(server_from_shell(&name), None, "{name}");
+        }
     }
 
     #[test]

@@ -128,6 +128,9 @@ pub struct Request {
     pub in_pane: Option<Vec<String>>,
     /// The text to have in place of Open: Expand or Collapse, in the navigation pane.
     pub instead_of_open: Option<&'static str>,
+    /// Whether it is pinned to Quick access. For a computer in Network, Windows' own menu says that
+    /// it can be pinned even if it is, although the command then unpins it.
+    pub unpins: bool,
     /// What the app does itself.
     pub app_can: ShellCommands,
 }
@@ -215,7 +218,9 @@ fn post_made(window: usize, message: u32, path: &str) {
 const ENDED: usize = 0;
 const HAS_OPENED: usize = 1;
 const HAS_CLOSED: usize = 2;
-const FIRST_COMMAND: usize = 3;
+/// Windows does what was picked.
+const IS_RUNNING: usize = 3;
+const FIRST_COMMAND: usize = 4;
 
 /// A process that is getting a menu ready. It ends if this is dropped instead of shown.
 pub struct Prepared {
@@ -335,6 +340,7 @@ pub fn prepare(owner: HWND, request: &Request, ready: Option<Ready>) -> Option<P
         request.background,
         request.extended,
         request.in_pane.is_some(),
+        request.unpins,
         request.app_can.open,
         request.app_can.change,
         request.app_can.rename,
@@ -362,21 +368,25 @@ pub fn prepare(owner: HWND, request: &Request, ready: Option<Ready>) -> Option<P
     })
 }
 
+/// How a menu ended.
+#[derive(Default)]
+pub struct Tracked {
+    /// What the app is to do.
+    pub command: Option<ShellCommand>,
+    /// Whether Windows is doing something that was picked.
+    pub is_running: bool,
+    /// The process, if it can be used again.
+    pub ready: Option<Ready>,
+}
+
 /// Shows the menu, at a place on the screen, and waits until something is picked or it closes.
-/// Returns what the app is to do, and the process if it can be used again.
 ///
 /// A right-click elsewhere closes the menu and then does what it does without one, as with a menu of
 /// this process.
 ///
 /// `message` is posted to `owner` for this, and `made` with a pointer from `Box::into_raw` to the
 /// `PathBuf` of a new item, which can be after this has returned.
-pub fn track(
-    owner: HWND,
-    message: u32,
-    made: u32,
-    prepared: Prepared,
-    place: POINT,
-) -> (Option<ShellCommand>, Option<Ready>) {
+pub fn track(owner: HWND, message: u32, made: u32, prepared: Prepared, place: POINT) -> Tracked {
     let Prepared {
         process,
         mut input,
@@ -428,7 +438,7 @@ pub fn track(
             if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
                 // The app is closing: leave that to the main loop.
                 PostQuitMessage(msg.wParam as i32);
-                return (None, None);
+                return Tracked::default();
             }
         }
         if msg.hwnd == owner && msg.message == message {
@@ -446,13 +456,20 @@ pub fn track(
                         input,
                         output,
                     });
-                    return (None, ready);
+                    return Tracked {
+                        ready,
+                        ..Default::default()
+                    };
                 }
                 what => {
                     pass_on(elsewhere);
                     let command = what.checked_sub(FIRST_COMMAND);
                     let command = command.and_then(|index| ShellCommand::ALL.get(index).copied());
-                    return (command, None);
+                    return Tracked {
+                        command,
+                        is_running: what == IS_RUNNING,
+                        ready: None,
+                    };
                 }
             }
             continue;
@@ -478,7 +495,7 @@ pub fn track(
                 // An extension may never let it open.
                 unsafe { TerminateProcess(process.as_raw_handle(), 0) };
                 pass_on(elsewhere);
-                return (None, None);
+                return Tracked::default();
             }
             continue;
         }
@@ -591,7 +608,7 @@ fn show_menu(lines: &mut dyn Iterator<Item = String>, references: Option<*mut i3
     let app = number()? as HWND;
     let count = number()? as usize;
     let mut flag = || Some(number()? != 0);
-    let (background, extended, in_pane) = (flag()?, flag()?, flag()?);
+    let (background, extended, in_pane, unpins) = (flag()?, flag()?, flag()?, flag()?);
     let app_can = ShellCommands {
         open: flag()?,
         change: flag()?,
@@ -665,6 +682,14 @@ fn show_menu(lines: &mut dyn Iterator<Item = String>, references: Option<*mut i3
         let after_open = (in_pane.then(|| order_in_cloud(&shell_menu, menu))).flatten();
         if app_can.open && (paths[0].is_dir() || fs_model::is_server(&paths[0])) {
             add_new_window(&shell_menu, menu, !instead_of_open.is_empty(), after_open);
+        }
+        if unpins && let Some((place, _)) = verbs(&shell_menu, menu).find(|(_, v)| v == "pintohome")
+        {
+            let mut info: MENUITEMINFOW = std::mem::zeroed();
+            info.cbSize = size_of::<MENUITEMINFOW>() as u32;
+            info.fMask = MIIM_STRING;
+            info.dwTypeData = w!("Unpin from &Quick access").cast_mut();
+            SetMenuItemInfoW(menu, place, 1, &info);
         }
         if background && app_can.paste {
             add_paste(menu, app_can.paste_shortcut);
@@ -749,7 +774,11 @@ fn show_menu(lines: &mut dyn Iterator<Item = String>, references: Option<*mut i3
         };
         let for_app = for_app
             .and_then(|command| ShellCommand::ALL.iter().position(|&known| known == command));
-        let what = for_app.map_or(ENDED, |index| FIRST_COMMAND + index);
+        let what = match for_app {
+            Some(index) => FIRST_COMMAND + index,
+            None if command.is_some() => IS_RUNNING,
+            None => ENDED,
+        };
         tell(PICKED, &what.to_string());
         let command = command.filter(|_| for_app.is_none())?;
 
