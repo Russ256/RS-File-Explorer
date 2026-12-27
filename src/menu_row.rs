@@ -509,6 +509,26 @@ fn is_menu(window: HWND) -> bool {
     name[..length.max(0) as usize] == *"#32768".encode_utf16().collect::<Vec<_>>()
 }
 
+/// Sent to a menu's window to have an item drawn, whenever it has to be: when the menu shows, or
+/// fades in, and when the item is selected or not any more. Windows' headers don't have it, or
+/// `DrawItem`. High contrast themes do without.
+const WM_UAHDRAWMENUITEM: u32 = 0x92;
+
+/// The start of what comes with that.
+#[repr(C)]
+struct DrawItem {
+    item: DRAWITEMSTRUCT,
+    menu: DrawMenu,
+    position: i32,
+}
+
+#[repr(C)]
+struct DrawMenu {
+    menu: HMENU,
+    dc: HDC,
+    flags: u32,
+}
+
 /// The menu's window, which draws the buttons over the row's item.
 unsafe extern "system" fn menu_proc(
     window: HWND,
@@ -520,6 +540,18 @@ unsafe extern "system" fn menu_proc(
 ) -> LRESULT {
     let result = unsafe { DefSubclassProc(window, msg, wparam, lparam) };
     match msg {
+        WM_UAHDRAWMENUITEM => {
+            let draw = unsafe { &*(lparam as *const DrawItem) };
+            if let Some(row) = row()
+                && draw.menu.menu == row.menu
+                && draw.position == 0
+            {
+                if draw.item.itemState & (ODS_SELECTED | ODS_HOTLIGHT) == 0 {
+                    row.selected.set(false);
+                }
+                row.paint_on(window, draw.item.hDC, draw.item.rcItem);
+            }
+        }
         WM_PAINT | WM_PRINTCLIENT => {
             if let Some(row) = row().filter(|row| row.window.get() == window) {
                 match msg {
