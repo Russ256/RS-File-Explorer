@@ -139,7 +139,7 @@ Send-Keys '{DELETE}'
 Check 'a folder under a cloud is deleted' { -not (Test-Path "$cloud\Papers\Renamed") -and -not (Find-InTree 'Renamed') }
 Check 'its parent is shown then' { Find-Item 'paper.txt' }
 Click-InTree 'Pretend Cloud' -Right
-Check 'a cloud itself can be opened but not deleted' { (Find-MenuItem 'Open') -and -not (Find-MenuItem 'Delete') }
+Check 'a cloud itself can be opened but not deleted' { (Find-MenuItem 'Open') -and -not (Get-MenuButtons) }
 Check-MenuIcons 'a cloud'
 Send-Keys '{ESC}'
 

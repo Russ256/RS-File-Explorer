@@ -148,8 +148,7 @@ foreach ($name in 'one.txt', 'picture.png', 'tool.exe', 'Alpha') {
     if ($name -eq 'one.txt') {
         Check 'the menu shows the shortcuts' {
             $wanted = @{
-                'Open' = 'Enter'; 'Copy as path' = 'Ctrl+Shift+C'; 'Delete' = 'Del'
-                'Rename' = 'F2'; 'Properties' = 'Alt+Enter'
+                'Open' = 'Enter'; 'Copy as path' = 'Ctrl+Shift+C'; 'Properties' = 'Alt+Enter'
             }
             -not ($wanted.Keys | Where-Object { (Find-MenuItem $_).Shortcut -ne $wanted[$_] })
         }
@@ -160,6 +159,61 @@ $x, $y = [Native]::EmptySpace($app.MainWindowHandle)
 Click-At $x $y -Right
 Check-MenuIcons 'empty space'
 Send-Keys '{ESC}'
+
+# The buttons at the top of the right-click menu.
+[System.Windows.Forms.Clipboard]::Clear()
+Click-Item 'Alpha' -Right
+Check 'the menu starts with buttons' { ((Get-MenuButtons).Name -join ' ') -eq 'Cut Copy Rename Delete' }
+Check 'they are drawn' { Test-MenuButtons }
+$last = (Get-MenuButtons)[-1]
+Click-At ($last.RowRight - 3) ($last.Top + $last.Height / 2)
+Check 'a click beside them leaves the menu open' { Get-MenuButtons }
+Send-Keys '{ESC}'
+Click-Item 'one.txt' -Right
+Click-MenuButton 'Copy'
+Check 'the Copy button copies' { [System.Windows.Forms.Clipboard]::GetFileDropList() -contains "$folder\one.txt" }
+Click-Item 'Alpha' -Right
+Check 'there is a Paste button when there is something to paste' {
+    ((Get-MenuButtons).Name -join ' ') -eq 'Cut Copy Paste Rename Delete'
+}
+$paste = Get-MenuButtons | Where-Object Name -eq 'Paste'
+[Native]::SetCursorPos($paste.Left + 28, $paste.Top + 20) | Out-Null
+[Native]::mouse_event(1, 1, 0, 0, [UIntPtr]::Zero)
+Wait-Quiet 250
+Save-Screen '15-button-pointed-at'
+Click-MenuButton 'Paste'
+Check 'the Paste button pastes' { Test-Path "$folder\Alpha\one.txt" }
+Undo-Last
+Check 'undo the paste' { -not (Test-Path "$folder\Alpha\one.txt") }
+Click-Item 'one.txt' -Right
+Click-MenuButton 'Rename'
+Wait-Naming
+Send-Keys 'by button{ENTER}'
+Check 'the Rename button renames' { Test-Path "$folder\by button.txt" }
+Undo-Last
+Check 'undo the rename' { Find-Item 'one.txt' }
+Click-Item 'one.txt' -Right
+Send-Keys '{DOWN}{RIGHT}'
+Check 'the keyboard moves along the buttons, and screen readers are told' { Find-MenuItem 'Copy' }
+Save-Screen '15-button-by-keyboard'
+Send-Keys '{LEFT}{LEFT}{ENTER}'
+if (-not (Wait-For { -not (Test-Path "$folder\one.txt") } 3)) { Send-Keys '{ENTER}' }
+Check 'the Delete button deletes' { -not (Test-Path "$folder\one.txt") }
+Undo-Last
+Check 'undo the delete' { Find-Item 'one.txt' }
+[System.Windows.Forms.Clipboard]::Clear()
+Click-Item 'one.txt' -Right
+Send-Keys 'c'
+Check 'a letter picks a button' { [System.Windows.Forms.Clipboard]::GetFileDropList() -contains "$folder\one.txt" }
+[System.Windows.Forms.Clipboard]::Clear()
+# As on most computers, where menus fade in.
+$effects = [Native]::Effects($true)
+Click-Item 'one.txt' -Right
+Start-Sleep -Milliseconds 500
+Check 'the buttons are drawn on a menu that fades in' { Test-MenuButtons }
+Save-Screen '15-buttons-after-fade'
+Send-Keys '{ESC}'
+[Native]::Effects($effects) | Out-Null
 Send-Keys '%{UP}'
 Send-Keys '%{UP}'
 Check 'up to This PC' { $app.Refresh(); $app.MainWindowTitle -like 'This PC*' }

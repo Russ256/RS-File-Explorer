@@ -50,7 +50,7 @@ Check 'Linux is in the tree' { Find-InTree 'Linux' }
 Save-Screen '20-linux'
 Click-Item 'Pretend-1.0' -Right
 Check 'a distribution can be opened but not deleted' {
-    (Find-MenuItem 'Open') -and -not (Find-MenuItem 'Delete')
+    (Find-MenuItem 'Open') -and -not (Get-MenuButtons)
 }
 Check-MenuIcons 'a Linux distribution'
 Send-Keys '{ESC}'

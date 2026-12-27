@@ -823,12 +823,58 @@ function Click-Menu([string] $name) {
     Click-At ($item.Left + $item.Width / 2) ($item.Top + $item.Height / 2)
 }
 
+# The buttons above the items of the right-click menu that is open. They are one item to Windows,
+# whose name starts with a no-break space and has all of theirs.
+function Get-MenuButtons {
+    $row = [Native]::MenuItems() | Where-Object { $_.Name[0] -eq [char] 0xA0 } | Select-Object -First 1
+    if (-not $row) { return }
+    $labels = $row.Name.Trim() -split ', '
+    $width = [Math]::Min(56, [Math]::Floor($row.Width / $labels.Count))
+    foreach ($i in 0..($labels.Count - 1)) {
+        [pscustomobject] @{
+            Name = $labels[$i]; Left = $row.Left + $i * $width; Top = $row.Top
+            Width = $width; Height = $row.Height; RowRight = $row.Left + $row.Width
+        }
+    }
+}
+
+function Click-MenuButton([string] $name) {
+    if (-not (Wait-For { (Get-MenuButtons).Name -contains $name } 4)) {
+        Save-Screen 'missing-menu-button'
+        throw "No $name button on the menu, only: $((Get-MenuButtons).Name -join ', ')"
+    }
+    $button = Get-MenuButtons | Where-Object Name -eq $name
+    Click-At ($button.Left + $button.Width / 2) ($button.Top + $button.Height / 2)
+}
+
+# Whether every button of the open menu is drawn: there is something dark in the middle of it.
+function Test-MenuButtons {
+    $buttons = @(Get-MenuButtons)
+    foreach ($button in $buttons) {
+        $picture = New-Object System.Drawing.Bitmap 20, $button.Height
+        $canvas = [System.Drawing.Graphics]::FromImage($picture)
+        $canvas.CopyFromScreen($button.Left + $button.Width / 2 - 10, $button.Top, 0, 0, $picture.Size)
+        # The icon is in the upper half and the label in the lower.
+        foreach ($half in 0, 1) {
+            $dark = $false
+            foreach ($y in 0..($button.Height / 2 - 1)) {
+                foreach ($x in 0..19) {
+                    if ($picture.GetPixel($x, $y + $half * [Math]::Floor($button.Height / 2)).GetBrightness() -lt 0.6) { $dark = $true }
+                }
+            }
+            if (-not $dark) { return $false }
+        }
+    }
+    $buttons.Count -gt 0
+}
+
 # Checks that the items of the open menu and submenu are as tall as those of all the others,
 # and takes a picture.
 $script:itemHeight = 0
 function Check-MenuSpacing([string] $what) {
     Check "the items are spaced alike on the menu of $what" {
-        $heights = @([Native]::MenuItems().Height | Sort-Object -Unique)
+        # But not the row of buttons.
+        $heights = @(([Native]::MenuItems() | Where-Object { $_.Name[0] -ne [char] 0xA0 }).Height | Sort-Object -Unique)
         if ($heights.Count -gt 0 -and -not $script:itemHeight) { $script:itemHeight = $heights[0] }
         $heights.Count -eq 1 -and $heights[0] -eq $script:itemHeight
     }
