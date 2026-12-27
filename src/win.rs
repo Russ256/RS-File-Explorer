@@ -8373,8 +8373,8 @@ impl App {
             && let Some(prepared) = self.prepare_more_options(target, false)
         {
             let known = self.drive_commands.borrow().get(drive).cloned();
-            // Only the first menu of each drive has to wait for them.
-            let longest = Duration::from_millis(if known.is_some() { 0 } else { 1500 });
+            // Only the first menu of each drive has to wait for them, usually for half a second.
+            let longest = Duration::from_millis(if known.is_some() { 0 } else { 4000 });
             let (prepared, found) = {
                 let _busy = BusyCursor::new();
                 prepared.drive_commands(longest)

@@ -25,9 +25,11 @@ try {
 
     # The first menu, in the tree.
     Click-InTree 'RSFETEST (T:)' -Right
+    $time = [Diagnostics.Stopwatch]::StartNew()
+    Wait-For { Get-Names } | Out-Null
+    Write-Host "      the first menu of the drive after $($time.ElapsedMilliseconds) ms: $((Get-Names) -join ', ')"
     Check 'a drive has Format and Eject on its menu, in Explorer''s order' {
         $names = Get-Names | Where-Object { $_ -notlike '*BitLocker*' }
-        Write-Host "      $($names -join ', ')"
         ($names -join ', ') -like ('Expand, Open in new window, Format..., Eject, Pin to Quick access, ' +
             'New, Copy as path, Properties, *Open in Terminal*, Show more options')
     }
@@ -38,11 +40,13 @@ try {
     }
     Check-MenuIcons 'a drive in the tree'
     Click-Menu 'Expand'
-    Check 'Expand opens its branch' { Find-InTree 'Inside' }
+    Check 'Expand opens its branch' {
+        [Native]::IsOpen($app.MainWindowHandle, 'RSFETEST (T:)') -and (Find-InTree 'Inside')
+    }
     Check 'and does not go there' { $app.Refresh(); $app.MainWindowTitle -notlike '*T:*' }
     Click-InTree 'RSFETEST (T:)' -Right
     Click-Menu 'Collapse'
-    Check 'Collapse closes it' { -not (Find-InTree 'Inside') }
+    Check 'Collapse closes it' { -not [Native]::IsOpen($app.MainWindowHandle, 'RSFETEST (T:)') }
 
     # All the options.
     Click-InTree 'RSFETEST (T:)' -Right

@@ -760,7 +760,7 @@ pub fn rename_drive(owner: HWND, root: &str, name: &str) -> bool {
                 PCWSTR,
                 u32,
                 *mut *mut ITEMIDLIST,
-            ) -> HRESULT = method(folder.0, 13);
+            ) -> HRESULT = method(folder.0, 12);
             let (item, name) = (ILFindLastID(pidl), wide(name));
             let how = SHGDN_INFOLDER | SHGDN_FOREDITING;
             set_name(folder.0, owner, item, name.as_ptr(), how, null_mut()) >= 0

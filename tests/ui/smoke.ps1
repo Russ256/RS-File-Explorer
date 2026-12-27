@@ -586,6 +586,14 @@ public static class Native {
         ShowRow(tree, Accessible(tree), SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
     }
 
+    // Whether the branch of an item in the navigation pane is open.
+    public static bool IsOpen(IntPtr main, string name) {
+        IntPtr tree = FindWindowExW(main, IntPtr.Zero, "SysTreeView32", null);
+        IntPtr item = FindRow(tree, Accessible(tree), SendMessageW(tree, 0x110A, IntPtr.Zero, IntPtr.Zero), name);
+        // TVM_GETITEMSTATE, TVIS_EXPANDED
+        return item != IntPtr.Zero && ((int)SendMessageW(tree, 0x1127, item, (IntPtr)0x20) & 0x20) != 0;
+    }
+
     // The same for the list in the Options dialog.
     public static void ShowOption(string name) {
         IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", "Folder Options");
@@ -597,17 +605,20 @@ public static class Native {
         }
     }
 
-    static bool ShowRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
+    static void ShowRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
+        item = FindRow(tree, all, item, name);
+        if (item != IntPtr.Zero) SendMessageW(tree, 0x1114, IntPtr.Zero, item);
+    }
+
+    static IntPtr FindRow(IntPtr tree, IAccessible all, IntPtr item, string name) {
         for (; item != IntPtr.Zero; item = SendMessageW(tree, 0x110A, (IntPtr)1, item)) {
             List<Part> row = new List<Part>();
             AddPart(all, (int)SendMessageW(tree, 0x112B, item, IntPtr.Zero), row);
-            if (row.Count > 0 && string.Equals(row[0].Name, name, StringComparison.OrdinalIgnoreCase)) {
-                SendMessageW(tree, 0x1114, IntPtr.Zero, item);
-                return true;
-            }
-            if (ShowRow(tree, all, SendMessageW(tree, 0x110A, (IntPtr)4, item), name)) return true;
+            if (row.Count > 0 && string.Equals(row[0].Name, name, StringComparison.OrdinalIgnoreCase)) return item;
+            IntPtr inside = FindRow(tree, all, SendMessageW(tree, 0x110A, (IntPtr)4, item), name);
+            if (inside != IntPtr.Zero) return inside;
         }
-        return false;
+        return IntPtr.Zero;
     }
 
     // A place near the bottom right of the list, where a short folder has nothing.
