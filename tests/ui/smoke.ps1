@@ -906,6 +906,20 @@ function Click-Menu([string] $name) {
     Click-At ($item.Left + $item.Width / 2) ($item.Top + $item.Height / 2)
 }
 
+# Whether what is on the clipboard was cut, not copied.
+function Test-Cut {
+    $effect = [System.Windows.Forms.Clipboard]::GetData('Preferred DropEffect')
+    $effect -and $effect.ReadByte() -eq 2
+}
+
+# Waits until something that was told to be deleted is gone, and says yes if Windows asks first.
+function Confirm-Delete([scriptblock] $gone, [string] $shot) {
+    if (-not (Wait-For $gone 3)) {
+        Save-Screen $shot
+        Send-Keys '{ENTER}'
+    }
+}
+
 # The buttons on the right-click menu that is open. They are one item to Windows,
 # whose name starts with a no-break space and has all of theirs.
 function Get-MenuButtons {

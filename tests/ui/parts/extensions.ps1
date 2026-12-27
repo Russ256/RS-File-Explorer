@@ -137,6 +137,41 @@ try {
     Focus-App
     Click-Item 'one.txt'
     Check 'and the app can be used after it' { Find-Item 'one.txt' }
+
+    # A Quick access link, whose folder the app itself doesn't cut, copy or delete.
+    $linked = "$folder\Linked"
+    New-Item -ItemType Directory $linked | Out-Null
+    Click-Item 'Linked' -Right
+    Click-Menu 'Pin to Quick access'
+    Check 'the folder has a link' {
+        $names = @([Native]::TreeRows($app.MainWindowHandle).Name)
+        $place = [array]::IndexOf($names, 'Linked')
+        $place -ge 0 -and $place -lt [array]::IndexOf($names, 'This PC')
+    }
+    foreach ($what in 'Copy', 'Cut') {
+        [System.Windows.Forms.Clipboard]::Clear()
+        Click-InTree 'Linked' -Right
+        Click-Menu 'Show more options'
+        Click-Menu $what
+        Check "$what there is of the folder of a link" {
+            [System.Windows.Forms.Clipboard]::GetFileDropList() -contains $linked -and
+                (Test-Cut) -eq ($what -eq 'Cut')
+        }
+    }
+    [System.Windows.Forms.Clipboard]::Clear()
+    Click-InTree 'Linked' -Right
+    Click-Menu 'Show more options'
+    Click-Menu 'Delete'
+    Confirm-Delete { -not (Test-Path $linked) } '17-delete-link-question'
+    Check 'Delete there deletes the folder of a link' { -not (Test-Path $linked) }
+    Focus-App
+    # The link can only be taken away while there is a folder.
+    New-Item -ItemType Directory -Force $linked | Out-Null
+    Click-Item 'Linked' -Right
+    if (Find-MenuItem 'Unpin from Quick access') { Click-Menu 'Unpin from Quick access' } else { Send-Keys '{ESC}' }
+    Remove-Item $linked
+    Check 'the folder with a link is gone' { -not (Find-Item 'Linked') }
+
     if (-not (Wait-For { (Get-Started) -eq 0 } 25)) { Write-Host "      $(Get-Started) left" }
     Check 'the processes that showed the menus have ended' { (Get-Started) -eq 0 }
 } finally {

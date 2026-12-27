@@ -311,6 +311,26 @@ Check 'Open file location goes to the ZIP file' {
 }
 Send-Keys '%{LEFT}'
 Check 'Back searches again' { Find-Item 'zebraword packed.txt' }
+# What the app leaves to Windows on the menu with all the options.
+Click-Item 'zebraword packed.txt' -Right
+Click-Menu 'Show more options'
+Click-Menu 'Cut'
+Check 'Cut there cuts a file in a ZIP file' {
+    [System.Windows.Forms.Clipboard]::ContainsData('Shell IDList Array') -and (Test-Cut)
+}
+[System.Windows.Forms.Clipboard]::Clear()
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$inZip = {
+    $zip = [System.IO.Compression.ZipFile]::OpenRead("$folder\pack.zip")
+    try { $zip.Entries.Name -contains 'zebraword packed.txt' } finally { $zip.Dispose() }
+}
+Check 'the file is in the ZIP file' $inZip
+Click-Item 'zebraword packed.txt' -Right
+Click-Menu 'Show more options'
+Click-Menu 'Delete'
+Confirm-Delete { -not (& $inZip) } '13-delete-in-zip-question'
+Check 'and Delete there deletes it' { -not (& $inZip) }
+Focus-App
 Open-Options 'Search'
 Check 'the Search tab remembers it' { (Get-Boxes) -eq '0 1 1 0' }
 Click-OptionButton $boxes.Archives
