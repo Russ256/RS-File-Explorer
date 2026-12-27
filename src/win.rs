@@ -5601,15 +5601,81 @@ impl App {
                 }
     }
 
-    /// The menu on the column headings: ticks the columns shown, and shows or hides the one
-    /// picked. Name can't be hidden, as in Explorer.
+    /// The column whose heading is at a point on the screen, if one is.
+    fn column_at(&self, x: i32, y: i32) -> Option<Column> {
+        let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
+        let mut hit: HDHITTESTINFO = unsafe { std::mem::zeroed() };
+        hit.pt = POINT { x, y };
+        unsafe { ScreenToClient(header, &mut hit.pt) };
+        send(header, HDM_HITTEST, 0, &mut hit as *mut _ as isize);
+        self.columns().at(hit.iItem)
+    }
+
+    /// Makes a column wide enough for its heading and for the text in it. The list only looks
+    /// at the rows in sight, as it does when the edge of a heading is double-clicked. The new
+    /// width is then saved like one that was dragged (`TIMER_COLUMNS_RESIZED`).
+    fn fit_column(&self, column: Column) {
+        let Some(index) = self.columns().by_index().position(|c| c == column) else {
+            return;
+        };
+        let heading = self.heading_width(index);
+        // The text of Status is only for screen readers. Its icons are narrower than its heading.
+        if column != Column::Status {
+            send(
+                self.list,
+                LVM_SETCOLUMNWIDTH,
+                index,
+                LVSCW_AUTOSIZE as isize,
+            );
+            if send(self.list, LVM_GETCOLUMNWIDTH, index, 0) as i32 >= heading {
+                return;
+            }
+        }
+        send(self.list, LVM_SETCOLUMNWIDTH, index, heading as isize);
+    }
+
+    /// How wide a column must be to show its whole heading, also while the arrow that opens its
+    /// filter is there.
+    fn heading_width(&self, index: usize) -> i32 {
+        let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
+        let mut text = [0u16; 64];
+        let mut item: HDITEMW = unsafe { std::mem::zeroed() };
+        item.mask = HDI_TEXT | HDI_FORMAT;
+        item.pszText = text.as_mut_ptr();
+        item.cchTextMax = text.len() as i32;
+        send(header, HDM_GETITEMW, index, &mut item as *mut _ as isize);
+        let mut arrow: RECT = unsafe { std::mem::zeroed() };
+        if item.fmt & HDF_SPLITBUTTON != 0 {
+            send(
+                header,
+                HDM_GETITEMDROPDOWNRECT,
+                index,
+                &mut arrow as *mut _ as isize,
+            );
+        }
+        let font = send(header, WM_GETFONT, 0, 0) as HFONT;
+        text_width(font, text.as_ptr()) + 2 * self.px(ITEM_PAD) + arrow.right - arrow.left
+    }
+
+    /// The menu on the column headings: sizes the column that was clicked, if one was, or all of
+    /// them to fit, and ticks the columns shown, and shows or hides the one picked. Name can't be
+    /// hidden, as in Explorer.
     fn columns_menu(&self, x: i32, y: i32) {
+        // These come after the numbers of the columns.
+        const FIT: usize = 100;
+        const FIT_ALL: usize = 101;
         if self.at_home() {
             return;
         }
         let columns = self.columns();
+        let clicked = self.column_at(x, y);
         let picked = unsafe {
             let menu = CreatePopupMenu();
+            if clicked.is_some() {
+                AppendMenuW(menu, MF_STRING, FIT, w!("&Size Column to Fit"));
+            }
+            AppendMenuW(menu, MF_STRING, FIT_ALL, w!("Size &All Columns to Fit"));
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
             // Without Folder path, which isn't a choice.
             for (i, &column) in Column::choices(false).iter().enumerate() {
                 let mut flags = MF_STRING;
@@ -5631,15 +5697,20 @@ impl App {
                 null(),
             );
             DestroyMenu(menu);
-            command
+            command as usize
         };
-        if picked > 0
-            && let Some(&column) = Column::ALL.get(picked as usize - 1)
-        {
-            self.change_options(Options {
-                columns: columns.toggled(column),
-                ..self.options.get()
-            });
+        match picked {
+            0 => {}
+            FIT => clicked.into_iter().for_each(|c| self.fit_column(c)),
+            FIT_ALL => columns.by_index().for_each(|c| self.fit_column(c)),
+            _ => {
+                if let Some(&column) = Column::ALL.get(picked - 1) {
+                    self.change_options(Options {
+                        columns: columns.toggled(column),
+                        ..self.options.get()
+                    });
+                }
+            }
         }
     }
 
