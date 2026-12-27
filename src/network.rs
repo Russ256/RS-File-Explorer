@@ -72,6 +72,8 @@ pub struct News {
     pub found: Vec<Neighbour>,
     /// Whether that is all.
     pub done: bool,
+    /// Whether the process also got to its end, so that what it didn't find isn't there.
+    pub complete: bool,
 }
 
 /// A process that is looking. Dropping it stops it.
@@ -96,7 +98,6 @@ impl Looking {
         };
         let for_thread = news.clone();
         std::thread::spawn(move || {
-            let _process = process;
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 // Nobody is waiting for it any more.
                 if Arc::strong_count(&for_thread) == 1 {
@@ -111,7 +112,15 @@ impl Looking {
                 drop(news);
                 tell();
             }
-            lock(&for_thread).done = true;
+            let mut result = 1;
+            unsafe {
+                WaitForSingleObject(process.as_raw_handle(), INFINITE);
+                GetExitCodeProcess(process.as_raw_handle(), &mut result);
+            }
+            let mut news = lock(&for_thread);
+            news.done = true;
+            news.complete = result == 0;
+            drop(news);
             tell();
         });
         Looking {

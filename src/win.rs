@@ -2638,8 +2638,10 @@ impl App {
         if news.done {
             self.looking.take();
             let seen = self.neighbours_seen.take();
-            let mut neighbours = self.neighbours.borrow_mut();
-            neighbours.retain(|neighbour| seen.contains(&neighbour.path));
+            if news.complete {
+                let mut neighbours = self.neighbours.borrow_mut();
+                neighbours.retain(|neighbour| seen.contains(&neighbour.path));
+            }
         }
         let done = news.done;
         self.set_neighbour_details();

@@ -74,6 +74,14 @@ try {
     }
     Check 'and the bar goes' { -not (Get-Notice) }
 
+    # What the process that turns them on ends with if Windows refuses: E_ACCESSDENIED.
+    [Native]::PostMessageW($app.MainWindowHandle, 0x8019 <# WM_SHARING_CHANGED #>, [IntPtr] 0x80070005L, 0) | Out-Null
+    Check 'why they could not be turned on is said' {
+        [Native]::MessageText('RS File Explorer') -like "*couldn't be turned on*Access is denied*"
+    }
+    Save-Screen '32-network-refused'
+    Send-Keys '{ENTER}'
+
     # This computer, which shows itself while these run.
     foreach ($name in $discovery) {
         Set-Service $name -StartupType Manual
@@ -86,6 +94,24 @@ try {
         Send-Keys '{RIGHT}'
         Check 'and has it in the navigation pane' { Find-InTree $computer }
         Save-Screen '32-network-on'
+        # The process that looks is stopped as if it had crashed.
+        $stopped = $false
+        $until = (Get-Date).AddSeconds(40)
+        while (-not $stopped -and (Get-Date) -lt $until) {
+            $looking = Get-Process $app.ProcessName | Where-Object Id -ne $app.Id | Select-Object -First 1
+            # It may just have ended by itself.
+            try {
+                $looking.Handle | Out-Null
+                $looking.Kill()
+                $stopped = $looking.WaitForExit(5000) -and $looking.ExitCode -ne 0
+            } catch { }
+        }
+        Check 'looking can be cut short' { $stopped }
+        # It would be gone a moment later, until the next time that it is looked for.
+        $lost = $false
+        $until = (Get-Date).AddSeconds(3)
+        while (-not $lost -and (Get-Date) -lt $until) { $lost = -not (Find-Item $computer) }
+        Check 'and the computer stays' { -not $lost -and (Find-InTree $computer) }
         Send-Keys '^+6'
         Wait-Quiet 250
         Save-Screen '32-network-details'
