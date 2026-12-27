@@ -46,7 +46,8 @@ unsafe fn make_for(
         let mut name = [0u16; MAX_PATH as usize];
         let mut is_copy: BOOL = 0;
         let place = wide_path(folder);
-        let how = SHGNLI_PIDL as u32;
+        // The second adds " - Shortcut", in the language of Windows.
+        let how = (SHGNLI_PIDL | SHGNLI_PREFIXNAME) as u32;
         let named = SHGetNewLinkInfoW(
             item.cast(),
             place.as_ptr(),

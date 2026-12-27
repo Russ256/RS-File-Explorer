@@ -14,6 +14,7 @@ Check 'Create shortcut makes one beside the file' {
 Check 'which starts in the folder of the file' {
     (New-Object -ComObject WScript.Shell).CreateShortcut($link).WorkingDirectory -eq $folder
 }
+Check 'and the file stays selected' { [Native]::Status($app.MainWindowHandle) -match '1 item selected' }
 Click-Item 'one.txt' -Right
 Click-Menu 'Show more options'
 Click-Menu 'Create shortcut'

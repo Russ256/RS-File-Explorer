@@ -8606,12 +8606,8 @@ impl App {
             }
         }
         // Those that were made have to show behind the question.
-        let parents = |paths: &[PathBuf]| {
-            let folders = paths.iter().filter_map(|path| path.parent());
-            folders.map(Path::to_path_buf).collect::<Vec<_>>()
-        };
         if !made.is_empty() {
-            self.folders_changed(parents(&made), &[]);
+            self.show_shortcuts(&made);
         }
         let ask = |text, how| unsafe {
             MessageBoxW(self.main, text, w!("Shortcut"), how | MB_ICONWARNING)
@@ -8629,7 +8625,7 @@ impl App {
                 ask(w!("The shortcut couldn't be created."), MB_OK);
             }
             if !on_desktop.is_empty() {
-                self.folders_changed(parents(&on_desktop), &[]);
+                self.show_shortcuts(&on_desktop);
                 made.extend(on_desktop);
             }
         }
@@ -8638,6 +8634,25 @@ impl App {
                 paths: made,
                 deleted: 0,
             });
+        }
+    }
+
+    /// Updates the panes after shortcuts were made. As in Explorer, what is selected stays so.
+    fn show_shortcuts(&self, made: &[PathBuf]) {
+        let folders = made.iter().filter_map(|path| path.parent());
+        let mut folders: Vec<PathBuf> = folders.map(Path::to_path_buf).collect();
+        folders.dedup();
+        folders.iter().for_each(|folder| notify_changed(folder));
+        let current = self.current.borrow().clone();
+        if self.at_home() {
+            self.refresh();
+        } else if self.searching() {
+            self.refresh_results(&folders);
+        } else if folders.iter().any(|f| recycle::same_path(f, &current))
+            && let Ok(entries) = self.read_folder(&current, false)
+        {
+            self.sync_branch(&current, &entries);
+            self.replace_entries(self.prepare_entries(entries));
         }
     }
 
