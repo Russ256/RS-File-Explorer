@@ -563,6 +563,7 @@ fn show() -> Option<()> {
         if let Some((folder_menu, items)) = &of_folder {
             add_folder_items(&shell_menu, menu, folder_menu, *items);
         }
+        remove_spare_lines(menu);
         let with_new = match &of_folder {
             Some((folder_menu, _)) => Some(folder_menu),
             None => background.then_some(&shell_menu),
@@ -899,6 +900,21 @@ unsafe fn item_info(menu: HMENU, place: u32, text: &mut [u16; 256]) -> Option<ME
     }
 }
 
+/// Takes out the lines that have nothing between them any more, after items were moved or removed.
+unsafe fn remove_spare_lines(menu: HMENU) {
+    unsafe {
+        let is_line = |place: i32| {
+            let state = GetMenuState(menu, place as u32, MF_BYPOSITION);
+            state != u32::MAX && state & (MF_SEPARATOR | MF_POPUP) == MF_SEPARATOR
+        };
+        for place in (1..GetMenuItemCount(menu)).rev() {
+            if is_line(place) && is_line(place - 1) {
+                DeleteMenu(menu, place as u32, MF_BYPOSITION);
+            }
+        }
+    }
+}
+
 /// Puts the items of a cloud's menu in the order that Explorer's navigation pane has
 /// (`fs_model::order_in_cloud`). Returns how many come after Open now, if it is one.
 unsafe fn order_in_cloud(shell_menu: &Com, menu: HMENU) -> Option<u32> {
@@ -924,14 +940,6 @@ unsafe fn order_in_cloud(shell_menu: &Com, menu: HMENU) -> Option<u32> {
                 RemoveMenu(menu, place as u32, MF_BYPOSITION);
                 InsertMenuItemW(menu, 1 + count as u32, 1, &info);
             }
-        }
-        // If that was the whole group, the line above it, which has moved down, is one too many.
-        if let (Some(&first), Some(&last)) = (moved.first(), moved.last())
-            && last + 1 - first == moved.len()
-            && items[first - 1].is_line
-            && (items.get(last + 1)).is_none_or(|item| item.is_line)
-        {
-            DeleteMenu(menu, last as u32, MF_BYPOSITION);
         }
         Some(moved.len() as u32)
     }

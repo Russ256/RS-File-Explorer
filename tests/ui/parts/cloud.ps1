@@ -192,6 +192,16 @@ foreach ($name in 'Pretend Cloud', 'Papers') {
     Write-Host "      $script:shown"
     if ($hasTerminal) { Check "with those of app packages, for $name" { Find-MenuItem 'Open in Terminal' } }
     Check "and none of them twice, for $name" { -not (Get-Names | Group-Object | Where-Object Count -gt 1) }
+    Check "and one line at a time between them, for $name" {
+        $items = @([Native]::MenuItems() | Where-Object Name)
+        $far = foreach ($i in 1..($items.Count - 1)) {
+            $above = $items[$i - 1]
+            if ($items[$i].Top - $above.Top - $above.Height -gt 0.65 * $above.Height) { $items[$i].Name }
+        }
+        $script:far = $far -join ', '
+        $items.Count -gt 5 -and -not $far
+    }
+    if ($script:far) { Write-Host "      too far down: $script:far" }
     Save-Screen "22-more-options-$($name -replace ' ', '-')"
     Send-Keys '{ESC}'
     Focus-App
