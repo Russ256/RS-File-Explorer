@@ -123,6 +123,8 @@ const TIMER_DRIVES_CHANGED: usize = 12;
 /// How long to wait first, in ms: Windows tells of it before it has the drive's name, and a disk
 /// can have several.
 const DRIVES_CHANGED_DELAY: u32 = 500;
+/// The same after a drive was renamed here.
+const DRIVE_RENAMED_DELAY: u32 = 2000;
 const TREE_STATES_EVERY: u32 = 10_000;
 /// How long to wait after a change before updating, in ms, so a burst (many files being
 /// copied in, say) is one update. Folders that are slow to read are left longer.
@@ -997,6 +999,15 @@ fn tree_has_children(tree: HWND, item: HTREEITEM) -> bool {
     tv.hItem = item;
     send(tree, TVM_GETITEMW, 0, &raw mut tv as isize);
     tv.cChildren as i32 != 0
+}
+
+fn tree_set_text(tree: HWND, item: HTREEITEM, text: &str) {
+    let mut text = wide(text);
+    let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+    tv.mask = TVIF_TEXT;
+    tv.hItem = item;
+    tv.pszText = text.as_mut_ptr();
+    send(tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
 }
 
 fn tree_set_has_children(tree: HWND, item: HTREEITEM, has: bool) {
@@ -2369,6 +2380,9 @@ impl App {
             // The names aren't in the entries.
             unsafe { InvalidateRect(self.list, null(), 1) };
         }
+        // They can have the name of a drive that was renamed.
+        self.set_crumbs();
+        self.update_title();
         self.rows_changed();
     }
 
@@ -7732,11 +7746,18 @@ impl App {
         if fs_model::is_drive_root(&root) {
             // Windows says so itself if it is too long or the like. An empty one takes the name off.
             let typed = typed.trim();
-            if typed != classic_menu::drive_name(&root)
-                && classic_menu::rename_drive(self.main, &root, typed)
-            {
-                self.sync_drives();
-                unsafe { InvalidateRect(self.list, null(), 1) };
+            let was = classic_menu::drive_name(&root);
+            if typed != was && classic_menu::rename_drive(self.main, &root, typed) {
+                // Windows may give the old name for a moment, so its own is only read a bit later.
+                let item = self.find_tree_item(path);
+                let shown = tree_item(self.tree, item).0;
+                if let Some(name) = fs_model::renamed_drive(&shown, &was, typed) {
+                    tree_set_text(self.tree, item, &name);
+                }
+                unsafe {
+                    InvalidateRect(self.list, null(), 1);
+                    SetTimer(self.main, TIMER_DRIVES_CHANGED, DRIVE_RENAMED_DELAY, None);
+                }
             }
             return;
         }
@@ -7817,16 +7838,8 @@ impl App {
     fn after_rename(&self, from: &Path, to: &Path) {
         // Rename the folder in the tree, if it's there, and keep its siblings in order.
         for item in self.find_items(from) {
-            let mut text = wide(
-                &to.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            );
-            let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
-            tv.mask = TVIF_TEXT;
-            tv.hItem = item;
-            tv.pszText = text.as_mut_ptr();
-            send(self.tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
+            let name = to.file_name().unwrap_or_default().to_string_lossy();
+            tree_set_text(self.tree, item, &name);
             // Not the clouds, or what else is beside them.
             let parent = tree_next(self.tree, TVGN_PARENT, item);
             if parent != 0 {

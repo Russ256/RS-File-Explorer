@@ -2362,6 +2362,13 @@ pub fn drive_copy_name(shown: &str) -> String {
     name.trim().to_owned()
 }
 
+/// How a drive that was renamed is shown, from how it was: "Dev (D:)" becomes "Work (D:)". None if
+/// only Windows can tell, as for a drive that has no name any more.
+pub fn renamed_drive(shown: &str, was: &str, name: &str) -> Option<String> {
+    let known = !was.is_empty() && !name.is_empty() && shown.contains(was);
+    known.then(|| shown.replacen(was, name, 1))
+}
+
 /// What the app does itself when it is picked from "Show more options", which has Windows' own
 /// commands. It does them in its own window, can undo them, and shows what was cut.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3906,6 +3913,17 @@ mod tests {
         // With a resource id.
         assert_eq!(package_family("A_1.0_x86_en_p"), Some("A_p".to_owned()));
         assert_eq!(package_family("A"), None);
+    }
+
+    #[test]
+    fn renamed_drives() {
+        let renamed = |shown, was, name| renamed_drive(shown, was, name);
+        assert_eq!(renamed("Dev (D:)", "Dev", "Work").unwrap(), "Work (D:)");
+        // With the letters first, which is a setting of Windows.
+        assert_eq!(renamed("(D:) Dev", "Dev", "Work").unwrap(), "(D:) Work");
+        assert_eq!(renamed("Local Disk (D:)", "", "Work"), None);
+        assert_eq!(renamed("Dev (D:)", "Dev", ""), None);
+        assert_eq!(renamed("Old (D:)", "Dev", "Work"), None);
     }
 
     #[test]

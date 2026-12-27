@@ -112,6 +112,8 @@ try {
     Send-Keys 'RENAMED{ENTER}'
     Check 'a drive can be renamed' { (Get-Label) -eq 'RENAMED' }
     Check 'and has its new name in the tree' { Find-InTree 'RENAMED (T:)' }
+    Start-Sleep 3 # it is read again after two
+    Check 'which stays' { Find-InTree 'RENAMED (T:)' }
     $isZulu = { $_.Name -eq 'Zulu' }
     Check 'the link shows afterwards' {
         @([Native]::TreeRows($app.MainWindowHandle) | Where-Object $isZulu).Count -eq 2
