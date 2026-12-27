@@ -256,7 +256,7 @@ Send-Keys '{ESC}'
 Click-Item 'zebraword packed.txt' -Right
 Check 'what is in a ZIP file can be opened' { Find-MenuItem 'Open' }
 Check 'but not deleted, renamed or cut' {
-    -not (Find-MenuItem 'Delete') -and -not (Find-MenuItem 'Rename') -and -not (Find-MenuItem 'Cut')
+    -not (Get-MenuButtons)
 }
 Save-Screen '13-search-in-zip-menu'
 Click-Menu 'Properties'

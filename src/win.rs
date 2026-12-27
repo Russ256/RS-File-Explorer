@@ -61,6 +61,7 @@ use crate::fs_model::{
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
 use crate::linux;
+use crate::menu_row;
 use crate::new_menu::NewMenu;
 use crate::open_with::{self, OpenWith, Opener};
 use crate::options::{
@@ -279,6 +280,8 @@ const MENU_LOCATION: i32 = 13;
 const MENU_RUN_AS_ADMIN: i32 = 14;
 const MENU_ALWAYS_KEEP: i32 = 15;
 const MENU_FREE_UP: i32 = 16;
+/// The row of buttons, which gives the command of the one picked instead.
+const MENU_ROW: i32 = 17;
 /// The space above and below the icons of menus, which sets their items apart.
 const MENU_ICON_MARGIN: f32 = 3.0;
 
@@ -8084,30 +8087,12 @@ impl App {
                 }
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
-            if self.can_delete(target) {
-                let cut = glyph(w!("\u{E8C6}"));
-                menu_icons.append(menu, MENU_CUT, w!("Cu&t\tCtrl+X"), cut, true);
-                let copy = glyph(w!("\u{E8C8}"));
-                menu_icons.append(menu, MENU_COPY, w!("&Copy\tCtrl+C"), copy, true);
-            }
             if !is_root {
                 let text = w!("Copy &as path\tCtrl+Shift+C");
                 let picture = MenuPicture::Drawn(&icons::COPY_PATH);
                 menu_icons.append(menu, MENU_COPY_PATH, text, picture, true);
             }
-            if self.paste_destination(target).is_some() {
-                let can_paste = IsClipboardFormatAvailable(CF_HDROP as u32) != 0;
-                let paste = glyph(w!("\u{E77F}"));
-                menu_icons.append(menu, MENU_PASTE, w!("&Paste\tCtrl+V"), paste, can_paste);
-            }
             if !is_root {
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            }
-            if self.can_delete(target) {
-                let delete = glyph(w!("\u{E74D}"));
-                menu_icons.append(menu, MENU_DELETE, w!("&Delete\tDel"), delete, true);
-                let rename = glyph(w!("\u{E8AC}"));
-                menu_icons.append(menu, MENU_RENAME, w!("Rena&me\tF2"), rename, true);
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
             if let Some(last) = self.history.borrow().last_done()
@@ -8129,15 +8114,18 @@ impl App {
                 let picture = glyph(w!("\u{E90F}"));
                 menu_icons.append(menu, MENU_PROPERTIES, text, picture, !is_linux);
             }
-            let command = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                self.main,
-                null(),
-            );
+            let fonts = self.fonts.get();
+            let style = menu_row::Style {
+                scale: self.scale.get(),
+                icon_font: fonts.icon,
+                icon_size: self.icon_size(),
+                item_height: self.menu_picture_height(),
+                icon_color: MenuIcons::colors().0,
+                text_font: fonts.text,
+                text_height: fonts.text_h,
+            };
+            let buttons = self.menu_buttons(target);
+            let command = menu_row::track(menu, MENU_ROW, buttons, style, pt, self.main);
             if let Some(open_with) = &open_with {
                 open_with.run(self.main, command);
             }
@@ -8192,9 +8180,40 @@ impl App {
         }
     }
 
+    /// The buttons at the top or bottom of the right-click menu, in Explorer's order. As there, Paste
+    /// is only among them when there is something to paste.
+    fn menu_buttons(&self, target: Target) -> Vec<menu_row::Button> {
+        let button = |command, glyph, label, key| menu_row::Button {
+            command,
+            glyph,
+            label,
+            key,
+        };
+        let can_paste = self.paste_destination(target).is_some()
+            && unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0;
+        let can_change = self.can_delete(target);
+        let mut buttons = Vec::new();
+        if can_change {
+            buttons.push(button(MENU_CUT, w!("\u{E8C6}"), w!("Cut"), b't'));
+            buttons.push(button(MENU_COPY, w!("\u{E8C8}"), w!("Copy"), b'c'));
+        }
+        if can_paste {
+            buttons.push(button(MENU_PASTE, w!("\u{E77F}"), w!("Paste"), b'p'));
+        }
+        if can_change {
+            buttons.push(button(MENU_RENAME, w!("\u{E8AC}"), w!("Rename"), b'm'));
+            buttons.push(button(MENU_DELETE, w!("\u{E74D}"), w!("Delete"), b'd'));
+        }
+        buttons
+    }
+
     /// Handles a message from an open menu. Open with and New, which are Windows' own, fill
     /// their submenus when they open; the items of every menu are set equally far apart.
     fn menu_message(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        let for_row = menu_row::handle(msg, wparam, lparam);
+        if for_row.is_some() || msg == WM_MENUSELECT {
+            return for_row;
+        }
         let open_with = self.open_with.borrow().clone();
         let handled = open_with
             .and_then(|menu| menu.handle(msg, wparam, lparam))
@@ -9141,7 +9160,7 @@ impl App {
                 let place = unsafe { *(lparam as *const RECT) };
                 self.rescale((wparam & 0xFFFF) as f32 / 96.0, place);
             }
-            WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR => {
+            WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR | WM_MENUSELECT => {
                 return self.menu_message(msg, wparam, lparam);
             }
             WM_ENTERMENULOOP => {
@@ -10645,7 +10664,7 @@ fn fill_with_menu(bitmap: HBITMAP, pixels: &mut [u32]) {
 
 /// Makes a bitmap of 32-bit pixels, from the top down. Returns it and its pixels, which are
 /// null if it couldn't be made.
-fn create_bitmap(width: i32, height: i32) -> (HBITMAP, *mut u32) {
+pub fn create_bitmap(width: i32, height: i32) -> (HBITMAP, *mut u32) {
     let bi = bitmap_info(width, height);
     let mut bits: *mut core::ffi::c_void = null_mut();
     let bitmap =
@@ -10709,7 +10728,7 @@ fn group_color() -> COLORREF {
 }
 
 /// How wide a text is in a font, in pixels.
-fn text_width(font: HFONT, text: PCWSTR) -> i32 {
+pub fn text_width(font: HFONT, text: PCWSTR) -> i32 {
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     unsafe {
         let dc = GetDC(null_mut());
