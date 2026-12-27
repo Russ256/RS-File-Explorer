@@ -2,11 +2,18 @@
 # The pictures it takes are kept with the run for a week.
 name: Windows UI
 
+# Every push to a pull request is tested in full. For a quicker answer about some parts, start this
+# by hand on a branch with only those.
 on:
   pull_request:
-    # This looks at the whole pull request. The "changes" job looks at what was pushed.
+    # This looks at the whole pull request. The "plan" job looks at what was pushed.
     paths-ignore: ['**.md']
   workflow_dispatch:
+    inputs:
+      parts:
+        description: Files in tests/ui/parts to run, on one machine, such as "home,search". Empty for all.
+        type: string
+        default: ''
 
 permissions:
   actions: read
@@ -17,54 +24,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Skips the Windows run if only .md files changed since the branch last passed. Comparing with
-  # that commit, not the last push, means a run that failed or was cancelled is not passed over.
-  changes:
-    if: github.event_name == 'pull_request'
+  plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      only_docs: ${{ steps.compare.outputs.only_docs }}
+      machines: ${{ steps.plan.outputs.machines }}
     steps:
-      - name: Compare with the last commit that passed
-        id: compare
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Decide what to test
+        id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PARTS: ${{ inputs.parts }}
           REPO: ${{ github.repository }}
           BRANCH: ${{ github.head_ref }}
+          BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          # If anything here fails, the answer is false and the app is tested.
-          only_docs=false
-          passed=$(gh api -X GET "repos/$REPO/actions/workflows/windows-ui.yml/runs" \
-            -f branch="$BRANCH" -f status=success -f per_page=1 \
-            --jq '.workflow_runs[0].head_sha // empty') || passed=
-          if [ -n "$passed" ]; then
-            # "ahead" rules out rewritten history. GitHub lists 300 files at most.
-            only_docs=$(gh api "repos/$REPO/compare/$passed...$HEAD" --jq '
-              .status == "identical" or (.status == "ahead" and (.files | length) < 300 and
-                ([.files[] | .filename, .previous_filename // empty] | all(endswith(".md"))))
-            ') || only_docs=false
-          fi
-          echo "only_docs=$only_docs" >> "$GITHUB_OUTPUT"
-          echo "Last passed: ${passed:-none}. Only .md files changed since: $only_docs." |
-            tee -a "$GITHUB_STEP_SUMMARY"
+        run: bash .github/windows-ui-plan.sh
 
   ui:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.only_docs != 'true' }}
-    # Each machine builds the app and runs some of the parts of the tests, chosen so that all
-    # take about as long. GitHub charges for the minutes of each, rounded up.
+    needs: plan
+    if: needs.plan.outputs.machines != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: files
-            parts: files,linux,cloud,menus,tree
-          - name: search
-            parts: search,home,drives
-          - name: settings
-            parts: extensions,taskbar,settings,clicks
+        include: ${{ fromJSON(needs.plan.outputs.machines) }}
     name: ui (${{ matrix.name }})
     runs-on: windows-2025
     timeout-minutes: 10
