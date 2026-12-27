@@ -409,6 +409,21 @@ public static class Native {
         return new int[] { rect.Left + 60, rect.Top + 12 };
     }
 
+    // The empty space after the last of the list's headings.
+    public static int[] AfterHeadings(IntPtr main) {
+        RECT rect;
+        GetWindowRect(List(main), out rect);
+        return new int[] { rect.Right - 30, rect.Top + 12 };
+    }
+
+    // How wide a column of the list is, by its index in the control.
+    public static int ColumnWidth(IntPtr main, int index) {
+        return (int)SendMessageW(List(main), 0x101D /* LVM_GETCOLUMNWIDTH */, (IntPtr)index, IntPtr.Zero);
+    }
+    public static void SetColumnWidth(IntPtr main, int index, int width) {
+        SendMessageW(List(main), 0x101E /* LVM_SETCOLUMNWIDTH */, (IntPtr)index, (IntPtr)width);
+    }
+
     // "This PC" in the address bar, for a folder on a drive, and the arrow after it.
     public static int[] ThisPC(IntPtr main) {
         int[] start = StartArrow(main);
