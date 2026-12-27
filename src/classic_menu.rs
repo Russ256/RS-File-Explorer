@@ -50,7 +50,7 @@ use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, w};
 use crate::com::{Com, create, from_wide, from_wide_ptr, get, method, wide, wide_path};
 use crate::dnd;
 use crate::extensions::IID_IEXPLORERCOMMAND;
-use crate::fs_model::{self, ShellCommand, ShellCommands};
+use crate::fs_model::{self, ClassicItem, ShellCommand, ShellCommands};
 use crate::new_menu;
 use crate::registry;
 use crate::search;
@@ -106,11 +106,11 @@ pub struct Request {
     pub background: bool,
     /// Whether to have the commands that are only there with Shift held.
     pub extended: bool,
-    /// Whether app packages have commands for them, which can turn out to be hidden.
-    pub packaged: bool,
-    /// Whether it is a drive in the navigation pane. As in Explorer, its menu there also has what
-    /// is on that of its empty space.
-    pub drive_in_pane: bool,
+    /// The classes of the commands that app packages have for them, which can turn out to be hidden.
+    pub packaged: Vec<String>,
+    /// Whether it is a folder or drive in the navigation pane, and those classes for its empty space.
+    /// As in Explorer, its menu there also has what is on that of the empty space.
+    pub in_pane: Option<Vec<String>>,
     /// The text to have in place of Open: Expand or Collapse, in the navigation pane.
     pub instead_of_open: Option<&'static str>,
     /// What the app does itself.
@@ -286,10 +286,10 @@ pub fn prepare(owner: HWND, request: &Request) -> Option<Prepared> {
     let flags = [
         request.background,
         request.extended,
-        request.packaged,
-        request.drive_in_pane,
+        request.in_pane.is_some(),
         request.app_can.open,
         request.app_can.change,
+        request.app_can.rename,
         request.app_can.copy,
         request.app_can.paste,
     ];
@@ -297,8 +297,10 @@ pub fn prepare(owner: HWND, request: &Request) -> Option<Prepared> {
     let count = request.paths.len();
     let paths = lines_of(&request.paths);
     let instead_of_open = request.instead_of_open.unwrap_or_default();
+    let classes = request.packaged.join(" ");
+    let folder_classes = (request.in_pane.as_ref()).map_or(String::new(), |found| found.join(" "));
     let text = format!(
-        "{} {count} {flags}\n{instead_of_open}\n{paths}",
+        "{} {count} {flags}\n{instead_of_open}\n{classes}\n{folder_classes}\n{paths}",
         owner as usize
     );
     // It can have ended already, which the thread that reads its output will see.
@@ -481,15 +483,20 @@ fn show() -> Option<()> {
     let app = number()? as HWND;
     let count = number()? as usize;
     let mut flag = || Some(number()? != 0);
-    let (background, extended, packaged) = (flag()?, flag()?, flag()?);
-    let drive_in_pane = flag()?;
+    let (background, extended, in_pane) = (flag()?, flag()?, flag()?);
     let app_can = ShellCommands {
         open: flag()?,
         change: flag()?,
+        rename: flag()?,
         copy: flag()?,
         paste: flag()?,
     };
     let instead_of_open = lines.next()?;
+    let mut classes = || {
+        let line = lines.next()?;
+        Some(line.split_whitespace().map(str::to_owned).collect())
+    };
+    let (packaged, folder_packaged): (Vec<String>, Vec<String>) = (classes()?, classes()?);
     let paths: Vec<PathBuf> = lines.by_ref().take(count).map(PathBuf::from).collect();
     // The thread that waits for the place reads the rest.
     drop(lines);
@@ -507,7 +514,7 @@ fn show() -> Option<()> {
         if extended {
             flags |= CMF_EXTENDEDVERBS;
         }
-        if app_can.copy {
+        if app_can.rename {
             flags |= CMF_CANRENAME;
         }
         let make = |of_folder| make_menu(window, &paths, of_folder, flags);
@@ -523,29 +530,32 @@ fn show() -> Option<()> {
             }
         }
         tell(LISTED, "");
-        let mut of_folder = drive_in_pane.then(|| make(true)).flatten();
+        let mut of_folder = in_pane.then(|| make(true)).flatten();
         let start = Instant::now();
-        while packaged
-            && start.elapsed() < LONGEST_WAIT
-            && !matches!(wanted.get(), Some(Wanted::Run(_)))
-            && !has_packaged(&shell_menu, menu)
-            && !(of_folder.as_ref())
-                .is_some_and(|(shell_menu, menu)| has_packaged(shell_menu, *menu))
-        {
+        while start.elapsed() < LONGEST_WAIT && !matches!(wanted.get(), Some(Wanted::Run(_))) {
+            let is_ready = has_packaged(&shell_menu, menu, &packaged);
+            let is_folder_ready = (of_folder.as_ref())
+                .is_none_or(|(menu, items)| has_packaged(menu, *items, &folder_packaged));
+            if is_ready && is_folder_ready {
+                break;
+            }
             wait_handling_messages(50);
             // One that has been made doesn't get them any more.
-            let Some(next) = make(background) else {
-                break;
-            };
-            DestroyMenu(menu);
-            (shell_menu, menu) = next;
-            if let Some((_, old)) = of_folder.take() {
+            if !is_ready {
+                let Some(next) = make(background) else {
+                    break;
+                };
+                DestroyMenu(menu);
+                (shell_menu, menu) = next;
+            }
+            if !is_folder_ready && let Some((_, old)) = of_folder.take() {
                 DestroyMenu(old);
                 of_folder = make(true);
             }
         }
+        let after_open = (in_pane.then(|| order_in_cloud(&shell_menu, menu))).flatten();
         if app_can.open && paths[0].is_dir() {
-            add_new_window(&shell_menu, menu, !instead_of_open.is_empty());
+            add_new_window(&shell_menu, menu, !instead_of_open.is_empty(), after_open);
         }
         if !instead_of_open.is_empty() {
             replace_open(&shell_menu, menu, &instead_of_open);
@@ -846,9 +856,12 @@ unsafe fn verbs(shell_menu: &Com, menu: HMENU) -> impl Iterator<Item = (u32, Str
     })
 }
 
-/// Whether the commands of app packages are on a menu. Their verbs are their classes.
-unsafe fn has_packaged(shell_menu: &Com, menu: HMENU) -> bool {
-    unsafe { verbs(shell_menu, menu) }.any(|(_, verb)| verb.starts_with('{'))
+/// Whether the commands of app packages are on a menu, of which those with these classes can be.
+unsafe fn has_packaged(shell_menu: &Com, menu: HMENU, expected: &[String]) -> bool {
+    let verbs: Vec<String> = unsafe { verbs(shell_menu, menu) }
+        .map(|(_, verb)| verb)
+        .collect();
+    fs_model::has_packaged(&verbs, expected)
 }
 
 /// Has Expand or Collapse in place of Open, with a line under it, as Explorer's navigation pane
@@ -868,9 +881,65 @@ unsafe fn replace_open(shell_menu: &Com, menu: HMENU, text: &str) {
     }
 }
 
-/// Adds what is on the menu of a drive's empty space to the drive's own, where Explorer's
-/// navigation pane has it: New above Properties and the rest above Copy. Create shortcut isn't
-/// there. The added items keep their numbers, which are of `folder_menu`.
+/// All there is to know about an item, to put it elsewhere. Its text is in `text`.
+unsafe fn item_info(menu: HMENU, place: u32, text: &mut [u16; 256]) -> Option<MENUITEMINFOW> {
+    unsafe {
+        let mut info: MENUITEMINFOW = std::mem::zeroed();
+        info.cbSize = size_of::<MENUITEMINFOW>() as u32;
+        info.fMask = MIIM_FTYPE
+            | MIIM_STATE
+            | MIIM_ID
+            | MIIM_SUBMENU
+            | MIIM_STRING
+            | MIIM_BITMAP
+            | MIIM_DATA;
+        info.dwTypeData = text.as_mut_ptr();
+        info.cch = text.len() as u32;
+        (GetMenuItemInfoW(menu, place, 1, &mut info) != 0).then_some(info)
+    }
+}
+
+/// Puts the items of a cloud's menu in the order that Explorer's navigation pane has
+/// (`fs_model::order_in_cloud`). Returns how many come after Open now, if it is one.
+unsafe fn order_in_cloud(shell_menu: &Com, menu: HMENU) -> Option<u32> {
+    unsafe {
+        let mut text = [0u16; 256];
+        let items: Vec<ClassicItem> = (0..GetMenuItemCount(menu).max(0) as u32)
+            .map(|place| {
+                let Some(info) = item_info(menu, place, &mut text) else {
+                    return ClassicItem::default();
+                };
+                let command = command_of(info.wID);
+                ClassicItem {
+                    verb: command.map_or(String::new(), |command| verb(shell_menu, command)),
+                    is_line: info.fType & MFT_SEPARATOR != 0,
+                    has_submenu: !info.hSubMenu.is_null(),
+                }
+            })
+            .collect();
+        let moved = fs_model::order_in_cloud(&items)?;
+        for (count, &place) in moved.iter().enumerate() {
+            if let Some(info) = item_info(menu, place as u32, &mut text) {
+                // Its submenu goes with it.
+                RemoveMenu(menu, place as u32, MF_BYPOSITION);
+                InsertMenuItemW(menu, 1 + count as u32, 1, &info);
+            }
+        }
+        // If that was the whole group, the line above it, which has moved down, is one too many.
+        if let (Some(&first), Some(&last)) = (moved.first(), moved.last())
+            && last + 1 - first == moved.len()
+            && items[first - 1].is_line
+            && (items.get(last + 1)).is_none_or(|item| item.is_line)
+        {
+            DeleteMenu(menu, last as u32, MF_BYPOSITION);
+        }
+        Some(moved.len() as u32)
+    }
+}
+
+/// Adds what is on the menu of the empty space in a folder or drive to that of its item, where
+/// Explorer's navigation pane has it: New above Properties and the rest above Copy. Create shortcut
+/// isn't there. The added items keep their numbers, which are of `folder_menu`.
 unsafe fn add_folder_items(shell_menu: &Com, menu: HMENU, folder_menu: &Com, items: HMENU) {
     unsafe {
         let place_of = |wanted: &str| {
@@ -891,22 +960,11 @@ unsafe fn add_folder_items(shell_menu: &Com, menu: HMENU, folder_menu: &Com, ite
             let mut added = false;
             for place in (0..GetMenuItemCount(items).max(0) as u32).rev() {
                 let mut text = [0u16; 256];
-                let mut info: MENUITEMINFOW = std::mem::zeroed();
-                info.cbSize = size_of::<MENUITEMINFOW>() as u32;
-                info.fMask = MIIM_FTYPE
-                    | MIIM_STATE
-                    | MIIM_ID
-                    | MIIM_SUBMENU
-                    | MIIM_STRING
-                    | MIIM_BITMAP
-                    | MIIM_DATA;
-                info.dwTypeData = text.as_mut_ptr();
-                info.cch = text.len() as u32;
-                if GetMenuItemInfoW(items, place, 1, &mut info) == 0
-                    || info.fType & MFT_SEPARATOR != 0
-                {
+                let Some(info) = item_info(items, place, &mut text)
+                    .filter(|info| info.fType & MFT_SEPARATOR == 0)
+                else {
                     continue;
-                }
+                };
                 // One with a submenu has a verb too.
                 let verb = command_of(info.wID).map(|command| verb(folder_menu, command));
                 let verb = verb.unwrap_or_default();
@@ -927,9 +985,10 @@ unsafe fn add_folder_items(shell_menu: &Com, menu: HMENU, folder_menu: &Com, ite
     }
 }
 
-/// Puts Open in new window after Open, as in Explorer, or at the end of that group. Windows leaves
+/// Puts Open in new window after Open, as in Explorer, or at the end of that group. On the menu of a
+/// cloud in the navigation pane it is after the items that `order_in_cloud` put there. Windows leaves
 /// it out elsewhere.
-unsafe fn add_new_window(shell_menu: &Com, menu: HMENU, at_end: bool) {
+unsafe fn add_new_window(shell_menu: &Com, menu: HMENU, at_end: bool, after_open: Option<u32>) {
     unsafe {
         let mut open = None;
         for (place, verb) in verbs(shell_menu, menu) {
@@ -946,8 +1005,9 @@ unsafe fn add_new_window(shell_menu: &Com, menu: HMENU, at_end: bool) {
             && found >= 0
         {
             let flags = MF_BYPOSITION | MF_STRING;
-            let mut place = open + 1;
+            let mut place = open + 1 + after_open.unwrap_or(0);
             while at_end
+                && after_open.is_none()
                 && place < GetMenuItemCount(menu) as u32
                 && GetMenuState(menu, place, MF_BYPOSITION) & (MF_SEPARATOR | MF_POPUP)
                     != MF_SEPARATOR

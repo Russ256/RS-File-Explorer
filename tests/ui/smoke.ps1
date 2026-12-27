@@ -935,6 +935,9 @@ function Find-MenuItem([string] $name) {
     [Native]::MenuItems() | Where-Object Name -eq $name | Select-Object -First 1
 }
 
+# What is on the menu, without the row of buttons, whose name starts with a no-break space.
+function Get-Names { @([Native]::MenuItems().Name | Where-Object { $_ -and $_[0] -ne [char] 0xA0 }) }
+
 # Clicks an item of an open menu, or opens its submenu.
 function Click-Menu([string] $name) {
     if (-not (Wait-For { Find-MenuItem $name } 4)) {

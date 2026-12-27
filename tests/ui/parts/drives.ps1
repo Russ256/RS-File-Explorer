@@ -9,7 +9,6 @@ function Invoke-DiskPart([string[]] $lines) {
     Remove-Item $script
 }
 function Get-Label { [System.IO.DriveInfo]::new('T').VolumeLabel }
-function Get-Names { @([Native]::MenuItems().Name | Where-Object { $_ -and $_[0] -ne [char] 0xA0 }) }
 function Find-Window([string] $like) {
     $all = [System.Windows.Automation.Condition]::TrueCondition
     [System.Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $all) |
@@ -31,7 +30,7 @@ try {
     Check 'a drive has Format and Eject on its menu, in Explorer''s order' {
         $names = Get-Names | Where-Object { $_ -notlike '*BitLocker*' }
         ($names -join ', ') -like ('Expand, Open in new window, Format..., Eject, Pin to Quick access, ' +
-            'New, Copy as path, Properties, *Open in Terminal*, Show more options')
+            'Copy as path, New, Properties, *Open in Terminal*, Show more options')
     }
     Check 'and buttons to copy and rename it, but not to cut or delete it' {
         $buttons = @((Get-MenuButtons).Name)

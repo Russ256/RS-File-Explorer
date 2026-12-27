@@ -234,6 +234,21 @@ try {
         $place = [array]::IndexOf($names, 'Linked')
         $place -ge 0 -and $place -lt [array]::IndexOf($names, 'This PC')
     }
+    Click-InTree 'Linked' -Right
+    Check 'a link can be copied and packed, and has New' {
+        $names = Get-Names
+        $names -contains 'Compress to...' -and $names -contains 'New' -and
+            (@((Get-MenuButtons).Name) -join ', ') -eq 'Copy'
+    }
+    Click-Menu 'New'
+    Click-Menu 'Folder'
+    Wait-Naming
+    Send-Keys 'In link{ENTER}'
+    Check 'New there makes a folder in the folder of the link' {
+        (Test-Path "$linked\In link") -and (Find-Item 'In link')
+    }
+    Send-Keys '%{LEFT}'
+    Check 'back from the link' { Find-Item 'one.txt' }
     # Not named $what, which Check has one of too.
     foreach ($command in 'Copy', 'Cut') {
         [System.Windows.Forms.Clipboard]::Clear()

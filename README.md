@@ -34,8 +34,9 @@ The items of the right-click menus have icons and, on their right, the keys that
 The icon of Open is that of the app that will open the file. Every menu has the same spacing.
 
 On the left, the menu starts with Expand or Collapse in place of Open for what has a branch, as a
-click opens it anyway. A drive has Windows' own commands for it, such as Turn on BitLocker, Format
-and Eject, and on the left also New. The first time you right-click a drive, they can take a moment.
+click opens it anyway, and every folder and drive on this computer also has New. OneDrive and the
+Quick access links can be copied, but not cut, renamed or deleted there. A drive has Windows' own
+commands for it, such as Turn on BitLocker, Format and Eject. The first time you right-click a drive, they can take a moment.
 
 Compress to makes a ZIP, 7z or TAR file of what is selected, beside it, which can then be named.
 Additional options opens Windows' own window for it, with more kinds. Versions of Windows whose
@@ -77,7 +78,7 @@ The window title names the folder being shown, e.g. "Documents - RS File Explore
 | Keep quick links apart from the tree | Clicking a folder's quick link also opens the tree to that folder and highlights it there. To leave the tree as it is and highlight only the link, click ⋯ on the toolbar, pick Options and untick Show a clicked link's folder in the tree too. On unless unticked, and remembered |
 | Open in a new window | Right-click a folder or drive (in the tree or the list) and pick Open in new window. The app can also be started with a folder to show, e.g. `rs-file-explorer.exe "D:\Photos"` |
 | Open a terminal in a folder | Right-click a folder or drive (in the tree, the list or Quick access), or empty space on the right for the folder being shown, and pick Open in Terminal. It opens Windows Terminal or, on a computer without it, Windows PowerShell |
-| Make a folder or file | Click New on the toolbar, or right-click empty space on the right, or a drive on the left, and point at New, and pick Folder, Shortcut or a kind of file. The list is Windows' own, with the same kinds as in Explorer. Then type a name and press Enter. Ctrl+Shift+N makes a folder straight away. Undo sends a new folder or file, but not a shortcut, to the Recycle Bin |
+| Make a folder or file | Click New on the toolbar, or right-click empty space on the right, or a folder or drive on the left, and point at New, and pick Folder, Shortcut or a kind of file. The list is Windows' own, with the same kinds as in Explorer. Then type a name and press Enter. Ctrl+Shift+N makes a folder straight away. Undo sends a new folder or file, but not a shortcut, to the Recycle Bin |
 | Open every folder in its own window | Click ⋯ on the toolbar, pick Options and then, under Browse folders on the General tab, Open each folder in its own window. A folder or drive opened on the right (double-click, Enter or Open) then gets a new window. The tree, Quick access, the address bar and the arrows stay in the same one. File Explorer has this option too, with the same pictures beside it, but the two are separate |
 | Open a file | Double-click it, or press Enter; it opens in its usual app |
 | Open with a single click | Click ⋯ on the toolbar, pick Options and then, under Click items as follows on the General tab, Single-click to open an item. A click on the right then opens a file, folder or drive, and pointing at one for a moment selects it. Hold Ctrl or Shift while clicking to select several, and press F2 to rename. Items are underlined only when pointed at or, with the other choice under it, always, as the browser underlines links (Underline links in Windows' Internet Options). As with Browse folders, File Explorer has the same options, but they are separate |

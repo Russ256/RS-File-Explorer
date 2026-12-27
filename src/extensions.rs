@@ -180,12 +180,15 @@ impl Extensions {
         }
     }
 
-    /// Whether any app package has commands for items of these kinds, Windows Terminal's included.
-    pub fn are_there(kinds: &[MenuItemKind]) -> bool {
-        packages().iter().any(|package| {
-            let mut extensions = package.extensions.iter();
-            extensions.any(|extension| extension.suits(kinds) && !is_blocked(&extension.class))
-        })
+    /// The classes of the commands that app packages have for items of these kinds, Windows
+    /// Terminal's included.
+    pub fn classes(kinds: &[MenuItemKind]) -> Vec<String> {
+        let packages = packages();
+        (packages.iter())
+            .flat_map(|package| &package.extensions)
+            .filter(|extension| extension.suits(kinds) && !is_blocked(&extension.class))
+            .map(|extension| extension.class.clone())
+            .collect()
     }
 
     /// Adds the items to the end of a menu, in the order of their apps' names, as in Explorer. The

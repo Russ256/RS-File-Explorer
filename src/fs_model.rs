@@ -2343,6 +2343,50 @@ pub fn is_drive_command(verb: &str) -> bool {
     matches!(verb.as_str(), "format" | "eject") || verb.split('-').any(|part| part == "bde")
 }
 
+/// Whether Windows has put the commands of app packages on a menu, which it does some time after a
+/// process first made one. `expected` are the classes of those that are for such items; `verbs` are
+/// Windows' names for the commands on the menu, which for these are their classes. In a cloud's
+/// folders some with a class are there at once, such as Manage devices, but none of the expected.
+pub fn has_packaged(verbs: &[String], expected: &[String]) -> bool {
+    expected.is_empty()
+        || verbs.iter().any(|verb| {
+            let class = verb.trim_matches(['{', '}']);
+            expected
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(class))
+        })
+}
+
+/// What `order_in_cloud` goes by for each item of a menu.
+#[derive(Default)]
+pub struct ClassicItem {
+    /// Windows' name for it, if it has one.
+    pub verb: String,
+    pub is_line: bool,
+    pub has_submenu: bool,
+}
+
+/// The places of the items that Explorer's navigation pane has right after the first one, for a
+/// cloud and the folders in it: the other programs' commands, which Windows itself puts under those
+/// of the cloud. Other submenus than those of app packages stay there. None if the second group
+/// doesn't have the commands of a cloud.
+pub fn order_in_cloud(items: &[ClassicItem]) -> Option<Vec<usize>> {
+    let mut groups = items.split(|item| item.is_line);
+    let (first, clouds) = (groups.next()?, groups.next()?);
+    let is_clouds = |item: &ClassicItem| {
+        let verbs = ["MakeAvailableOffline", "MakeAvailableOnline"];
+        (verbs.iter()).any(|verb| item.verb.eq_ignore_ascii_case(verb))
+    };
+    if !clouds.iter().any(is_clouds) {
+        return None;
+    }
+    let start = first.len() + clouds.len() + 2;
+    let moved = (groups.next().unwrap_or_default().iter().enumerate())
+        .filter(|(_, item)| !item.has_submenu || item.verb.starts_with('{'))
+        .map(|(place, _)| start + place);
+    Some(moved.collect())
+}
+
 /// Which items of a folder's own menu, the one of its empty space, are put on the menu of its item
 /// in the navigation pane, as in Explorer. `known` is what is there already. Each item is its text
 /// and Windows' name for it.
@@ -2391,7 +2435,9 @@ pub struct ShellCommands {
     pub open: bool,
     /// Cut and Delete. Not for a drive, say, or what is in a ZIP file.
     pub change: bool,
-    /// Copy and Rename, which are for drives too.
+    /// For drives too.
+    pub rename: bool,
+    /// For OneDrive and the Quick access links too.
     pub copy: bool,
     pub paste: bool,
 }
@@ -2421,7 +2467,7 @@ impl ShellCommand {
             "copy" if can.copy => ShellCommand::Copy,
             "copyaspath" => ShellCommand::CopyPath,
             "paste" if can.paste => ShellCommand::Paste,
-            "rename" if can.copy => ShellCommand::Rename,
+            "rename" if can.rename => ShellCommand::Rename,
             "delete" if can.change => ShellCommand::Delete,
             "undo" => ShellCommand::Undo,
             _ => return None,
@@ -3941,6 +3987,53 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_the_commands_of_packages() {
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let expected = names(&["9F156763-7844-4DC4-B2B1-901F640F5155"]);
+        let at_first = names(&["open", "{753CD44D-2A35-4C71-AD74-307E0FB0D345}"]);
+        assert!(!has_packaged(&at_first, &expected));
+        let later = names(&["open", "{9f156763-7844-4dc4-b2b1-901f640f5155}"]);
+        assert!(has_packaged(&later, &expected));
+        // There is nothing to wait for.
+        assert!(has_packaged(&at_first, &[]));
+    }
+
+    #[test]
+    fn orders_the_menu_of_a_cloud() {
+        let menu = |verbs: &[&str]| -> Vec<ClassicItem> {
+            let items = verbs.iter().map(|verb| ClassicItem {
+                verb: verb.trim_end_matches('>').to_owned(),
+                is_line: *verb == "|",
+                has_submenu: verb.ends_with('>'),
+            });
+            items.collect()
+        };
+        let onedrive = menu(&[
+            "open",
+            "pintohome",
+            "|",
+            "MakeAvailableOffline",
+            "MakeAvailableOnline",
+            "{753CD44D}",
+            "|",
+            "{9F156763}",
+            "{AAF1E27D}>",
+            "git_gui",
+            "SevenZip>",
+            "|",
+            "Backup",
+        ]);
+        assert_eq!(order_in_cloud(&onedrive), Some(vec![7, 8, 9]));
+        // No other programs have commands for it.
+        let alone = menu(&["open", "|", "MakeAvailableOnline"]);
+        assert_eq!(order_in_cloud(&alone), Some(Vec::new()));
+        // Not in a cloud.
+        let folder = menu(&["open", "pintohome", "|", "sharing>", "|", "git_gui"]);
+        assert_eq!(order_in_cloud(&folder), None);
+        assert_eq!(order_in_cloud(&[]), None);
+    }
+
+    #[test]
     fn drive_commands() {
         for verb in ["format", "Eject", "encrypt-bde-elev", "manage-bde"] {
             assert!(is_drive_command(verb), "{verb}");
@@ -3991,6 +4084,7 @@ mod tests {
         let all = ShellCommands {
             open: true,
             change: true,
+            rename: true,
             copy: true,
             paste: true,
         };
@@ -4006,14 +4100,23 @@ mod tests {
         let none = ShellCommands {
             open: false,
             change: false,
+            rename: false,
             copy: false,
             paste: false,
         };
         // A drive.
-        let drive = ShellCommands { copy: true, ..none };
+        let drive = ShellCommands {
+            rename: true,
+            copy: true,
+            ..none
+        };
         assert_eq!(ShellCommand::from_verb("rename", drive), command("rename"));
         assert_eq!(ShellCommand::from_verb("copy", drive), command("copy"));
         assert_eq!(ShellCommand::from_verb("delete", drive), None);
+        // OneDrive in the navigation pane.
+        let cloud = ShellCommands { copy: true, ..none };
+        assert_eq!(ShellCommand::from_verb("copy", cloud), command("copy"));
+        assert_eq!(ShellCommand::from_verb("rename", cloud), None);
         for verb in ["open", "cut", "copy", "paste", "rename", "delete"] {
             assert_eq!(ShellCommand::from_verb(verb, none), None);
         }
