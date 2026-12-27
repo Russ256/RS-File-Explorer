@@ -8,7 +8,7 @@ param(
     [switch] $LogShots,
     # Which of the files in the parts folder to run, separated by commas. Each starts and ends with the
     # app showing the test folder, except home, which is last, so any of them can be left out.
-    [string] $Parts = 'files,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
+    [string] $Parts = 'files,linux,cloud,menus,extensions,search,taskbar,settings,clicks,network,home'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -251,6 +251,27 @@ public static class Native {
         RECT rect;
         GetWindowRect(Page(found), out rect);
         return new int[] { rect.Left, rect.Top };
+    }
+
+    // The bar above Network, with what it says, and the cross that closes it. None if it isn't there.
+    public static Part[] Notice(IntPtr main) {
+        List<Part> parts = new List<Part>();
+        IntPtr part = IntPtr.Zero;
+        while ((part = FindWindowExW(main, part, "Button", null)) != IntPtr.Zero) {
+            if (!IsWindowVisible(part)) continue;
+            StringBuilder text = new StringBuilder(500);
+            SendMessageW(part, 0x000D /* WM_GETTEXT */, (IntPtr)text.Capacity, text);
+            RECT rect;
+            GetWindowRect(part, out rect);
+            Part found = new Part();
+            found.Name = text.ToString();
+            found.Left = rect.Left;
+            found.Top = rect.Top;
+            found.Width = rect.Right - rect.Left;
+            found.Height = rect.Bottom - rect.Top;
+            parts.Add(found);
+        }
+        return parts.ToArray();
     }
 
     static IntPtr List(IntPtr main) {
@@ -852,9 +873,14 @@ function Click-InTree([string] $name, [switch] $Right) {
         Save-Screen 'missing-in-tree'
         throw "$name is not in the tree, only: $([Native]::TreeRows($app.MainWindowHandle).Name -join ', ')"
     }
-    [Native]::ShowRow($app.MainWindowHandle, $name)
-    Wait-Quiet
-    $row = Find-InTree $name
+    # The app scrolls the tree itself when something above the rows changes, which can be just now.
+    Wait-For {
+        [Native]::ShowRow($app.MainWindowHandle, $name)
+        Wait-Quiet
+        $script:row = Find-InTree $name
+        [Native]::InSight($app.MainWindowHandle, $script:row)
+    } 3 | Out-Null
+    $row = $script:row
     Click-At ($row.Left + $row.Width / 2) ($row.Top + $row.Height / 2) -Right:$Right
 }
 

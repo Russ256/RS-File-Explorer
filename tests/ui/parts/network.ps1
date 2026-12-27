@@ -1,0 +1,199 @@
+# Network: the bar that says it is turned off, and the computers and shared folders in it. The only
+# computer that can be found here is this one.
+$sharedName = "rsfe$PID"
+$computer = $env:COMPUTERNAME
+$firewall = New-Object -ComObject HNetCfg.FwPolicy2
+# Network discovery, and file and printer sharing.
+$rules = '@FirewallAPI.dll,-32752', '@FirewallAPI.dll,-28502'
+$profiles = 1, 2, 4
+$rulesBefore = foreach ($rule in $rules) {
+    foreach ($kind in $profiles) { , @($kind, $rule, $firewall.IsRuleGroupEnabled($kind, $rule)) }
+}
+$discovery = 'fdphost', 'fdrespub', 'ssdpsrv', 'upnphost'
+$servicesBefore = Get-CimInstance Win32_Service | Where-Object Name -in $discovery
+
+function Get-Notice { [Native]::Notice($app.MainWindowHandle) | Where-Object Name -ne 'Close' | Select-Object -First 1 }
+function Click-Notice([string] $name) {
+    $part = [Native]::Notice($app.MainWindowHandle) | Where-Object Name -like $name | Select-Object -First 1
+    if (-not $part) { throw "There is no $name on the bar" }
+    Click-At ($part.Left + $part.Width / 2) ($part.Top + $part.Height / 2)
+}
+function Test-Title([string] $like) { $app.Refresh(); $app.MainWindowTitle -like $like }
+
+# The buttons of Windows' question about public networks.
+function Find-Answer([string] $name) {
+    $front = [Native]::GetForegroundWindow()
+    if ($front -ne 0 -and $front -ne $app.MainWindowHandle) {
+        $box = [System.Windows.Automation.AutomationElement]::FromHandle($front)
+        $box.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.Name -like $name -and $_.Current.BoundingRectangle.Width -gt 0 } |
+            Select-Object -First 1
+    }
+}
+
+try {
+    foreach ($rule in $rules) { foreach ($kind in $profiles) { $firewall.EnableRuleGroup($kind, $rule, $false) } }
+    net share "$sharedName=$folder" /grant:"$(whoami),full" /remark:'Made by the test' | Out-Null
+
+    # With it turned off.
+    Check 'Network is in the navigation pane' { Find-InTree 'Network' }
+    Check 'the bar is only there in Network' { -not (Get-Notice) }
+    Click-InTree 'Network'
+    Check 'Network opens' { Test-Title 'Network -*' }
+    Check 'a bar says that network discovery is turned off' {
+        (Get-Notice).Name -like 'Network discovery and file sharing are turned off.*Click to change*'
+    }
+    Save-Screen '32-network-off'
+    Check 'nothing is found' { "$([Native]::Status($app.MainWindowHandle))" -match '^\s*0 items' }
+    Click-Notice 'Close'
+    Check 'the cross closes the bar' { -not (Get-Notice) }
+    Click-InTree 'This PC'
+    Check 'This PC has no bar' { (Test-Title 'This PC -*') -and -not (Get-Notice) }
+    Click-InTree 'Network'
+    Check 'the bar is back the next time' { Get-Notice }
+    Click-Notice '*Click to change*'
+    Check 'a click on it opens a menu' {
+        "$(Get-Names)" -eq 'Turn on network discovery and file sharing Open Network and Sharing Center'
+    }
+    Save-Screen '32-network-bar-menu'
+    Click-Menu 'Turn on network discovery and file sharing'
+    if (-not (Wait-For { (Find-Answer 'Yes*') -or $firewall.IsRuleGroupCurrentlyEnabled($rules[0]) })) {
+        Save-Screen 'no-question'
+        throw "It isn't turned on, and nothing is asked"
+    }
+    # It is only asked on a public network, which this one usually is.
+    $answer = Find-Answer 'Yes*'
+    if ($answer) {
+        Check 'it asks about public networks' { (Find-Answer 'No,*') -and (Find-Answer 'Cancel') }
+        Save-Screen '32-network-question'
+        $box = $answer.Current.BoundingRectangle
+        Click-At ($box.Left + $box.Width / 2) ($box.Top + $box.Height / 2)
+    }
+    Check 'network discovery and file sharing are turned on' {
+        $firewall.IsRuleGroupCurrentlyEnabled($rules[0]) -and $firewall.IsRuleGroupCurrentlyEnabled($rules[1])
+    }
+    Check 'and the bar goes' { -not (Get-Notice) }
+
+    # This computer, which shows itself while these run.
+    foreach ($name in $discovery) {
+        Set-Service $name -StartupType Manual
+        Start-Service $name
+    }
+    # Network is looked through again every few seconds, without being told to.
+    if (Wait-For { Find-Item $computer } 60) {
+        Check 'Network shows a computer that appears' { Find-Item $computer }
+        Check 'and says what it is' { (Get-Status $computer) -match 'Category: Computer' -or [Native]::Groups($app.MainWindowHandle) -ge 1 }
+        Send-Keys '{RIGHT}'
+        Check 'and has it in the navigation pane' { Find-InTree $computer }
+        Save-Screen '32-network-on'
+        Send-Keys '^+6'
+        Wait-Quiet 250
+        Save-Screen '32-network-details'
+        Click-Item $computer -Right
+        Check 'a computer can be opened but not changed' {
+            (Find-MenuItem 'Open') -and (Find-MenuItem 'Open in new window') -and
+                -not (Get-MenuButtons) -and -not (Find-MenuItem 'Properties')
+        }
+        Check-MenuIcons 'a computer'
+        Save-Screen '32-computer-menu'
+        Send-Keys '{ESC}'
+        Click-Item $computer
+        Send-Keys '{ENTER}'
+    } else {
+        Write-Host 'SKIP  a computer in Network: Windows finds none'
+        Add-Result ':heavy_minus_sign: Skipped' 'a computer in Network: Windows finds none'
+        Send-Keys '^l'
+        Send-Keys "\\$computer{ENTER}"
+    }
+
+    # What it shares.
+    Check 'a computer opens' { Test-Title "$computer -*" }
+    Check 'and lists what it shares' { Find-Item $sharedName }
+    Check 'but not what is hidden' { -not (Find-Item 'C$') }
+    Save-Screen '33-computer'
+    Click-Item $sharedName -Right
+    Check 'a shared folder can be mapped and copied, but not deleted' {
+        (Find-MenuItem 'Map network drive...') -and "$((Get-MenuButtons).Name)" -eq 'Copy'
+    }
+    Check-MenuIcons 'a shared folder'
+    Save-Screen '33-share-menu'
+    Send-Keys '{ESC}'
+    Click-Item $sharedName
+    Send-Keys '{DELETE}'
+    Send-Keys '{F2}'
+    Check 'nor renamed' { -not [Native]::Naming($app.MainWindowHandle) -and (Test-Path "$folder\one.txt") }
+    Send-Keys '{ENTER}'
+    Check 'a shared folder opens' { Find-Item 'one.txt' }
+    Check 'and is in the navigation pane' { Find-InTree $sharedName }
+    Save-Screen '33-share'
+    Send-Keys '^+n'
+    Wait-Naming
+    Send-Keys 'From afar{ENTER}'
+    Check 'a folder can be made in it' { (Test-Path "$folder\From afar") -and (Find-Item 'From afar') }
+    # There is no Recycle Bin there, so Windows may ask first.
+    Undo-Last
+    Wait-For { Find-Item 'New folder' } | Out-Null
+    Undo-Last
+    Confirm-Delete { -not (Test-Path "$folder\New folder") } '33-undo-in-share'
+    Check 'and undone' { -not (Test-Path "$folder\From afar") -and -not (Test-Path "$folder\New folder") }
+    # The tooltip of an item under the mouse can be taken for the app's window, whose title is wrong then.
+    $x, $y = [Native]::EmptySpace($app.MainWindowHandle)
+    [Native]::SetCursorPos($x, $y) | Out-Null
+    Send-Keys '%{UP}'
+    Check 'up from a shared folder is its computer' { (Test-Title "$computer -*") -and (Find-Item $sharedName) }
+    Send-Keys '%{UP}'
+    Check 'and up from that is Network' { Test-Title 'Network -*' }
+    Send-Keys '%{LEFT}'
+    Check 'Back returns to the computer' { (Test-Title "$computer -*") -and (Find-Item $sharedName) }
+
+    # Typed.
+    Send-Keys '^l'
+    Send-Keys '\\localhost{ENTER}'
+    Check 'a computer can be typed' { (Test-Title 'localhost -*') -and (Find-Item $sharedName) }
+    Check 'and is in the navigation pane too' { Find-InTree 'localhost' }
+    Send-Keys '^l'
+    Send-Keys "\\localhost\$sharedName\Alpha{ENTER}"
+    Check 'and a folder in what it shares' { Find-Item 'Inner' }
+    Send-Keys '^l'
+    Send-Keys '\\nosuch.invalid{ENTER}'
+    Check 'one that is not there is said to be out of reach' {
+        [Native]::MessageText('RS File Explorer') -like "*can't access '\\nosuch.invalid'*"
+    }
+    Save-Screen '33-missing-computer'
+    Send-Keys '{ENTER}'
+    Send-Keys '{ESC}'
+    Send-Keys '^l'
+    Send-Keys 'Network{ENTER}'
+    Check 'Network can be typed' { Test-Title 'Network -*' }
+
+    # Its menu, and that of This PC.
+    Click-InTree 'Network' -Right
+    Check 'the menu of Network has the network drives' {
+        (Find-MenuItem 'Map network drive...') -and (Find-MenuItem 'Disconnect network drive...') -and
+            (Find-MenuItem 'Properties') -and -not (Get-MenuButtons)
+    }
+    Check-MenuIcons 'Network'
+    Check-MenuSpacing 'Network'
+    Save-Screen '34-network-menu'
+    Click-Menu 'Map network drive...'
+    Check 'Windows asks which folder to map' {
+        [Native]::GetForegroundWindow() -ne $app.MainWindowHandle -and [Native]::GetForegroundWindow() -ne 0
+    }
+    Start-Sleep 1
+    Save-Screen '34-map-drive'
+    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    Check 'and the app is in front again after that' { [Native]::GetForegroundWindow() -eq $app.MainWindowHandle }
+    Click-InTree 'This PC' -Right
+    Check 'and so has that of This PC' { Find-MenuItem 'Map network drive...' }
+    Send-Keys '{ESC}'
+} finally {
+    net share $sharedName /delete /y | Out-Null
+    foreach ($was in $rulesBefore) { $firewall.EnableRuleGroup($was[0], $was[1], $was[2]) }
+    foreach ($was in $servicesBefore) {
+        if ($was.State -ne 'Running') { Stop-Service $was.Name -Force -ErrorAction SilentlyContinue }
+        Set-Service $was.Name -StartupType ($was.StartMode -replace '^Auto$', 'Automatic') -ErrorAction SilentlyContinue
+    }
+}
+Send-Keys '^l'
+Send-Keys "$folder{ENTER}"
+Check 'back from Network' { Find-Item 'one.txt' }
