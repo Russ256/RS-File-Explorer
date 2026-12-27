@@ -56,7 +56,8 @@ use crate::dnd::{self, DropEvent};
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::fs_model::{
     self, CloudStatus, Column, ColumnSizes, Columns, DropAction, Entry, Filters, Group,
-    GroupColumns, GroupRun, Grouping, History, PinChoice, SEARCH_FILTERS, View, Widths,
+    GroupColumns, GroupRun, Grouping, History, PinChoice, QuickChange, SEARCH_FILTERS, View,
+    Widths,
 };
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
@@ -68,9 +69,10 @@ use crate::options::{
     self, ExplorerSettings, Options, Underline, WM_CLEAR_HISTORY, WM_OPTIONS_PICKED,
 };
 use crate::pictures::{Pictures, WM_PICTURES_READY};
-use crate::quick::{self, QuickLink};
+use crate::quick::{self, Pins, QuickLink};
 use crate::recycle;
 use crate::search;
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
@@ -97,6 +99,9 @@ const TIMER_COLUMNS_RESIZED: usize = 4;
 /// Shows the Quick access links that were read. Handled in the message loop, like the folder
 /// and options timers.
 const TIMER_QUICK_LINKS: usize = 5;
+/// How long the window waits for what is on the Home page before it opens without it. It usually
+/// takes a few tenths of a second, but a recent file can be on a network that doesn't answer.
+const LONGEST_OPENING: Duration = Duration::from_secs(2);
 /// Reads the Quick access links again, once they have stopped changing.
 const TIMER_QUICK_CHANGED: usize = 6;
 /// Runs during a search, to show what it has found.
@@ -199,6 +204,14 @@ const HOME_TILE: (f32, f32) = (284.0, 60.0);
 const HOME_TILE_ICON: f32 = 48.0;
 const HOME_HEADING: f32 = 44.0;
 const HOME_INDENT: f32 = 28.0;
+/// The buttons in the second heading: how tall they are and how far apart, and where the middle of
+/// the icon and the start of the text are in one. Then what they say, with their icons.
+const HOME_BUTTON: (f32, f32) = (31.0, 8.0);
+const HOME_BUTTON_PARTS: (f32, f32) = (20.0, 36.0);
+const HOME_BUTTONS: [(PCWSTR, PCWSTR); 2] = [
+    (w!("Recent"), w!("\u{E823}")),
+    (w!("Favourites"), w!("\u{E734}")),
+];
 /// The lParam of Home in the tree, and what `WM_QUICK_OPEN` has for it.
 const HOME_LINK: isize = -1;
 /// What `WM_QUICK_OPEN` has for a folder in a cloud's branch, which is the selected one. The
@@ -399,11 +412,11 @@ const OWN_ICON_EXTENSIONS: &[&str] = &[
 
 /// Where the parts of the Home page are, in `App::page`, before it is scrolled.
 struct HomeParts {
-    /// The headings of Quick access and Recent.
+    /// The headings of Quick access and of the files. Empty for one that isn't there.
     headings: [RECT; 2],
     /// What is under each. Empty if it is closed.
     tiles: RECT,
-    recent: RECT,
+    files: RECT,
     /// How tall they are together.
     height: i32,
 }
@@ -584,7 +597,7 @@ struct App {
     /// often. They are in the tree, above This PC, and on the Home page.
     quick_links: RefCell<Vec<QuickLink>>,
     /// The Quick access folders on the Home page, as tiles: a virtual list with `quick_links`.
-    /// Hidden elsewhere. The recent files under it are in `list`.
+    /// Hidden elsewhere. The files under it are in `list`.
     tiles: HWND,
     /// An image list with no images, for the size of the tiles.
     tile_size: Cell<HIMAGELIST>,
@@ -595,9 +608,25 @@ struct App {
     home_content: Cell<bool>,
     /// The recent files, the latest first, named by their full paths as search results are.
     recent: RefCell<Vec<Entry>>,
-    /// Whether they have been read yet.
-    recent_read: Cell<bool>,
-    /// Whether Quick access and Recent on the Home page are closed.
+    /// The files that are favourites, named in the same way. Also known away from the Home page,
+    /// for the right-click menu.
+    favourites: RefCell<Vec<Entry>>,
+    /// Whether both have been read yet.
+    files_read: Cell<bool>,
+    /// Whether they may have changed since, while nothing here showed them (see
+    /// `WM_QUICK_CHANGED`).
+    files_stale: Cell<bool>,
+    /// Whether Windows has favourites.
+    has_favourites: bool,
+    /// Whether the window isn't on the screen yet. The first reading of the lists for the Home
+    /// page is then still under way.
+    opening: Cell<bool>,
+    /// Which of them the Home page has under Quick access: the favourites, or the recent files.
+    /// Ask `shows_favourites`, as there may be no choice.
+    favourites_picked: Cell<bool>,
+    /// The one of `HOME_BUTTONS` that the mouse is on.
+    home_hover: Cell<Option<usize>>,
+    /// Whether Quick access and the files on the Home page are closed.
     home_closed: Cell<[bool; 2]>,
     /// Whether the Folder Options dialog is open.
     options_open: Cell<bool>,
@@ -1200,7 +1229,7 @@ impl App {
         };
         unsafe { SetScrollInfo(self.page, SB_VERT, &bar, 1) };
         let (tiles, list) = match &home {
-            Some(home) => (home.tiles, home.recent),
+            Some(home) => (home.tiles, home.files),
             None => (
                 RECT::default(),
                 RECT {
@@ -1216,7 +1245,7 @@ impl App {
         if list.right - list.left < client.right {
             // Before the list gets narrower, or it would add a scroll bar for the part of its
             // columns that no longer fits.
-            self.fit_recent();
+            self.fit_files();
         }
         for (pane, place) in [(self.tiles, tiles), (self.list, list)] {
             let shown = place.bottom > place.top || home.is_none() && pane == self.list;
@@ -1383,7 +1412,7 @@ impl App {
     }
 
     /// Whether the list has items from different folders, which are named by their full paths:
-    /// search results, or the recent files on the Home page.
+    /// search results, or the files on the Home page.
     fn gathered(&self) -> bool {
         self.searching() || self.at_home()
     }
@@ -1927,14 +1956,7 @@ impl App {
             self.invalidate_address();
         }
         if part.is_some() {
-            // Hear when the mouse leaves the window, to take the highlight off.
-            let mut track = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.main,
-                dwHoverTime: 0,
-            };
-            unsafe { TrackMouseEvent(&mut track) };
+            hear_leaving(self.main);
         }
     }
 
@@ -2681,7 +2703,7 @@ impl App {
     /// Enables the toolbar's buttons that have something to act on.
     fn update_commands(&self) {
         let in_folder = !self.showing_roots();
-        // Nothing can be put in the results of a search, or among the recent files.
+        // Nothing can be put in the results of a search, or among the files on the Home page.
         let gathered = self.gathered();
         // Drives can't be cut, copied, renamed or deleted.
         // Nor can what is in a ZIP file.
@@ -3188,7 +3210,7 @@ impl App {
         const NAVIGATION_PANE: usize = 100;
         const COMPACT: usize = 101;
         // Finishes a name being typed, as changing the view moves the items.
-        if !self.at_home() || !self.recent_closed() {
+        if !self.at_home() || !self.files_closed() {
             unsafe { SetFocus(self.list) };
         }
         let options = self.options.get();
@@ -3280,14 +3302,9 @@ impl App {
         // picked. A part with nothing in it is left out.
         let glyph = MenuPicture::Glyph;
         let drawn = MenuPicture::Drawn;
-        let pin = pin_choice.as_ref().map(|choice| match choice {
-            PinChoice::Pin(_) => (PIN, w!("Pin to &Quick access"), glyph(w!("\u{E718}")), true),
-            PinChoice::Unpin(_) => (
-                PIN,
-                w!("Unpin from &Quick access"),
-                glyph(w!("\u{E77A}")),
-                true,
-            ),
+        let pin = pin_choice.as_ref().map(|choice| {
+            let (text, picture) = pin_text(choice);
+            (PIN, text, glyph(picture), true)
         });
         let copy_path = selected.map(|_| {
             let text = w!("Copy p&ath\tCtrl+Shift+C");
@@ -3571,7 +3588,7 @@ impl App {
             return Ok(self.drive_entries());
         }
         if fs_model::is_home(path) {
-            return Ok(self.recent.borrow().clone());
+            return Ok(self.home_files());
         }
         if fs_model::is_linux_root(path) {
             return Ok(linux_entries());
@@ -3629,7 +3646,7 @@ impl App {
         self.set_crumbs();
         self.update_title();
         self.select_quick_link();
-        if home {
+        if home && !self.opening.get() {
             // What is shown now may be out of date.
             self.read_quick_links();
         }
@@ -4145,10 +4162,11 @@ impl App {
     /// Starts reading the links again. `show_quick_links` follows.
     fn read_quick_links(&self) {
         unsafe { KillTimer(self.main, TIMER_QUICK_CHANGED) };
+        self.files_stale.set(false);
         quick::start_reading(self.main, WM_QUICK_READ, self.options.get().privacy);
     }
 
-    /// Shows the links and recent files that were read, if they changed. Called when
+    /// Shows the links and files that were read, if they changed. Called when
     /// `TIMER_QUICK_LINKS` goes off.
     fn show_quick_links(&self) {
         if self.at_home() && self.items_in_use() {
@@ -4168,11 +4186,12 @@ impl App {
                 self.fill_tiles();
             }
         }
-        if let Some(recent) = found.recent {
-            *self.recent.borrow_mut() = recent.clone();
-            self.recent_read.set(true);
+        if let Some(files) = found.files {
+            *self.recent.borrow_mut() = files.recent;
+            *self.favourites.borrow_mut() = files.favourites;
+            self.files_read.set(true);
             if self.at_home() {
-                self.replace_entries(self.prepare_entries(recent));
+                self.replace_entries(self.prepare_entries(self.home_files()));
                 send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
             }
         }
@@ -4634,9 +4653,22 @@ impl App {
         }
     }
 
-    /// What the menu for a target can do with Quick access. Nothing while the links aren't shown,
-    /// except on the Home page, as what it did couldn't be seen.
-    fn pin_choice(&self, target: Target) -> Option<PinChoice> {
+    /// What the menu for a target can do with Quick access or, for files, with the favourites.
+    fn pin_choice(&self, target: Target) -> Option<(Pins, PinChoice)> {
+        if let Target::Item(_) = target
+            && self.has_favourites
+            && !self.archived_selected()
+        {
+            let paths = |entries: &[Entry]| -> Vec<PathBuf> {
+                entries.iter().map(|e| PathBuf::from(&e.name)).collect()
+            };
+            let favourites = paths(&self.favourites.borrow());
+            let items = self.selected_list_items();
+            if let Some(choice) = fs_model::pin_choice(items, &favourites, false) {
+                return Some((Pins::Favourites, choice));
+            }
+        }
+        // While the links aren't shown, what this did couldn't be seen, except on the Home page.
         if !self.options.get().quick_access && !self.at_home() {
             return None;
         }
@@ -4662,27 +4694,38 @@ impl App {
             .filter(|link| link.pinned)
             .map(|link| link.path.clone())
             .collect();
-        fs_model::pin_choice(items, &pinned)
+        let choice = fs_model::pin_choice(items, &pinned, true)?;
+        Some((Pins::Folders, choice))
     }
 
-    /// Pins items to Windows' Quick access, or unpins them.
-    fn change_pins(&self, choice: PinChoice) {
-        let (items, change, failed): (_, fn(HWND, &Path) -> bool, _) = match choice {
-            PinChoice::Pin(items) => (items, quick::pin, w!("Windows couldn't pin this folder.")),
-            PinChoice::Unpin(items) => (
-                items,
-                quick::unpin,
-                w!("Windows couldn't unpin this folder."),
-            ),
+    /// Pins items to Windows' Quick access or adds them to its favourites, or takes them off.
+    fn change_pins(&self, (pins, choice): (Pins, PinChoice)) {
+        let (items, change): (_, fn(HWND, Pins, &Path) -> bool) = match choice {
+            PinChoice::Pin(items) => (items, quick::pin),
+            PinChoice::Unpin(items) => (items, quick::unpin),
         };
         let mut all_done = true;
         for path in items {
-            all_done &= change(self.main, &path);
+            all_done &= change(self.main, pins, &path);
         }
         self.read_quick_links();
         if !all_done {
-            unsafe { MessageBoxW(self.main, failed, w!("Quick access"), MB_OK | MB_ICONERROR) };
+            self.say_pin_failed(pins);
         }
+    }
+
+    fn say_pin_failed(&self, pins: Pins) {
+        let (title, failed) = match pins {
+            Pins::Folders => (
+                w!("Quick access"),
+                w!("Windows couldn't change this for every folder."),
+            ),
+            Pins::Favourites => (
+                w!("Favourites"),
+                w!("Windows couldn't change this for every file."),
+            ),
+        };
+        unsafe { MessageBoxW(self.main, failed, title, MB_OK | MB_ICONERROR) };
     }
 
     // ---- Home ----
@@ -4693,8 +4736,35 @@ impl App {
         fs_model::is_home(&self.current.borrow())
     }
 
+    /// Whether the files on the Home page are the favourites, and not the recent ones. The options
+    /// can say not to show those.
+    fn shows_favourites(&self) -> bool {
+        self.has_favourites && (self.favourites_picked.get() || !self.options.get().privacy.recent)
+    }
+
+    /// The files that the Home page has under Quick access.
+    fn home_files(&self) -> Vec<Entry> {
+        if self.shows_favourites() {
+            self.favourites.borrow().clone()
+        } else {
+            self.recent.borrow().clone()
+        }
+    }
+
+    /// Has the Home page list the favourites or the recent files.
+    fn pick_home_files(&self, favourites: bool) {
+        // A name being typed belongs to the list there was.
+        send(self.list, LVM_CANCELEDITLABEL, 0, 0);
+        self.favourites_picked.set(favourites);
+        self.home_closed.set([self.home_closed.get()[0], false]);
+        self.select_none();
+        self.replace_entries(self.prepare_entries(self.home_files()));
+        send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
+        self.layout();
+    }
+
     /// The view that the View menu has as the one in use. On the Home page that is about the Quick
-    /// access folders: `view` is the recent files', which always look the same.
+    /// access folders: `view` is the files', which always look the same.
     fn shown_view(&self) -> View {
         match (self.at_home(), self.home_content.get()) {
             (false, _) => self.view.get(),
@@ -4795,12 +4865,12 @@ impl App {
         };
         let heading = part(0, 0, self.px(HOME_HEADING));
         let tiles = part(inner, heading.bottom, height);
-        let second = if self.options.get().privacy.recent {
+        let second = if self.has_files() {
             part(0, tiles.bottom, self.px(HOME_HEADING))
         } else {
             RECT::default()
         };
-        let recent = if self.recent_closed() {
+        let files = if self.files_closed() {
             RECT::default()
         } else {
             let count = self.entries.borrow().len() as i32;
@@ -4809,7 +4879,7 @@ impl App {
                 0 => self.px(60.0),
                 rows => rows + self.px(4.0),
             };
-            let height = self.recent_heading() + rows;
+            let height = self.column_headings() + rows;
             // Down to the end of the pane, as a click on empty space there unselects.
             part(
                 inner,
@@ -4819,14 +4889,37 @@ impl App {
         };
         HomeParts {
             headings: [heading, second],
-            height: tiles.bottom.max(second.bottom).max(recent.bottom),
+            height: tiles.bottom.max(second.bottom).max(files.bottom),
             tiles,
-            recent,
+            files,
         }
     }
 
-    /// How tall the column headings of the recent files are, also while the list is hidden.
-    fn recent_heading(&self) -> i32 {
+    /// Where the two of `HOME_BUTTONS` are in the heading of the files, if there is a choice.
+    fn home_buttons(&self, heading: &RECT) -> Option<[RECT; 2]> {
+        if !self.has_favourites || !self.options.get().privacy.recent {
+            return None;
+        }
+        let (height, gap) = HOME_BUTTON;
+        let top = (heading.top + heading.bottom - self.px(height)) / 2;
+        // A little before the text of the other heading.
+        let mut left = heading.left + self.px(ITEM_PAD + GROUP_ARROW_SPACE + 2.0);
+        Some(HOME_BUTTONS.map(|(text, _)| {
+            let start = left;
+            let text = text_width(self.fonts.get().text, text);
+            let right = start + self.px(HOME_BUTTON_PARTS.1) + text + self.px(12.0);
+            left = right + self.px(gap);
+            RECT {
+                left: start,
+                top,
+                right,
+                bottom: top + self.px(height),
+            }
+        }))
+    }
+
+    /// How tall the column headings of the files are, also while the list is hidden.
+    fn column_headings(&self) -> i32 {
         let header = send(self.list, LVM_GETHEADER, 0, 0) as HWND;
         let mut space = RECT {
             left: 0,
@@ -4925,7 +5018,7 @@ impl App {
             (self.tile_rect(index), parts.tiles, parts.headings[0])
         } else {
             let item = self.item_rect(index as i32, LVIR_BOUNDS);
-            (item, parts.recent, parts.headings[1])
+            (item, parts.files, parts.headings[1])
         };
         let first = if tiles {
             item.top < self.tile_box.get().1
@@ -4963,36 +5056,39 @@ impl App {
         (self.page_size().1 / row.max(1) - 1).max(1)
     }
 
-    /// Whether the recent files on the Home page can't be seen: they are closed, or the options
-    /// say not to show them, and then they have no heading either.
-    fn recent_closed(&self) -> bool {
-        self.home_closed.get()[1] || !self.options.get().privacy.recent
+    /// Whether the Home page has files under Quick access: not if the options say not to show the
+    /// recent ones and Windows has no favourites.
+    fn has_files(&self) -> bool {
+        self.has_favourites || self.options.get().privacy.recent
     }
 
-    /// Draws the headings of the Home page, with the arrows that close and open its parts.
+    /// Whether the files on the Home page can't be seen.
+    fn files_closed(&self) -> bool {
+        self.home_closed.get()[1] || !self.has_files()
+    }
+
+    /// Draws the headings of the Home page, with the arrows that close and open its parts. The
+    /// second has buttons that say which files are under it.
     fn paint_home_headings(&self, dc: HDC) {
         let scrolled = self.home_scroll.get();
         let Some(parts) = self.home_parts() else {
             return;
         };
-        let texts = [w!("Quick access"), w!("Recent")];
+        let files = usize::from(self.shows_favourites());
+        let texts = [w!("Quick access"), HOME_BUTTONS[files].0];
         let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-        for ((mut place, text), closed) in parts
-            .headings
-            .into_iter()
-            .zip(texts)
-            .zip(self.home_closed.get())
-        {
+        for (which, mut place) in parts.headings.into_iter().enumerate() {
             if place.bottom <= place.top {
                 continue;
             }
             place.top -= scrolled;
             place.bottom -= scrolled;
-            let arrow = if closed {
+            let arrow = if self.home_closed.get()[which] {
                 w!("\u{E76C}")
             } else {
                 w!("\u{E70D}")
             };
+            let buttons = self.home_buttons(&place).filter(|_| which == 1);
             unsafe {
                 let saved = SaveDC(dc);
                 SetBkMode(dc, TRANSPARENT as i32);
@@ -5002,25 +5098,111 @@ impl App {
                 place.right = place.left + self.px(GROUP_ARROW_SPACE);
                 SelectObject(dc, self.fonts.get().group_arrow);
                 DrawTextW(dc, arrow, -1, &mut place, format | DT_CENTER);
-                place.left = place.right + self.px(6.0);
-                place.right = right;
-                SelectObject(dc, self.fonts.get().heading);
-                DrawTextW(dc, text, -1, &mut place, format | DT_END_ELLIPSIS);
+                if let Some(buttons) = buttons {
+                    for (button, place) in buttons.iter().enumerate() {
+                        self.paint_home_button(dc, button, place, button == files);
+                    }
+                } else {
+                    place.left = place.right + self.px(6.0);
+                    place.right = right;
+                    SelectObject(dc, self.fonts.get().heading);
+                    DrawTextW(dc, texts[which], -1, &mut place, format | DT_END_ELLIPSIS);
+                }
                 RestoreDC(dc, saved);
             }
         }
     }
 
-    /// A click in the contents pane beside the lists: on a heading of the Home page, closes or
-    /// opens what is under it.
-    fn home_click(&self, x: i32, y: i32) {
-        let y = y + self.home_scroll.get();
-        let point = POINT { x, y };
+    /// Draws one of `HOME_BUTTONS`, in Explorer's colours unless there is a contrast theme.
+    fn paint_home_button(&self, dc: HDC, button: usize, place: &RECT, picked: bool) {
+        let hot = self.home_hover.get() == Some(button);
+        let plain = unsafe { GetSysColor(COLOR_WINDOW) } != 0x00FF_FFFF;
+        let (fill, color) = match (plain, picked) {
+            (false, true) => (options::accent(hot), 0x00FF_FFFF),
+            (false, false) if hot => (0x00EA_EAEA, 0),
+            (false, false) => (0x00F6_F6F6, 0),
+            (true, true) => unsafe {
+                (
+                    GetSysColor(COLOR_HIGHLIGHT),
+                    GetSysColor(COLOR_HIGHLIGHTTEXT),
+                )
+            },
+            (true, false) => unsafe { (GetSysColor(COLOR_BTNFACE), GetSysColor(COLOR_BTNTEXT)) },
+        };
+        let (text, glyph) = HOME_BUTTONS[button];
+        let fonts = self.fonts.get();
+        let (icon, start) = HOME_BUTTON_PARTS;
+        let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP;
+        let mut middle = RECT {
+            left: place.left + self.px(icon),
+            right: place.left + self.px(icon),
+            ..*place
+        };
+        let mut rest = RECT {
+            left: place.left + self.px(start),
+            ..*place
+        };
+        fill_pill(dc, place, fill);
+        unsafe {
+            SetTextColor(dc, color);
+            SelectObject(dc, fonts.icon);
+            DrawTextW(dc, glyph, -1, &mut middle, format | DT_CENTER);
+            SelectObject(dc, fonts.text);
+            DrawTextW(dc, text, -1, &mut rest, format);
+        }
+    }
+
+    /// The one of `HOME_BUTTONS` at a place in the contents pane.
+    fn home_button_at(&self, x: i32, y: i32) -> Option<usize> {
+        let point = POINT {
+            x,
+            y: y + self.home_scroll.get(),
+        };
+        let buttons = self.home_buttons(&self.home_parts()?.headings[1])?;
         let on = |place: &RECT| unsafe { PtInRect(place, point) } != 0;
-        let parts = self.home_parts();
-        let Some(which) = parts.and_then(|parts| parts.headings.iter().position(on)) else {
+        buttons.iter().position(on)
+    }
+
+    /// The mouse is at this place in the contents pane, or has left it if there is none.
+    fn home_hover_at(&self, place: Option<(i32, i32)>) {
+        let button = place.and_then(|(x, y)| self.home_button_at(x, y));
+        if self.home_hover.replace(button) != button
+            && let Some(parts) = self.home_parts()
+        {
+            let mut heading = parts.headings[1];
+            unsafe {
+                OffsetRect(&mut heading, 0, -self.home_scroll.get());
+                InvalidateRect(self.page, &heading, 1);
+            }
+        }
+        if button.is_some() {
+            hear_leaving(self.page);
+        }
+    }
+
+    /// A click in the contents pane beside the lists: on a button in a heading of the Home page,
+    /// shows those files, and on the rest of one, closes or opens what is under it.
+    fn home_click(&self, x: i32, y: i32) {
+        if let Some(button) = self.home_button_at(x, y) {
+            self.pick_home_files(button == 1);
+            return;
+        }
+        let point = POINT {
+            x,
+            y: y + self.home_scroll.get(),
+        };
+        let on = |place: &RECT| unsafe { PtInRect(place, point) } != 0;
+        let Some(parts) = self.home_parts() else {
             return;
         };
+        let Some(which) = parts.headings.iter().position(on) else {
+            return;
+        };
+        // A click that just missed a button isn't for the arrow.
+        let buttons = self.home_buttons(&parts.headings[1]);
+        if which == 1 && buttons.is_some_and(|buttons| x >= buttons[0].left) {
+            return;
+        }
         let mut closed = self.home_closed.get();
         closed[which] = !closed[which];
         self.home_closed.set(closed);
@@ -5078,10 +5260,10 @@ impl App {
             let color = |normal| GetSysColor(if plain { COLOR_HIGHLIGHTTEXT } else { normal });
             let format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
             if content {
-                // In line with the columns of the recent files, and without a pin.
+                // In line with the columns of the files, and without a pin.
                 let mut date = [0u16; 80];
                 write_filetime(date.as_mut_ptr(), date.len() as i32, link.accessed);
-                let [name, accessed, _] = self.recent_widths();
+                let [name, accessed, _] = self.file_widths();
                 let pad = self.px(6.0);
                 SetTextColor(dc, color(COLOR_WINDOWTEXT));
                 for (font, text, left, right) in [
@@ -5134,8 +5316,8 @@ impl App {
         }
     }
 
-    /// How wide the columns of the recent files are: the name, the date and where each is.
-    fn recent_widths(&self) -> [i32; 3] {
+    /// How wide the columns of the files on the Home page are: the name, the date and where each is.
+    fn file_widths(&self) -> [i32; 3] {
         // Both lists are as wide, and this one is also right while it is closed.
         let width = self
             .home_parts()
@@ -5146,12 +5328,12 @@ impl App {
         [name, date, (width - date - name).max(least)]
     }
 
-    /// Makes the columns of the recent files as wide as the list together.
-    fn fit_recent(&self) {
+    /// Makes the columns of the files on the Home page as wide as the list together.
+    fn fit_files(&self) {
         if !self.at_home() {
             return;
         }
-        let [name, date, place] = self.recent_widths();
+        let [name, date, place] = self.file_widths();
         // By the columns' indexes in the control.
         for (index, column) in self.columns().by_index().enumerate() {
             let width = match column {
@@ -5738,7 +5920,7 @@ impl App {
     }
 
     /// How to group these items. Drives and Linux distributions aren't grouped, as they have none
-    /// of the columns, nor are recent files.
+    /// of the columns, nor are the files on the Home page.
     fn grouped_by(&self, entries: &[Entry]) -> Option<(Column, bool)> {
         let drives = entries
             .first()
@@ -5829,7 +6011,7 @@ impl App {
             item.mask = HDI_FORMAT;
             send(header, HDM_GETITEMW, index, &mut item as *mut _ as isize);
             item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN | HDF_SPLITBUTTON);
-            // The recent files can't be sorted or filtered.
+            // The files on the Home page can't be sorted or filtered.
             if !home && column.can_sort() {
                 item.fmt |= HDF_SPLITBUTTON;
             }
@@ -6285,7 +6467,7 @@ impl App {
         }
         set_column_order(self.list, columns);
         self.update_headings();
-        self.fit_recent();
+        self.fit_files();
     }
 
     /// In the content view, makes the rows as wide as the list.
@@ -7147,10 +7329,10 @@ impl App {
                 parent != 0
                     && (!self.is_under_line(item) || tree_next(self.tree, TVGN_PARENT, parent) != 0)
             }
-            // Not while the recent files are closed, and can't be seen.
+            // Not while the files on the Home page are closed, and can't be seen.
             Target::Item(index) => {
                 !self.showing_roots()
-                    && !(self.at_home() && self.recent_closed())
+                    && !(self.at_home() && self.files_closed())
                     && !self.is_in_archive(index)
                     && !self.archived_selected()
             }
@@ -7512,6 +7694,22 @@ impl App {
                 if let Some(path) = fs_model::moved_path(&place.path, from, to) {
                     place.path = path;
                 }
+            }
+        }
+        let mut was_favourite = false;
+        for entry in self.favourites.borrow_mut().iter_mut() {
+            if recycle::same_path(Path::new(&entry.name), from) {
+                entry.name = to.to_string_lossy().into_owned();
+                was_favourite = true;
+            }
+        }
+        if was_favourite {
+            // Windows has favourites by their names, and would lose this one.
+            let pins = Pins::Favourites;
+            let done = quick::unpin(self.main, pins, from) & quick::pin(self.main, pins, to);
+            self.read_quick_links();
+            if !done {
+                self.say_pin_failed(pins);
             }
         }
         let current = self.current.borrow().clone();
@@ -8059,10 +8257,7 @@ impl App {
                     menu_icons.append(menu, MENU_TERMINAL, terminal.0, terminal.1, true);
                 }
                 if let Some(choice) = &pin_choice {
-                    let (text, picture) = match choice {
-                        PinChoice::Pin(_) => (w!("Pin to &Quick access"), w!("\u{E718}")),
-                        PinChoice::Unpin(_) => (w!("Unpin from &Quick access"), w!("\u{E77A}")),
-                    };
+                    let (text, picture) = pin_text(choice);
                     menu_icons.append(menu, MENU_PIN, text, glyph(picture), true);
                 }
                 if !is_home {
@@ -8482,7 +8677,7 @@ impl App {
                 return (Some(folder), (self.list, index));
             }
         }
-        // Search results and recent files are in folders of their own, so there is nowhere to put it.
+        // Search results and the files on the Home page are in folders of their own, so there is nowhere to put it.
         let current = self.current.borrow().clone();
         let can_drop = !current.as_os_str().is_empty() && !self.gathered();
         (can_drop.then_some(current), none)
@@ -8836,8 +9031,12 @@ impl App {
                         "The search was stopped before it found anything."
                     }
                     Some(search) if search.running.is_none() => "No items match your search.",
-                    None if self.at_home() && self.recent_read.get() => {
-                        "Files you open will be listed here."
+                    None if self.at_home() && self.files_read.get() => {
+                        if self.shows_favourites() {
+                            "Files you add to Favourites will be listed here."
+                        } else {
+                            "Files you open will be listed here."
+                        }
                     }
                     _ => return Some(0),
                 };
@@ -9201,7 +9400,14 @@ impl App {
             WM_TIMER if wparam == TIMER_CLOUD_CHANGED => self.check_cloud_folder(),
             // Back from another app, which may have saved a file. That doesn't change its folder,
             // so `check_cloud_folder` can't tell.
-            WM_ACTIVATEAPP if wparam != 0 && self.in_cloud.get() => self.folder_event(true),
+            WM_ACTIVATEAPP if wparam != 0 => {
+                if self.in_cloud.get() {
+                    self.folder_event(true);
+                }
+                if self.files_stale.get() {
+                    self.read_quick_links();
+                }
+            }
             WM_TIMER if wparam == TIMER_TREE_STATES => {
                 if unsafe { IsIconic(hwnd) } == 0 {
                     self.refresh_statuses();
@@ -9233,8 +9439,15 @@ impl App {
             }
             // One change to the list comes as several, so wait for the last.
             WM_QUICK_CHANGED => {
-                if quick::is_change(wparam, lparam, self.at_home()) {
-                    unsafe { SetTimer(hwnd, TIMER_QUICK_CHANGED, FOLDER_CHANGED_DELAY, None) };
+                // Away from Home only the menus need the favourites, so while another program is
+                // used, don't read them each time that opens a file, but once on coming back.
+                let in_use = self.at_home() || !unsafe { GetActiveWindow() }.is_null();
+                match quick::change(wparam, lparam) {
+                    Some(QuickChange::Files) if !in_use => self.files_stale.set(true),
+                    Some(_) => unsafe {
+                        SetTimer(hwnd, TIMER_QUICK_CHANGED, FOLDER_CHANGED_DELAY, None);
+                    },
+                    None => {}
                 }
             }
             WM_FILTER_OPEN => self.open_filter(wparam as i32),
@@ -9402,6 +9615,11 @@ unsafe extern "system" fn page_proc(
             WM_LBUTTONDOWN => {
                 with(&|app| app.home_click(lparam as i16 as i32, (lparam >> 16) as i16 as i32))
             }
+            WM_MOUSEMOVE => {
+                let place = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+                with(&|app| app.home_hover_at(Some(place)))
+            }
+            WM_MOUSELEAVE => with(&|app| app.home_hover_at(None)),
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let dc = BeginPaint(page, &mut ps);
@@ -9569,7 +9787,7 @@ unsafe extern "system" fn list_proc(
             APP.with(|cell| {
                 if let Some(app) = cell.get() {
                     app.fit_content();
-                    app.fit_recent();
+                    app.fit_files();
                     app.arrange_columns(false);
                 }
             });
@@ -9929,6 +10147,50 @@ fn fill_status(dc: HDC, status: CloudStatus, place: RECT) {
     }
 }
 
+/// Asks for `WM_MOUSELEAVE` when the mouse leaves a window, to take a highlight off.
+fn hear_leaving(window: HWND) {
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: window,
+        dwHoverTime: 0,
+    };
+    unsafe { TrackMouseEvent(&mut track) };
+}
+
+/// Fills a shape with round ends, on the window's background. It is drawn larger and then shrunk,
+/// as Windows would leave its edges jagged.
+fn fill_pill(dc: HDC, place: &RECT, color: COLORREF) {
+    const LARGER: i32 = 4;
+    let (w, h) = (place.right - place.left, place.bottom - place.top);
+    let (large_w, large_h) = (w * LARGER, h * LARGER);
+    unsafe {
+        let from = CreateCompatibleDC(dc);
+        let bitmap = CreateCompatibleBitmap(dc, large_w, large_h);
+        let old_bitmap = SelectObject(from, bitmap);
+        let all = RECT {
+            left: 0,
+            top: 0,
+            right: large_w,
+            bottom: large_h,
+        };
+        FillRect(from, &all, GetSysColorBrush(COLOR_WINDOW));
+        SelectObject(from, GetStockObject(NULL_PEN));
+        SelectObject(from, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(from, color);
+        // Without a line around it, it ends a pixel early.
+        RoundRect(from, 0, 0, large_w + 1, large_h + 1, large_h, large_h);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, null_mut());
+        StretchBlt(
+            dc, place.left, place.top, w, h, from, 0, 0, large_w, large_h, SRCCOPY,
+        );
+        SelectObject(from, old_bitmap);
+        DeleteDC(from);
+        DeleteObject(bitmap);
+    }
+}
+
 /// The icon that a folder's desktop.ini gives it, in the system image list. None if it has none,
 /// or if reading that would download it.
 fn own_folder_icon(path: &Path, attributes: u32) -> Option<i32> {
@@ -10195,6 +10457,16 @@ unsafe fn clipboard_clear(owner: HWND) {
             EmptyClipboard();
             CloseClipboard();
         }
+    }
+}
+
+/// The text and icon of the menu item that does something with Quick access or the favourites.
+fn pin_text((pins, choice): &(Pins, PinChoice)) -> (PCWSTR, PCWSTR) {
+    match (pins, choice) {
+        (Pins::Folders, PinChoice::Pin(_)) => (w!("Pin to &Quick access"), w!("\u{E718}")),
+        (Pins::Folders, PinChoice::Unpin(_)) => (w!("Unpin from &Quick access"), w!("\u{E77A}")),
+        (Pins::Favourites, PinChoice::Pin(_)) => (w!("Add to Fa&vourites"), w!("\u{E734}")),
+        (Pins::Favourites, PinChoice::Unpin(_)) => (w!("Remove from Fa&vourites"), w!("\u{E8D9}")),
     }
 }
 
@@ -10742,6 +11014,13 @@ pub fn text_width(font: HFONT, text: PCWSTR) -> i32 {
     rc.right
 }
 
+/// Keeps a window that is shown off the screen, or puts it there.
+fn cloak(window: HWND, on: bool) {
+    let on = i32::from(on);
+    let size = size_of::<i32>() as u32;
+    unsafe { DwmSetWindowAttribute(window, DWMWA_CLOAK as u32, (&raw const on).cast(), size) };
+}
+
 pub fn run() {
     unsafe {
         // DPI awareness and the Common Controls version come from the manifest (see build.rs).
@@ -10787,6 +11066,10 @@ pub fn run() {
             instance,
             null(),
         );
+
+        let options = Options::load();
+        // What takes longest, so it goes on while the rest of the window is made.
+        quick::start_reading(main, WM_QUICK_READ, options.privacy);
 
         // Sized for the monitor Windows put it on, but no larger than fits there.
         let scale = GetDpiForWindow(main) as f32 / 96.0;
@@ -10919,7 +11202,6 @@ pub fn run() {
             FILE_ATTRIBUTE_DIRECTORY,
             SHGFI_USEFILEATTRIBUTES | SHGFI_OPENICON,
         );
-        let options = Options::load();
         let columns = options.columns.for_page(false, false);
         for (index, column) in columns.by_index().enumerate() {
             let width = options.widths.pixels(column, scale);
@@ -10960,11 +11242,17 @@ pub fn run() {
             tile_box: Cell::new((0, 0)),
             home_content: Cell::new(options::load_home_content()),
             recent: RefCell::new(Vec::new()),
-            recent_read: Cell::new(false),
+            favourites: RefCell::new(Vec::new()),
+            files_read: Cell::new(false),
+            files_stale: Cell::new(false),
+            has_favourites: quick::has_favourites(),
+            opening: Cell::new(true),
+            favourites_picked: Cell::new(false),
+            home_hover: Cell::new(None),
             home_closed: Cell::new([false; 2]),
             options_open: Cell::new(false),
             folder_view: Cell::new(View::Details),
-            quick_watch: Cell::new(0),
+            quick_watch: Cell::new(quick::watch(main, WM_QUICK_CHANGED)),
             scale: Cell::new(scale),
             split_x: Cell::new(options::load_splitter(scale)),
             dragging: Cell::new(false),
@@ -11074,18 +11362,29 @@ pub fn run() {
         let folder = (arg.as_ref()).filter(|path| path.is_dir() || fs_model::is_linux_root(path));
         let asked = |place: &str| arg.as_ref().is_some_and(|arg| arg.as_os_str() == place);
         let this_pc = asked(fs_model::THIS_PC);
+        let app = |act: &dyn Fn(&App)| APP.with(|cell| cell.get().map(act));
         if asked(fs_model::HOME) || folder.is_none() && !this_pc && options.start_at_home {
             start_at(Path::new(fs_model::HOME));
+            // Show the page when there is something on it, not blank first.
+            quick::wait(LONGEST_OPENING);
+            app(&App::show_quick_links);
         }
 
+        // Not on the screen before it is drawn, as Windows would show it white until then.
+        cloak(main, true);
         ShowWindow(main, SW_SHOWDEFAULT);
+        app(&|app| app.opening.set(false));
         // Which passes it on to the pane that shows where we are.
         SetFocus(main);
+        RedrawWindow(main, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
+        GdiFlush();
+        cloak(main, false);
         if let Some(folder) = folder {
             start_at(folder);
         }
 
-        APP.with(|cell| cell.get().map(App::update_quick_access));
+        // What was read and wasn't waited for. If there is nothing yet, `WM_QUICK_READ` comes later.
+        app(&App::show_quick_links);
         options::watch_explorer(main);
 
         let mut msg: MSG = std::mem::zeroed();

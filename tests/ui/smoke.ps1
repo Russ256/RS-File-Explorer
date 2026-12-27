@@ -207,6 +207,24 @@ public static class Native {
         return FindWindowExW(main, IntPtr.Zero, "RsFileExplorerPage", null);
     }
 
+    // Where the contents pane of a process' window is, once the window is on the screen. Asks the
+    // window nothing, so it doesn't wait for the app.
+    public static int[] OpenedPage(int process) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr window, IntPtr data) {
+            IntPtr owner = Marshal.AllocHGlobal(4);
+            GetWindowThreadProcessId(window, owner);
+            bool its = Marshal.ReadInt32(owner) == process;
+            Marshal.FreeHGlobal(owner);
+            if (its && IsWindowVisible(window) && Class(window) == "RsFileExplorerWindow") found = window;
+            return found == IntPtr.Zero;
+        }, IntPtr.Zero);
+        if (found == IntPtr.Zero) return null;
+        RECT rect;
+        GetWindowRect(Page(found), out rect);
+        return new int[] { rect.Left, rect.Top };
+    }
+
     static IntPtr List(IntPtr main) {
         return FindWindowExW(Page(main), IntPtr.Zero, "SysListView32", null);
     }
@@ -259,16 +277,56 @@ public static class Native {
         return rect.Bottom - rect.Top;
     }
 
-    // A place on one of the two headings of the Home page, which are above the lists.
-    public static int[] HomeHeading(IntPtr main, bool recent) {
+    // The arrow of one of the two headings of the Home page, which are above the lists: that of
+    // Quick access or that of the files.
+    public static int[] HomeHeading(IntPtr main, bool files) {
         RECT rect;
-        GetWindowRect(recent ? List(main) : TileList(main), out rect);
-        return new int[] { rect.Left + 20, rect.Top - 22 };
+        GetWindowRect(files ? List(main) : TileList(main), out rect);
+        return new int[] { rect.Left - 10, rect.Top - 22 };
+    }
+
+    // The middle of the Recent button in the second heading, or of the Favourites one.
+    public static int[] HomeButton(IntPtr main, bool favourites) {
+        RECT rect;
+        GetWindowRect(List(main), out rect);
+        return new int[] { rect.Left + (favourites ? 153 : 48), rect.Top - 22 };
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     static extern void SHAddToRecentDocs(uint kind, string path);
     public static void AddRecent(string path) { SHAddToRecentDocs(3, path); }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct SHELLEXECUTEINFO {
+        public int Size;
+        public uint Mask;
+        public IntPtr Window;
+        public string Verb, File, Parameters, Directory;
+        public int Show;
+        public IntPtr Instance, List;
+        public string Class;
+        public IntPtr ClassKey;
+        public uint HotKey;
+        public IntPtr Icon, Process;
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern bool ShellExecuteExW(ref SHELLEXECUTEINFO info);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern IntPtr ILCreateFromPathW(string path);
+    [DllImport("shell32.dll")] static extern void ILFree(IntPtr list);
+
+    // File Explorer's own command, which makes a file a favourite or takes it off.
+    public static bool ToggleFavourite(string path) {
+        SHELLEXECUTEINFO info = new SHELLEXECUTEINFO();
+        info.Size = Marshal.SizeOf(info);
+        info.Mask = 0x4 | 0x1 | 0x100 | 0x400; // SEE_MASK_IDLIST, _CLASSNAME, _NOASYNC and _FLAG_NO_UI
+        info.Verb = "pintohomefile";
+        info.Class = "*";
+        info.List = ILCreateFromPathW(path);
+        // Without an item it would change something else.
+        if (info.List == IntPtr.Zero) return false;
+        info.Show = 1;
+        bool done = ShellExecuteExW(ref info);
+        ILFree(info.List);
+        return done;
+    }
 
     // The rows of the navigation pane: Home, the clouds, Quick access, This PC and Linux.
     public static Part[] TreeRows(IntPtr main) {
