@@ -3,12 +3,48 @@ Click-Button 'See more'
 Save-Screen 'about-menu'
 Send-Keys 'b'
 $version = (Get-Item $Exe).VersionInfo.ProductVersion
-Check 'About shows the version' {
-    "$([Native]::MessageText('About RS File Explorer'))".EndsWith("Version $version")
+$repository = [regex]::Match((Get-Content "$PSScriptRoot\..\..\..\Cargo.toml" -Raw), '(?m)^repository = "(.+?)"').Groups[1].Value
+# What is in the About box, or nothing if it isn't open.
+function Get-AboutParts {
+    $title = New-Object System.Windows.Automation.PropertyCondition (
+        [System.Windows.Automation.AutomationElement]::NameProperty), 'About RS File Explorer'
+    # A window with an owner is under that one.
+    $main = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    $box = $main.FindFirst('Children', $title)
+    if (-not $box) { $box = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst('Children', $title) }
+    if ($box) { $box.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) }
 }
+function Find-AboutLink {
+    Get-AboutParts | Where-Object {
+        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Hyperlink -and $_.Current.Name -eq $repository
+    } | Select-Object -First 1
+}
+# The programs that were started with the address of the repository, as a browser is.
+function Get-Browsers {
+    @(Get-CimInstance Win32_Process | Where-Object { $repository -and "$($_.CommandLine)".Contains($repository) })
+}
+Check 'About shows the version' {
+    Get-AboutParts | Where-Object { $_.Current.Name -match "Version $([regex]::Escape($version))(\s|$)" }
+}
+Check 'About has a link to the repository' { $repository -and (Find-AboutLink) }
 Save-Screen 'about'
-Send-Keys '{ENTER}'
-Check 'About closes' { $null -eq [Native]::MessageText('About RS File Explorer') }
+$before = (Get-Browsers).ProcessId
+$link = Find-AboutLink
+if ($link) {
+    $place = $link.Current.BoundingRectangle
+    Click-At ($place.Left + $place.Width / 2) ($place.Top + $place.Height / 2)
+}
+Check 'the link opens the repository in the browser' { Get-Browsers | Where-Object ProcessId -notin $before }
+Save-Screen 'about-link'
+Get-Browsers | Where-Object ProcessId -notin $before | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+}
+Check 'About stays open meanwhile' { Find-AboutLink }
+# The box has the keyboard, not the window it belongs to, which can't be put in front now.
+if ($link) { (Get-AboutParts | Where-Object { $_.Current.ClassName -match 'Button' } | Select-Object -First 1).SetFocus() }
+Send-Keys '{ESC}'
+Check 'Esc closes About' { -not (Get-AboutParts) }
+Focus-App
 
 Click-Item 'one.txt'
 Send-Keys '^c'

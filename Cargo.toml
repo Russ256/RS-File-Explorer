@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A simple, lightweight file explorer for Windows, written in Rust"
 license-file = "LICENSE"
+repository = "https://github.com/Russ256/RS-File-Explorer" # the link in About
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.101"

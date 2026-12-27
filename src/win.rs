@@ -47,7 +47,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::core::{GUID, PCWSTR, w};
+use windows_sys::core::{GUID, HRESULT, PCWSTR, w};
 
 use crate::archive;
 use crate::classic_menu::{self, DriveCommand, Errand, Prepared};
@@ -5453,25 +5453,58 @@ impl App {
     }
 
     /// About, on the See more menu: shows the app's version, which is `Cargo.toml`'s or, in a
-    /// release, the one that release.yml put there.
+    /// release, the one that release.yml put there, and a link to the page of its source code.
+    /// This is a task dialog, as a message box can't have links.
     fn show_about(&self) {
+        unsafe extern "system" fn on_event(
+            dialog: HWND,
+            event: u32,
+            _: WPARAM,
+            _: LPARAM,
+            _: isize,
+        ) -> HRESULT {
+            // There is only one link.
+            if event == TDN_HYPERLINK_CLICKED as u32 {
+                let page = wide(env!("CARGO_PKG_REPOSITORY"));
+                let open = w!("open");
+                unsafe {
+                    ShellExecuteW(dialog, open, page.as_ptr(), null(), null(), SW_SHOWNORMAL)
+                };
+            }
+            S_OK
+        }
+
         let focus = unsafe { GetFocus() };
         let text = wide(concat!(
-            "RS File Explorer\nVersion ",
-            env!("CARGO_PKG_VERSION")
+            "Version ",
+            env!("CARGO_PKG_VERSION"),
+            "\n\n<a href=\"",
+            env!("CARGO_PKG_REPOSITORY"),
+            "\">",
+            env!("CARGO_PKG_REPOSITORY"),
+            "</a>"
         ));
-        let message = MSGBOXPARAMSW {
-            cbSize: size_of::<MSGBOXPARAMSW>() as u32,
-            hwndOwner: self.main,
+        let about = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: self.main,
             hInstance: unsafe { GetModuleHandleW(null()) },
-            lpszText: text.as_ptr(),
-            lpszCaption: w!("About RS File Explorer"),
-            dwStyle: MB_OK | MB_USERICON,
-            lpszIcon: 1 as PCWSTR, // the app's icon (see build.rs)
+            // Without the second, Esc wouldn't close it.
+            dwFlags: TDF_ENABLE_HYPERLINKS
+                | TDF_ALLOW_DIALOG_CANCELLATION
+                | TDF_POSITION_RELATIVE_TO_WINDOW
+                | TDF_SIZE_TO_CONTENT,
+            dwCommonButtons: TDCBF_OK_BUTTON,
+            pszWindowTitle: w!("About RS File Explorer"),
+            Anonymous1: TASKDIALOGCONFIG_0 {
+                pszMainIcon: 1 as PCWSTR, // the app's icon (see build.rs)
+            },
+            pszMainInstruction: w!("RS File Explorer"),
+            pszContent: text.as_ptr(),
+            pfCallback: Some(on_event),
             ..Default::default()
         };
         unsafe {
-            MessageBoxIndirectW(&message);
+            TaskDialogIndirect(&about, null_mut(), null_mut(), null_mut());
             SetFocus(focus);
         }
     }
