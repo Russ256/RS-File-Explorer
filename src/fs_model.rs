@@ -2586,6 +2586,7 @@ impl Neighbour {
             icon: (parts.next()?, parts.next()?.parse().ok()?),
             id_list: parts.next()?,
             page: parts.next()?,
+            missed: 0,
         };
         parts.next().is_none().then_some(neighbour)
     }
