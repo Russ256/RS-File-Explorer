@@ -2,6 +2,7 @@
 # computer that can be found here is this one.
 $sharedName = "rsfe$PID"
 $computer = $env:COMPUTERNAME
+$mapped = "$sharedName (\\$computer) (Y:)"
 $firewall = New-Object -ComObject HNetCfg.FwPolicy2
 # Network discovery, and file and printer sharing.
 $rules = '@FirewallAPI.dll,-32752', '@FirewallAPI.dll,-28502'
@@ -18,7 +19,7 @@ function Click-Notice([string] $name) {
     if (-not $part) { throw "There is no $name on the bar" }
     Click-At ($part.Left + $part.Width / 2) ($part.Top + $part.Height / 2)
 }
-function Test-Title([string] $like) { $app.Refresh(); $app.MainWindowTitle -like $like }
+function Test-Title([string] $like) { [Native]::Title($app.MainWindowHandle) -like $like }
 
 # The buttons of Windows' question about public networks.
 function Find-Answer([string] $name) {
@@ -31,7 +32,14 @@ function Find-Answer([string] $name) {
     }
 }
 
+Add-Type -Path "$PSScriptRoot\..\PretendDevices.cs"
+$ownAddress = (Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1).IPv4Address.IPAddress
+$pretend = [PretendDevices]::new($ownAddress)
+$pretend.Add('Pretend router', 'InternetGatewayDevice:1', 'NetworkInfrastructure.Router')
+
 try {
+    # The part before may have left it on.
+    Set-Setting 'FullPath' 0 'CabinetState'
     foreach ($rule in $rules) { foreach ($kind in $profiles) { $firewall.EnableRuleGroup($kind, $rule, $false) } }
     net share "$sharedName=$folder" /grant:"$(whoami),full" /remark:'Made by the test' | Out-Null
 
@@ -40,11 +48,15 @@ try {
     Check 'the bar is only there in Network' { -not (Get-Notice) }
     Click-InTree 'Network'
     Check 'Network opens' { Test-Title 'Network -*' }
+    $networkIcon = Get-AddressIcon
     Check 'a bar says that network discovery is turned off' {
         (Get-Notice).Name -like 'Network discovery and file sharing are turned off.*Click to change*'
     }
     Save-Screen '32-network-off'
     Check 'nothing is found' { "$([Native]::Status($app.MainWindowHandle))" -match '^\s*0 items' }
+    Click-InTree 'Network' -Right
+    Check 'Network can be expanded even so' { (Get-Names)[0] -eq 'Expand' }
+    Send-Keys '{ESC}'
     Click-Notice 'Close'
     Check 'the cross closes the bar' { -not (Get-Notice) }
     Click-InTree 'This PC'
@@ -151,6 +163,7 @@ try {
     Send-Keys '{ENTER}'
     Check 'a shared folder opens' { Find-Item 'one.txt' }
     Check 'and is in the navigation pane' { Find-InTree $sharedName }
+    Check 'and the address bar still has the icon of Network' { (Get-AddressIcon) -eq $networkIcon }
     Save-Screen '33-share'
     Send-Keys '^+n'
     Wait-Naming
@@ -162,9 +175,6 @@ try {
     Undo-Last
     Confirm-Delete { -not (Test-Path "$folder\New folder") } '33-undo-in-share'
     Check 'and undone' { -not (Test-Path "$folder\From afar") -and -not (Test-Path "$folder\New folder") }
-    # The tooltip of an item under the mouse can be taken for the app's window, whose title is wrong then.
-    $x, $y = [Native]::EmptySpace($app.MainWindowHandle)
-    [Native]::SetCursorPos($x, $y) | Out-Null
     Send-Keys '%{UP}'
     Check 'up from a shared folder is its computer' { (Test-Title "$computer -*") -and (Find-Item $sharedName) }
     Send-Keys '%{UP}'
@@ -212,7 +222,44 @@ try {
     Click-InTree 'This PC' -Right
     Check 'and so has that of This PC' { Find-MenuItem 'Map network drive...' }
     Send-Keys '{ESC}'
+
+    # A device, which only Windows knows the commands of.
+    $pretend.Start()
+    if (Wait-For { Find-Item 'Pretend router' } 60) {
+        Click-Item 'Pretend router' -Right
+        Check 'a device has the menu that Explorer has for it' {
+            $names = "$(Get-Names)"
+            $names -like '*View device webpage*Properties*' -and $names -notlike '*Copy as path*'
+        }
+        Save-Screen '34-device-menu'
+        Click-Menu 'View device webpage'
+        Check 'and its page can be opened from that' { $pretend.Visits -gt 0 }
+        Wait-For { [Native]::GetForegroundWindow() -ne $app.MainWindowHandle } | Out-Null
+        Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Focus-App
+    } else {
+        Write-Host 'SKIP  a device in Network: Windows finds none'
+        Add-Result ':heavy_minus_sign: Skipped' 'a device in Network: Windows finds none'
+    }
+
+    # A shared folder with a drive letter.
+    net use Y: "\\$computer\$sharedName" /persistent:no | Out-Null
+    Check 'a network drive that is mapped appears' { Find-InTree $mapped }
+    Click-InTree $mapped -Right
+    Check 'it can be expanded and disconnected' { (Get-Names)[0] -eq 'Expand' -and (Find-MenuItem 'Disconnect') }
+    Check-MenuIcons 'a network drive'
+    Save-Screen '35-network-drive-menu'
+    Click-Menu 'Expand'
+    Check 'Expand opens its branch' { [Native]::IsOpen($app.MainWindowHandle, $mapped) }
+    Click-InTree $mapped -Right
+    Click-Menu 'Collapse'
+    Check 'and Collapse closes it' { -not [Native]::IsOpen($app.MainWindowHandle, $mapped) }
+    Click-InTree $mapped -Right
+    Click-Menu 'Disconnect'
+    Check 'Disconnect takes it away' { -not (Test-Path 'Y:\') -and -not (Find-InTree $mapped) }
 } finally {
+    $pretend.Stop()
+    if (Test-Path 'Y:\') { net use Y: /delete /y | Out-Null }
     net share $sharedName /delete /y | Out-Null
     foreach ($was in $rulesBefore) { $firewall.EnableRuleGroup($was[0], $was[1], $was[2]) }
     foreach ($was in $servicesBefore) {

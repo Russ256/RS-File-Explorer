@@ -2902,10 +2902,12 @@ pub fn menu_process_is_done(last_used: Duration, last_held: Duration) -> bool {
 }
 
 /// Whether one of Windows' commands for a drive is on the first right-click menu too, as in
-/// Explorer: those of BitLocker (such as "encrypt-bde-elev" and "manage-bde"), Format and Eject.
+/// Explorer: those of BitLocker (such as "encrypt-bde-elev" and "manage-bde"), Format, Eject and,
+/// for a network drive, Disconnect.
 pub fn is_drive_command(verb: &str) -> bool {
     let verb = verb.to_ascii_lowercase();
-    matches!(verb.as_str(), "format" | "eject") || verb.split('-').any(|part| part == "bde")
+    matches!(verb.as_str(), "format" | "eject" | "disconnectnetworkdrive")
+        || verb.split('-').any(|part| part == "bde")
 }
 
 /// Whether Windows has put the commands of app packages on a menu, which it does some time after a
@@ -4779,7 +4781,13 @@ mod tests {
 
     #[test]
     fn drive_commands() {
-        for verb in ["format", "Eject", "encrypt-bde-elev", "manage-bde"] {
+        for verb in [
+            "format",
+            "Eject",
+            "disconnectNetworkDrive",
+            "encrypt-bde-elev",
+            "manage-bde",
+        ] {
             assert!(is_drive_command(verb), "{verb}");
         }
         for verb in ["", "open", "properties", "PowerShell7x64", "formatted"] {

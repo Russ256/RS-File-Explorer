@@ -480,9 +480,10 @@ struct HomeParts {
 #[derive(Clone, Copy)]
 enum CrumbsIcon {
     Home,
-    /// For This PC, Linux and all that is in them, and the folders that other computers share.
+    /// For This PC, Linux and all that is in them.
     Computer,
-    /// For Network and the computers in it.
+    /// For Network and all that is in it. Explorer has the computer's in shared folders, but this
+    /// was asked for.
     Network,
     /// That of the cloud the path starts at, in the system image list.
     Cloud(i32),
@@ -1996,7 +1997,7 @@ impl App {
 
     /// Gives the address bar its parts for the folder being shown. In OneDrive or the like they
     /// start there, with its icon, as in Explorer, and not at the drive. Home has a house before
-    /// it, and everything else a computer.
+    /// it, Network a globe, and everything else a computer.
     fn set_crumbs(&self) {
         let current = self.current.borrow();
         let clouds = self.clouds.borrow();
@@ -2008,9 +2009,7 @@ impl App {
         self.crumbs_icon.set(match &holding {
             Some((cloud, _)) => CrumbsIcon::Cloud(cloud.icon),
             None if fs_model::is_home(&current) => CrumbsIcon::Home,
-            None if fs_model::is_network_root(&current) || fs_model::is_server(&current) => {
-                CrumbsIcon::Network
-            }
+            None if fs_model::network_crumbs(&current).is_some() => CrumbsIcon::Network,
             None => CrumbsIcon::Computer,
         });
         *self.crumbs.borrow_mut() = match holding {
@@ -2527,10 +2526,6 @@ impl App {
         }
         let computers = self.computers();
         self.sync_item(item, Path::new(fs_model::NETWORK), &computers);
-        if computers.is_empty() && self.sharing.get().is_none_or(|_| self.is_looking()) {
-            // It isn't known yet that there are none.
-            tree_set_has_children(self.tree, item, true);
-        }
     }
 
     /// The computers that Network has in the tree, by their names alone.
@@ -5284,7 +5279,9 @@ impl App {
             .filter(|e| e.is_dir)
             .map(|e| (e.name.as_str(), e))
             .collect();
-        tree_set_has_children(self.tree, item, !missing.is_empty());
+        // As in Explorer, Network can always be opened, to look for some.
+        let has_branch = !missing.is_empty() || fs_model::is_network_root(folder);
+        tree_set_has_children(self.tree, item, has_branch);
         let mut child = tree_next(self.tree, TVGN_CHILD, item);
         if child == 0 && !tree_is_open(self.tree, item) {
             // Not opened yet: `fill_branch` reads it when it is. (One that is open without
@@ -8664,6 +8661,17 @@ impl App {
         is_share.then(|| path.to_string_lossy().into_owned())
     }
 
+    /// Whether a target is the selected items and there is a device in Network among them, not only
+    /// computers.
+    fn devices_selected(&self, target: Target) -> bool {
+        matches!(target, Target::Item(_))
+            && self.page_kind.get() == Page::Network
+            && !self
+                .selected_list_items()
+                .iter()
+                .all(|&(_, is_folder)| is_folder)
+    }
+
     /// Whether the selected items are all folders that the computer being shown shares.
     fn shares_selected(&self) -> bool {
         if self.page_kind.get() != Page::Server {
@@ -9713,6 +9721,12 @@ impl App {
             end_highlight();
             return;
         }
+        if self.devices_selected(target) {
+            // Explorer too has no other menu for them than Windows' own.
+            let prepared = self.prepare_more_options(target, false, false);
+            self.show_more_options(target, false, pt, prepared);
+            return;
+        }
         let extensions = self.extensions_for(target);
         let drive = self.drive_root(target);
         let mut more_options = None;
@@ -9817,6 +9831,7 @@ impl App {
                 for (command, found) in (MENU_DRIVE..).zip(&drive_commands) {
                     let picture = match found.verb.as_str() {
                         "eject" => w!("\u{F847}"),
+                        "disconnectNetworkDrive" => w!("\u{E8CD}"),
                         "format" => w!("\u{EDA2}"), // a drive
                         _ => w!("\u{E72E}"),        // BitLocker's: a lock
                     };

@@ -635,7 +635,10 @@ fn show() -> Option<()> {
         } else {
             paths.first()?.parent().map(PathBuf::from)
         };
-        let folder = folder.filter(|folder| !folder.as_os_str().is_empty());
+        // Nor is there one that holds the devices in Network.
+        let folder = folder.filter(|folder| {
+            !folder.as_os_str().is_empty() && !folder.to_string_lossy().starts_with("::")
+        });
         end_when_done(references, references.read_volatile(), app);
         invoke(picked_from, command, window, folder.as_deref(), place);
         handle_messages()

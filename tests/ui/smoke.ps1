@@ -191,6 +191,13 @@ public static class Native {
             || SendMessageW(tree, 0x110F /* TVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero;
     }
 
+    // The app's title, whatever other window it has at the moment, such as a tooltip.
+    public static string Title(IntPtr main) {
+        StringBuilder text = new StringBuilder(500);
+        SendMessageW(main, 0x000D /* WM_GETTEXT */, (IntPtr)text.Capacity, text);
+        return text.ToString();
+    }
+
     // The text of a message box, or null if none with this title is open.
     public static string MessageText(string title) {
         IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", title);
