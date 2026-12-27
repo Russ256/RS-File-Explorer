@@ -742,6 +742,8 @@ struct App {
     looking: RefCell<Option<Looking>>,
     /// Whether that is only to see if anything has changed, which isn't shown.
     looking_again: Cell<bool>,
+    /// Whether the user asked for it with Refresh, and not by going to Network.
+    refreshing: Cell<bool>,
     /// A process to show the menu of a device with, while there are any on the page.
     device_menu: RefCell<Option<Ready>>,
     /// The pane that had the focus when another window was last used.
@@ -2657,7 +2659,7 @@ impl App {
             self.looking.take();
             let seen = self.neighbours_seen.take();
             if news.complete {
-                let asked = !self.looking_again.get();
+                let asked = self.refreshing.take();
                 fs_model::forget_missing(&mut self.neighbours.borrow_mut(), &seen, asked);
             }
         }
@@ -3968,7 +3970,7 @@ impl App {
         match command {
             MORE => self.network_page_menu(place, true),
             UNDO => self.undo(),
-            REFRESH => self.refresh(),
+            REFRESH => self.reload(),
             _ => {
                 if let Some(picked) = above(SORTING).filter(|&picked| picked <= GROUP_DESCENDING) {
                     self.pick_sorting(picked);
@@ -4504,7 +4506,10 @@ impl App {
         let search = self.place().search;
         match search {
             Some(query) => self.start_search(query),
-            None => self.refresh(),
+            None => {
+                self.refreshing.set(self.page_kind.get() == Page::Network);
+                self.refresh()
+            }
         }
     }
 
@@ -13897,6 +13902,7 @@ pub fn run() {
             visited: RefCell::new(Vec::new()),
             looking: RefCell::new(None),
             looking_again: Cell::new(false),
+            refreshing: Cell::new(false),
             device_menu: RefCell::new(None),
             was_focused: Cell::new(null_mut()),
             waiting: Cell::new(false),

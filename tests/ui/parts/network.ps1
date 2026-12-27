@@ -414,8 +414,10 @@ try {
             }
             Write-Host "      $((Get-Names) -join ', ')"
             Save-Screen '34-player-menu'
-            # While that is open. The router was the first, so it has a menu of its own.
-            Click-Item 'Pretend router' -Right
+            # While that is open. The router was the first, so it has a menu of its own. The one that
+            # is open covers all of it but the edge.
+            $row = Find-Item 'Pretend router'
+            Click-At ($row.Left + 12) ($row.Top + $row.Height / 2) -Right
             $time = [Diagnostics.Stopwatch]::StartNew()
             Check 'a right-click on another device opens the menu of that one' {
                 "$(Get-Names)" -eq 'View device webpage Create shortcut Properties'
@@ -423,7 +425,8 @@ try {
             $took = $time.ElapsedMilliseconds
             Write-Host "      after $took ms"
             Check 'also without a long wait' { $took -lt 2000 }
-            Click-Item 'Pretend player' -Right
+            $row = Find-Item 'Pretend player'
+            Click-At ($row.Left + 12) ($row.Top + 12) -Right
             Check 'and back again' { Find-MenuItem 'Open Media Player' }
             Save-Screen '34-second-menu'
             Send-Keys '{ESC}'
