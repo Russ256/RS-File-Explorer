@@ -136,6 +136,36 @@ public static class Native {
         return before != 0;
     }
 
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint which, out uint paths, out uint modes);
+    [DllImport("user32.dll")]
+    static extern int QueryDisplayConfig(uint which, ref uint paths, byte[] path, ref uint modes, byte[] mode, IntPtr topology);
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(byte[] request);
+    [DllImport("user32.dll")] static extern int DisplayConfigSetDeviceInfo(byte[] request);
+    // -4 has this thread see real pixels whatever the scaling. Returns what it had before.
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+    // Sets the scaling of the screen as the Settings app does, through requests that aren't
+    // documented: 0 is 100%, 1 is 125% and so on. Returns whether Windows took it.
+    public static bool ScaleScreen(int step) {
+        uint paths, modes;
+        if (GetDisplayConfigBufferSizes(2 /* QDC_ONLY_ACTIVE_PATHS */, out paths, out modes) != 0) return false;
+        byte[] path = new byte[72 * paths], mode = new byte[64 * modes];
+        if (QueryDisplayConfig(2, ref paths, path, ref modes, mode, IntPtr.Zero) != 0) return false;
+        // The steps are counted from the scaling that Windows recommends.
+        byte[] get = ScaleRequest(-3, 32, path);
+        if (DisplayConfigGetDeviceInfo(get) != 0) return false;
+        byte[] set = ScaleRequest(-4, 24, path);
+        BitConverter.GetBytes(step + BitConverter.ToInt32(get, 20)).CopyTo(set, 20);
+        return DisplayConfigSetDeviceInfo(set) == 0;
+    }
+    static byte[] ScaleRequest(int type, int size, byte[] path) {
+        byte[] request = new byte[size];
+        BitConverter.GetBytes(type).CopyTo(request, 0);
+        BitConverter.GetBytes(size).CopyTo(request, 4);
+        Array.Copy(path, 0, request, 8, 12); // the graphics card and the screen
+        return request;
+    }
+
     // Whether a name is being typed in the list.
     public static bool Naming(IntPtr main) {
         if (IsWindowVisible(SendMessageW(List(main), 0x1018 /* LVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero))) return true;
@@ -1177,6 +1207,23 @@ function Test-Thumbnail {
     $canvas.CopyFromScreen($item.Left + $item.Width / 2, $item.Top + 50, 0, 0, $dot.Size)
     $color = $dot.GetPixel(0, 0)
     $color.R -gt 200 -and $color.G -lt 120 -and $color.B -lt 60
+}
+
+# How many pixels wide the test picture is where it is shown.
+function Get-PictureWidth {
+    $item = Find-Item 'picture.png'
+    if (-not $item) { return 0 }
+    $row = New-Object System.Drawing.Bitmap $item.Width, 1
+    $canvas = [System.Drawing.Graphics]::FromImage($row)
+    # Above the middle, as the name is at the bottom.
+    $canvas.CopyFromScreen($item.Left, [int]($item.Top + $item.Height * 0.4), 0, 0, $row.Size)
+    $orange = 0..($row.Width - 1) | Where-Object {
+        $color = $row.GetPixel($_, 0)
+        $color.R -gt 200 -and $color.G -lt 120 -and $color.B -lt 60
+    }
+    $canvas.Dispose()
+    $row.Dispose()
+    @($orange).Count
 }
 
 # The names shown in the File Explorer window that is open.

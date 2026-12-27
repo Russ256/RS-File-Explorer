@@ -7617,7 +7617,7 @@ impl App {
     fn show_view(&self) {
         let view = self.view.get();
         let blank = |w, h| unsafe { ImageList_Create(w, h, ILC_COLOR, 0, 1) };
-        let size = view.picture_size().map(|size| self.px(f32::from(size)));
+        let size = view.picture_pixels(self.scale.get());
         // The size of an icon as the list sees it, which in the tiles view is the whole
         // tile, and in the content view as tall as a row. The rest of those is ours to draw.
         let blank_icons = match (view, size) {
@@ -7970,7 +7970,7 @@ impl App {
         let space = drive.and_then(|drive| drive.space);
 
         let pad = self.px(ITEM_PAD);
-        let picture_size = self.px(f32::from(self.view.get().picture_size()?));
+        let picture_size = self.view.get().picture_pixels(self.scale.get())?;
         let top = (bounds.top + bounds.bottom - picture_size) / 2;
         let picture = RECT {
             left: bounds.left + pad,
@@ -8233,10 +8233,9 @@ impl App {
         let Some(entry) = entries.get(index as usize) else {
             return;
         };
-        let Some(size) = self.view.get().picture_size() else {
+        let Some(size) = self.view.get().picture_pixels(self.scale.get()) else {
             return;
         };
-        let size = self.px(f32::from(size));
         let left = (place.left + place.right - size) / 2;
         let top = (place.top + place.bottom - size) / 2;
         let square = RECT {
