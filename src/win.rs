@@ -67,6 +67,7 @@ use crate::grey_icons;
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
 use crate::linux;
+use crate::menu_keys;
 use crate::menu_row;
 use crate::new_menu::NewMenu;
 use crate::open_with::{self, OpenWith, Opener};
@@ -9165,7 +9166,7 @@ impl App {
                     }
                 }
                 if can_run_as_admin {
-                    let text = w!("Ru&n as administrator");
+                    let text = w!("Run as &administrator");
                     let shield = glyph(w!("\u{E7EF}"));
                     menu_icons.append(menu, MENU_RUN_AS_ADMIN, text, shield, true);
                 }
@@ -9174,7 +9175,7 @@ impl App {
                     menu_icons.append(menu, MENU_LOCATION, text, glyph(w!("\u{E8DA}")), true);
                 }
                 if is_root || is_folder {
-                    let text = w!("Open in new &window");
+                    let text = w!("Op&en in new window");
                     menu_icons.append(menu, MENU_NEW_WINDOW, text, glyph(w!("\u{E8A7}")), true);
                 }
                 for (command, found) in (MENU_DRIVE..).zip(&drive_commands) {
@@ -9206,10 +9207,10 @@ impl App {
                             AppendMenuW(kinds, MF_STRING, command as usize, text);
                         }
                         let position = GetMenuItemCount(menu) as u32;
-                        AppendMenuW(menu, MF_POPUP, kinds as usize, w!("Compre&ss to..."));
+                        AppendMenuW(menu, MF_POPUP, kinds as usize, w!("Compress to..."));
                         menu_icons.add_unmarked(menu, position, picture, true);
                     } else {
-                        let text = w!("Compre&ss to ZIP file");
+                        let text = w!("Compress to ZIP file");
                         menu_icons.append(menu, MENU_ZIP, text, picture, true);
                     }
                 }
@@ -9271,7 +9272,7 @@ impl App {
             new_group();
             let mut add_terminal = || {
                 if is_folder {
-                    let text = w!("Open in T&erminal");
+                    let text = w!("Open in &Terminal");
                     menu_icons.append(menu, MENU_TERMINAL, text, glyph(w!("\u{E756}")), true);
                     if let Some(pixels) = &terminal_icon {
                         let position = GetMenuItemCount(menu) - 1;
@@ -9287,7 +9288,7 @@ impl App {
             }
             if !is_home && !is_linux {
                 new_group();
-                let text = w!("&Show more options");
+                let text = w!("Sho&w more options");
                 menu_icons.append(menu, MENU_MORE, text, glyph(w!("\u{E712}")), true);
             }
             let last = GetMenuItemCount(menu) - 1;
@@ -9309,7 +9310,8 @@ impl App {
             if !is_home && !is_linux && more_options.is_none() {
                 more_options = self.prepare_more_options(target, pane_folder.is_some(), false);
             }
-            let command = menu_row::track(menu, MENU_ROW, buttons, style, pt, self.main);
+            let command =
+                menu_row::track(menu, MENU_ROW, buttons, style, pt, self.main, from_keyboard);
             if let Some(drive) = &drive {
                 if let Some(prepared) = more_options.take() {
                     let (prepared, found) = prepared.drive_commands(Duration::ZERO);
@@ -9613,7 +9615,8 @@ impl App {
     /// Handles a message from an open menu. Open with and New, which are Windows' own, fill
     /// their submenus when they open; the items of every menu are set equally far apart.
     fn menu_message(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-        let for_row = menu_row::handle(msg, wparam, lparam);
+        let for_row = menu_keys::handle(msg, wparam, lparam)
+            .or_else(|| menu_row::handle(msg, wparam, lparam));
         if for_row.is_some() || msg == WM_MENUSELECT {
             return for_row;
         }
@@ -10663,7 +10666,8 @@ impl App {
                 let place = unsafe { *(lparam as *const RECT) };
                 self.rescale((wparam & 0xFFFF) as f32 / 96.0, place);
             }
-            WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR | WM_MENUSELECT => {
+            WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR | WM_MENUSELECT
+            | WM_ENTERIDLE => {
                 return self.menu_message(msg, wparam, lparam);
             }
             WM_EXITMENULOOP => grey_icons::stop(),
@@ -11939,8 +11943,8 @@ fn pin_text((pins, choice): &(Pins, PinChoice)) -> (PCWSTR, PCWSTR) {
     match (pins, choice) {
         (Pins::Folders, PinChoice::Pin(_)) => (w!("Pin to &Quick access"), w!("\u{E718}")),
         (Pins::Folders, PinChoice::Unpin(_)) => (w!("Unpin from &Quick access"), w!("\u{E77A}")),
-        (Pins::Favourites, PinChoice::Pin(_)) => (w!("Add to Fa&vourites"), w!("\u{E734}")),
-        (Pins::Favourites, PinChoice::Unpin(_)) => (w!("Remove from Fa&vourites"), w!("\u{E8D9}")),
+        (Pins::Favourites, PinChoice::Pin(_)) => (w!("Add to &Favourites"), w!("\u{E734}")),
+        (Pins::Favourites, PinChoice::Unpin(_)) => (w!("Remove from &Favourites"), w!("\u{E8D9}")),
     }
 }
 

@@ -135,15 +135,6 @@ public static class Native {
         return before != 0;
     }
 
-    // Has menus always underline their access keys, or only when opened with the keyboard, as on
-    // most computers. Effects has to be on for that. Returns whether they always did.
-    public static bool MenuUnderlines(bool on) {
-        int before;
-        GetParameter(0x100A /* SPI_GETMENUUNDERLINES */, 0, out before, 0);
-        SetParameter(0x100B /* SPI_SETMENUUNDERLINES */, 0, (IntPtr)(on ? 1 : 0), 0);
-        return before != 0;
-    }
-
     [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint which, out uint paths, out uint modes);
     [DllImport("user32.dll")]
     static extern int QueryDisplayConfig(uint which, ref uint paths, byte[] path, ref uint modes, byte[] mode, IntPtr topology);
@@ -541,6 +532,33 @@ public static class Native {
             texts.Add(text.ToString());
         }
         return texts.ToArray();
+    }
+
+    // The window with the letters that pick the items, on badges beside the open menu. It is cut
+    // to their shape.
+    [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr window, IntPtr region);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+    [DllImport("gdi32.dll")] static extern bool PtInRegion(IntPtr region, int x, int y);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr thing);
+
+    static IntPtr Badges() {
+        IntPtr window = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "RsFileExplorerMenuKeys", null);
+        return window != IntPtr.Zero && IsWindowVisible(window) ? window : IntPtr.Zero;
+    }
+
+    public static bool HasBadges() { return Badges() != IntPtr.Zero; }
+
+    // Whether there is a badge at a point on the screen.
+    public static bool BadgeAt(int x, int y) {
+        IntPtr window = Badges();
+        if (window == IntPtr.Zero) return false;
+        RECT place;
+        GetWindowRect(window, out place);
+        IntPtr region = CreateRectRgn(0, 0, 0, 0);
+        GetWindowRgn(window, region);
+        bool found = PtInRegion(region, x - place.Left, y - place.Top);
+        DeleteObject(region);
+        return found;
     }
 
     // The middle of the Name heading of the list.

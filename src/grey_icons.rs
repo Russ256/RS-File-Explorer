@@ -15,6 +15,7 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
+use crate::menu_keys;
 use crate::menu_row::{DrawItem, WM_UAHDRAWMENUITEM, is_menu};
 
 /// From the start of an item, how much further than its picture's width the middle of the space
@@ -98,6 +99,12 @@ unsafe extern "system" fn menu_proc(
     match msg {
         WM_UAHDRAWMENUITEM => {
             let draw = lparam as *mut DrawItem;
+            unsafe {
+                if menu_keys::has_badges((*draw).menu.menu) {
+                    // Their letters aren't underlined as well.
+                    (*draw).item.itemState |= ODS_NOACCEL;
+                }
+            }
             let (state, dc, place, menu, position) = unsafe {
                 let item = &(*draw).item;
                 let menu = (*draw).menu.menu;
