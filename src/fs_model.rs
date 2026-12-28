@@ -2935,6 +2935,8 @@ pub struct ShellCommands {
     pub paste_shortcut: bool,
     /// Create shortcut. Not for what is in a ZIP file.
     pub link: bool,
+    /// Only for files, and not for those in a ZIP file.
+    pub share: bool,
 }
 
 impl ShellCommand {
@@ -2968,8 +2970,8 @@ impl ShellCommand {
             "pastelink" if can.paste_shortcut => ShellCommand::PasteShortcut,
             "link" if can.link => ShellCommand::CreateShortcut,
             "rename" if can.rename => ShellCommand::Rename,
-            // Its window has to be over one of the same process. It is only on the menu of files.
-            "windows.modernshare" => ShellCommand::Share,
+            // Its window has to be over one of the same process.
+            "windows.modernshare" if can.share => ShellCommand::Share,
             "delete" if can.change => ShellCommand::Delete,
             "undo" => ShellCommand::Undo,
             _ => return None,
@@ -4763,6 +4765,7 @@ mod tests {
             paste: true,
             paste_shortcut: true,
             link: true,
+            share: true,
         };
         let command = |verb| ShellCommand::from_verb(verb, all);
         assert_eq!(command("Rename"), Some(ShellCommand::Rename));
@@ -4784,6 +4787,7 @@ mod tests {
             paste: false,
             paste_shortcut: false,
             link: false,
+            share: false,
         };
         // A drive.
         let drive = ShellCommands {
@@ -4806,6 +4810,7 @@ mod tests {
             "pastelink",
             "link",
             "rename",
+            "windows.modernshare",
             "delete",
         ] {
             assert_eq!(ShellCommand::from_verb(verb, none), None);

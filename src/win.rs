@@ -9619,6 +9619,7 @@ impl App {
                 paste: self.paste_destination(target).is_some(),
                 paste_shortcut: self.paste_destination(target).is_some() && self.has_copied_files(),
                 link: !background && !is_this_pc && !self.archived_selected(),
+                share: self.can_share(target),
             },
             paths,
         };
