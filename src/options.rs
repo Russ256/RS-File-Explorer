@@ -1051,6 +1051,20 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                         PostMessageW(page, WM_TICKED, 0, 0);
                         false
                     }
+                    // Starts in the list, as Enter would press the first button.
+                    PSN_QUERYINITIALFOCUS if !list.is_null() => {
+                        SetWindowLongPtrW(page, DWLP_MSGRESULT as i32, list as isize);
+                        return 1;
+                    }
+                    // Otherwise a button that was used would still be pressed by Enter.
+                    NM_SETFOCUS if wparam == LIST as usize => {
+                        for button in [APPLY_TO_FOLDERS, RESET_FOLDERS] {
+                            let style = BS_PUSHBUTTON as usize;
+                            SendDlgItemMessageW(page, button, BM_SETSTYLE, style, 1);
+                        }
+                        SendMessageW(page, DM_SETDEFID, 0, 0);
+                        false
+                    }
                     // The headings can't be closed,
                     TVN_ITEMEXPANDINGW => true,
                     // or ticked.

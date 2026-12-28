@@ -218,7 +218,11 @@ Click-Button 'Sort'
 Click-Menu 'Descending'
 Wait-Quiet
 Use-FolderViews $applyButton 'n'
-Send-Keys '{ESC}'
+Click-Options @('Show status bar', 'Show status bar')
+Send-Keys '{ENTER}'
+Check 'Enter in the list is for OK, not for the button used before' {
+    $null -eq [Native]::OptionButton('OK') -and $null -eq [Native]::MessageText('Folder Views')
+}
 Go-To "$looks\Three"
 Check 'No to Apply to Folders changes nothing' { (Find-Item 'small.txt') -and (Get-View) -eq 1 }
 Send-Keys '^+7'
