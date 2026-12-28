@@ -9285,7 +9285,8 @@ impl App {
             }
             if !is_home && !is_linux {
                 new_group();
-                let text = w!("&Show more options\tShift+F10");
+                // Shift+F10 opens it too, but Explorer doesn't say so on the menu.
+                let text = w!("&Show more options");
                 menu_icons.append(menu, MENU_MORE, text, glyph(w!("\u{E712}")), true);
             }
             let last = GetMenuItemCount(menu) - 1;

@@ -518,6 +518,22 @@ public static class Native {
         return new int[] { with, without };
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetMenuStringW(IntPtr menu, int item, StringBuilder text, int size, int flags);
+
+    // The texts of the open menu's items as the app gave them, with any shortcut after a tab.
+    public static string[] MenuTexts() {
+        List<string> texts = new List<string>();
+        IntPtr window = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32768", null);
+        IntPtr menu = SendMessageW(window, 0x01E1 /* MN_GETHMENU */, IntPtr.Zero, IntPtr.Zero);
+        for (int i = 0; i < GetMenuItemCount(menu); i++) {
+            StringBuilder text = new StringBuilder(256);
+            GetMenuStringW(menu, i, text, text.Capacity, 0x400); // MF_BYPOSITION
+            texts.Add(text.ToString());
+        }
+        return texts.ToArray();
+    }
+
     // The middle of the Name heading of the list.
     public static int[] Heading(IntPtr main) {
         RECT rect;

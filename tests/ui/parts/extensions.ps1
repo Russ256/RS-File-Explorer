@@ -62,6 +62,10 @@ try {
         $names = @([Native]::MenuItems().Name | Where-Object { $_ -and $_[0] -ne [char] 0xA0 })
         $names[-1] -eq 'Show more options'
     }
+    Check 'which has no shortcut beside it, unlike Properties' {
+        $texts = [Native]::MenuTexts()
+        ($texts -contains '&Show more options') -and ($texts -contains "P&roperties`tAlt+Enter")
+    }
     Check-MenuSpacing 'a file with an extension'
     Click-Menu 'Test command'
     Check 'the command is run for the file' { (Get-Picked) -eq "Test command: $folder\one.txt" }
