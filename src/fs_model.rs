@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::recycle;
 
@@ -292,12 +292,14 @@ pub enum Column {
     PercentFull = 15,
     /// What Windows says of a drive, which is hardly ever anything.
     DriveStatus = 16,
+    /// Only the computers and devices in Network have it.
+    Workgroup = 17,
 }
 
 impl Column {
     /// Every column, in the order they are shown and listed in the headings' menu, which is that
     /// of their numbers.
-    pub const ALL: [Column; 17] = [
+    pub const ALL: [Column; 18] = [
         Column::Name,
         Column::Modified,
         Column::Type,
@@ -315,6 +317,7 @@ impl Column {
         Column::NetworkLocation,
         Column::PercentFull,
         Column::DriveStatus,
+        Column::Workgroup,
     ];
 
     /// How many of those a folder or a search can have. They come first.
@@ -333,6 +336,17 @@ impl Column {
         Column::PercentFull,
         Column::DriveStatus,
     ];
+
+    /// Those that Network always has. Its Type is called Category.
+    pub const FOR_NETWORK: [Column; 4] = [
+        Column::Name,
+        Column::Type,
+        Column::Workgroup,
+        Column::NetworkLocation,
+    ];
+
+    /// Those of a computer in Network, which holds what it shares.
+    pub const FOR_SERVER: [Column; 3] = [Column::Name, Column::Type, Column::Comments];
 
     /// The columns to choose from elsewhere, which outside of a search leave out Folder path. Status is
     /// never one: it comes and goes by itself, and can't be sorted by.
@@ -369,6 +383,7 @@ impl Column {
             Column::FileSystem => "File System",
             Column::NetworkLocation => "Network Location",
             Column::PercentFull => "Percent Full",
+            Column::Workgroup => "Workgroup",
         }
     }
 
@@ -481,6 +496,14 @@ impl Columns {
     pub fn for_home() -> Columns {
         use Column::*;
         Columns::new([Name, Accessed, Folder])
+    }
+
+    pub fn for_network() -> Columns {
+        Columns::new(Column::FOR_NETWORK)
+    }
+
+    pub fn for_server() -> Columns {
+        Columns::new(Column::FOR_SERVER)
     }
 
     /// The columns of This PC until others are picked: Explorer's.
@@ -1226,7 +1249,8 @@ pub fn sort_entries<'k>(
             Column::Comments
             | Column::FileSystem
             | Column::NetworkLocation
-            | Column::DriveStatus => cmp_ignore_case(text(a), text(b)),
+            | Column::DriveStatus
+            | Column::Workgroup => cmp_ignore_case(text(a), text(b)),
         };
         let column = if ascending { column } else { column.reverse() };
         b.is_dir
@@ -1269,7 +1293,8 @@ impl Space {
     }
 }
 
-/// What This PC shows of a drive, beyond its name and type.
+/// What This PC shows of a drive, beyond its name and type. The texts are also those of what is
+/// in Network, by the names of the entries there.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Drive {
     /// "C:\\", as its entry is named.
@@ -1281,6 +1306,7 @@ pub struct Drive {
     pub network_location: String,
     pub comments: String,
     pub status: String,
+    pub workgroup: String,
 }
 
 impl Drive {
@@ -1296,6 +1322,7 @@ impl Drive {
             Column::FileSystem => &self.file_system,
             Column::NetworkLocation => &self.network_location,
             Column::DriveStatus => &self.status,
+            Column::Workgroup => &self.workgroup,
             _ => "",
         }
     }
@@ -1547,7 +1574,8 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<'_, T, D>
             | Column::FileSystem
             | Column::NetworkLocation
             | Column::PercentFull
-            | Column::DriveStatus => {
+            | Column::DriveStatus
+            | Column::Workgroup => {
                 let drive = Drive::of(entry, self.drives);
                 drive.map_or_else(Group::unspecified, |drive| drive.group(column))
             }
@@ -1558,10 +1586,12 @@ impl<'k, T: Fn(&Entry) -> &'k str, D: Fn(u64) -> Option<i64>> Grouping<'_, T, D>
     /// of the filter, except that drives are not grouped by their exact type, as in Explorer.
     fn heading(&self, entry: &Entry, column: Column) -> Group {
         match Drive::of(entry, self.drives) {
-            Some(drive) if column == Column::Type => match drive.is_network {
-                false => Group::new(0, "Devices and drives"),
-                true => Group::new(1, "Network locations"),
-            },
+            Some(drive) if column == Column::Type && is_drive_root(&drive.root) => {
+                match drive.is_network {
+                    false => Group::new(0, "Devices and drives"),
+                    true => Group::new(1, "Network locations"),
+                }
+            }
             _ => self.group(entry, column),
         }
     }
@@ -2327,6 +2357,8 @@ pub enum DropAction {
     Move,
     /// Make shortcuts to the items.
     Link,
+    /// Pin the folders to Quick access.
+    Pin,
 }
 
 /// The keys held during a drag.
@@ -2345,6 +2377,17 @@ pub struct DropChoices {
     pub link: bool,
 }
 
+/// Whether something that is dragged isn't a file or folder: a computer, or what only the shell knows.
+pub fn has_no_files(path: &Path) -> bool {
+    is_server(path) || path.to_string_lossy().starts_with(ID_LIST)
+}
+
+/// Whether a drop at `place` in a row of the navigation pane, from its top, is between the rows, and
+/// not on the item. Of each row the outer quarters are, as in Explorer.
+pub fn is_between_rows(place: i32, height: i32) -> bool {
+    place < height / 4 || place >= height - height / 4
+}
+
 /// Those choices for a drop of `sources` on `folder`.
 pub fn drop_choices(sources: &[PathBuf], folder: &Path) -> DropChoices {
     let can = |ctrl, shift, action| {
@@ -2360,13 +2403,23 @@ pub fn drop_choices(sources: &[PathBuf], folder: &Path) -> DropChoices {
 
 /// Explorer's rules for a drop of `sources` on `folder`: a move within one drive and a copy
 /// between drives; holding Ctrl copies, Shift moves, and both, or Alt, makes shortcuts. Nothing can
-/// be copied or moved into itself or one of its own subfolders, and moving items to the folder they are already in does nothing.
+/// be copied or moved into itself or one of its own subfolders, and moving items to the folder they
+/// are already in does nothing. Folders shared by another computer get a shortcut unless Ctrl is
+/// held, and what isn't a file or folder, such as a computer, can have nothing else.
 pub fn drop_action(sources: &[PathBuf], folder: &Path, keys: DropKeys) -> DropAction {
     let DropKeys { ctrl, shift, alt } = keys;
     let folder = normalise(folder);
-    let holds_files = !folder.is_empty() && !is_linux_root(Path::new(&folder));
-    if sources.is_empty() || !holds_files {
+    if sources.is_empty() || !holds_files(Path::new(&folder)) {
         return DropAction::None;
+    }
+    if sources.iter().any(|source| has_no_files(source)) {
+        return match ctrl == shift || alt {
+            true => DropAction::Link,
+            false => DropAction::None,
+        };
+    }
+    if !ctrl && !shift && sources.iter().all(|source| is_share(source)) {
+        return DropAction::Link;
     }
     let sources: Vec<String> = sources.iter().map(|s| normalise(s)).collect();
     let inside = |path: &str, ancestor: &str| {
@@ -2448,8 +2501,9 @@ pub fn parse_typed_path(text: &str, current: &Path) -> Option<PathBuf> {
         // \\server\share: both parts belong to the root.
         let parts: Vec<&str> = unc.splitn(3, '\\').collect();
         if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
-            // Linux's distributions can be listed, unlike the shares of other servers.
-            return linux_path(Path::new(&text)).map(|(root, _)| root);
+            // Linux, or another computer, whose shared folders can be listed.
+            let server = PathBuf::from(format!("\\\\{}", parts[0]));
+            return holds_only_roots(&server).then_some(server);
         }
         (
             format!("\\\\{}\\{}\\", parts[0], parts[1]),
@@ -2748,6 +2802,301 @@ pub fn is_home(path: &Path) -> bool {
     path.as_os_str() == HOME
 }
 
+/// What stands for Network where a folder's path is expected. Windows knows it by this name too.
+pub const NETWORK: &str = "shell:NetworkPlacesFolder";
+
+pub fn is_network_root(path: &Path) -> bool {
+    path.as_os_str().eq_ignore_ascii_case(NETWORK)
+}
+
+/// Splits a path on another computer, "\\\\server\\share\\folder", into its names, the computer's
+/// first. None for other paths, also those of Linux, which Windows has as network paths.
+pub fn network_path(path: &Path) -> Option<Vec<String>> {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let names = text.strip_prefix("\\\\")?.split('\\');
+    let names: Vec<String> = names
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    // "\\\\?\\C:\\folder" and "\\\\.\\device" are on this one.
+    let server = names.first()?;
+    (server != "?" && server != "." && linux_path(path).is_none()).then_some(names)
+}
+
+/// Whether a path is that of another computer itself, "\\\\server", which holds the folders that it
+/// shares.
+pub fn is_server(path: &Path) -> bool {
+    network_path(path).is_some_and(|names| names.len() == 1)
+}
+
+/// Whether a path is that of a folder that a computer shares.
+pub fn is_share(path: &Path) -> bool {
+    network_path(path).is_some_and(|names| names.len() == 2)
+}
+
+/// The path of a computer in Network, from what the shell calls it if that isn't a path on a disk:
+/// "::{...}" for Network comes before it if it was found there. None for anything else.
+pub fn server_from_shell(name: &str) -> Option<&str> {
+    let path = &name[name.rfind("\\\\")?..];
+    is_server(Path::new(path)).then_some(path)
+}
+
+/// Whether a path is one that Windows can't list as a folder, but this app can: Linux, Network or a
+/// computer in it. Files can't be put there, and what is there can't be renamed or deleted.
+pub fn holds_only_roots(path: &Path) -> bool {
+    is_linux_root(path) || is_network_root(path) || is_server(path)
+}
+
+/// Whether a path is that of a folder which files can be in. This PC's is empty.
+pub fn holds_files(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && !is_home(path) && !holds_only_roots(path)
+}
+
+/// The path of what the tree or a menu has under a folder. A computer isn't in a folder as far as
+/// its path goes.
+pub fn child_path(folder: &Path, name: &str) -> PathBuf {
+    match is_network_root(folder) {
+        true => PathBuf::from(format!("\\\\{name}")),
+        false => folder.join(name),
+    }
+}
+
+/// The parts of the address bar for Network and what is in it: names and paths.
+pub fn network_crumbs(path: &Path) -> Option<Vec<(String, PathBuf)>> {
+    let names = match is_network_root(path) {
+        true => Vec::new(),
+        false => network_path(path)?,
+    };
+    let mut so_far = PathBuf::from(NETWORK);
+    let mut crumbs = vec![("Network".to_owned(), so_far.clone())];
+    for name in names {
+        so_far = child_path(&so_far, &name);
+        crumbs.push((name, so_far.clone()));
+    }
+    Some(crumbs)
+}
+
+/// Whether the address bar starts with the icon of Network, and not that of This PC. As in Explorer,
+/// it does for Network, a computer there and a folder that it shares, but not for the folders in
+/// that, however the user got there.
+pub fn has_network_icon(path: &Path) -> bool {
+    is_network_root(path) || network_path(path).is_some_and(|names| names.len() <= 2)
+}
+
+/// Whether Windows refused to open something on another computer in a way that a name and password
+/// can help with: ERROR_ACCESS_DENIED, ERROR_INVALID_PASSWORD, ERROR_LOGON_FAILURE,
+/// ERROR_ACCOUNT_RESTRICTION and ERROR_LOGON_TYPE_NOT_GRANTED. They are given for a computer or what
+/// it shares. The first can also be about a folder in that, which this user just may not see.
+pub fn wants_sign_in(path: &Path, error: i32) -> bool {
+    network_path(path).is_some_and(|names| match error {
+        5 => names.len() <= 2,
+        86 | 1326 | 1327 | 1385 => true,
+        _ => false,
+    })
+}
+
+/// A computer or device in Network.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Neighbour {
+    /// "\\\\server" for a computer. A device has the shell's path for it, with its name after that.
+    pub path: String,
+    /// "Computer", "Media Devices" and so on.
+    pub category: String,
+    pub workgroup: String,
+    pub location: String,
+    /// Where its icon is: a file, and the number in that.
+    pub icon: (String, i32),
+    /// What the shell itself calls a device, its item ID list, as `hex` has it. From the path
+    /// alone, the shell would have to look for the device again, which takes many seconds.
+    pub id_list: String,
+    /// The address of a device's own web page, as the device gives it.
+    pub page: String,
+    /// Since when it hasn't been found, if it wasn't the last time.
+    pub missed_since: Option<Instant>,
+}
+
+/// Takes out what isn't in Network any more, after it was looked through and `seen` was found there.
+/// Windows sometimes misses one that is there, several times if it is asked again quickly, so without
+/// the user asking, as `asked` says, it has to be missed for a while.
+pub fn forget_missing(known: &mut Vec<Neighbour>, seen: &[String], asked: bool, now: Instant) {
+    const LONGEST_MISSED: Duration = Duration::from_secs(180);
+    known.retain_mut(|neighbour| {
+        if seen.contains(&neighbour.path) {
+            neighbour.missed_since = None;
+            return true;
+        }
+        let since = *neighbour.missed_since.get_or_insert(now);
+        !asked && now.duration_since(since) < LONGEST_MISSED
+    });
+}
+
+impl Neighbour {
+    /// A computer is a folder with what it shares. Only the shell can open a device.
+    pub fn is_computer(&self) -> bool {
+        is_server(Path::new(&self.path))
+    }
+
+    /// The line in which the process that looks for them tells of one. `name` is what the shell
+    /// calls it, and `path` the shell's path.
+    pub fn line(&self, name: &str) -> String {
+        let clean = |text: &str| text.replace(['\t', '\r', '\n'], " ");
+        let path = match self.is_computer() {
+            true => clean(&self.path),
+            // The name is found as that of a file in a folder would be, and two devices of the
+            // same name are still told apart.
+            false => format!("{}\\{}", clean(&self.path), clean(name).replace('\\', "/")),
+        };
+        let texts = [
+            &self.category,
+            &self.workgroup,
+            &self.location,
+            &self.icon.0,
+        ];
+        let texts = texts.map(|text| clean(text)).join("\t");
+        let page = clean(&self.page);
+        format!("{path}\t{texts}\t{}\t{}\t{page}", self.icon.1, self.id_list)
+    }
+
+    pub fn from_line(line: &str) -> Option<Neighbour> {
+        let mut parts = line.split('\t').map(str::to_owned);
+        let neighbour = Neighbour {
+            path: parts.next().filter(|path| !path.is_empty())?,
+            category: parts.next()?,
+            workgroup: parts.next()?,
+            location: parts.next()?,
+            icon: (parts.next()?, parts.next()?.parse().ok()?),
+            id_list: parts.next()?,
+            page: parts.next()?,
+            missed_since: None,
+        };
+        parts.next().is_none().then_some(neighbour)
+    }
+
+    /// The address of its web page, if it has one. Anything on the network can say that it is a
+    /// device and give an address, so one that would open something else, such as a program, isn't
+    /// taken.
+    pub fn web_page(&self) -> Option<&str> {
+        let (kind, rest) = self.page.split_once("://")?;
+        let is_web = kind.eq_ignore_ascii_case("http") || kind.eq_ignore_ascii_case("https");
+        let is_whole = !rest.is_empty() && !self.page.contains([' ', '"', '\\']);
+        (is_web && is_whole).then_some(&self.page)
+    }
+
+    /// Its item in the contents pane.
+    pub fn entry(&self) -> Entry {
+        Entry {
+            name: self.path.clone(),
+            is_dir: self.is_computer(),
+            ..Entry::default()
+        }
+    }
+
+    /// What the columns have.
+    pub fn details(&self) -> Drive {
+        Drive {
+            root: self.path.clone(),
+            network_location: self.location.clone(),
+            workgroup: self.workgroup.clone(),
+            ..Drive::default()
+        }
+    }
+}
+
+/// What an item ID list has in place of a path, before `hex` of it. No path starts with it.
+pub const ID_LIST: &str = "id-list:";
+
+/// Bytes as text.
+pub fn hex(bytes: &[u8]) -> String {
+    let digit = |half: u8| char::from_digit(half as u32, 16).unwrap_or_default();
+    (bytes.iter())
+        .flat_map(|byte| [digit(byte >> 4), digit(byte & 15)])
+        .collect()
+}
+
+/// The bytes that `hex` made such text of.
+pub fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digits: Option<Vec<u8>> = text
+        .chars()
+        .map(|digit| digit.to_digit(16).map(|half| half as u8))
+        .collect();
+    let digits = digits.filter(|digits| digits.len() % 2 == 0)?;
+    Some(digits.chunks(2).map(|two| two[0] << 4 | two[1]).collect())
+}
+
+/// The shell's path of a device in Network, from the name of its entry. None for anything else.
+pub fn device_path(name: &str) -> Option<&str> {
+    name.starts_with("::")
+        .then(|| name.rfind('\\'))?
+        .map(|end| &name[..end])
+}
+
+/// How Windows is set up for seeing other computers, and for being seen by them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sharing {
+    /// Whether this computer is on a network at all.
+    pub connected: bool,
+    pub discovery: bool,
+    pub files: bool,
+    /// Whether it is on a network that is public, where others aren't to be trusted.
+    pub public: bool,
+}
+
+impl Sharing {
+    /// The line in which that process tells of it. It can't be taken for one of `Neighbour::line`.
+    pub fn line(self) -> String {
+        let flags = [self.connected, self.discovery, self.files, self.public];
+        flags
+            .map(|on| if on { '1' } else { '0' })
+            .into_iter()
+            .collect()
+    }
+
+    pub fn from_line(line: &str) -> Option<Sharing> {
+        let on = |digit: &u8| match digit {
+            b'0' => Some(false),
+            b'1' => Some(true),
+            _ => None,
+        };
+        let [connected, discovery, files, public] = line.as_bytes() else {
+            return None;
+        };
+        Some(Sharing {
+            connected: on(connected)?,
+            discovery: on(discovery)?,
+            files: on(files)?,
+            public: on(public)?,
+        })
+    }
+
+    /// What the bar above Network says, in Explorer's words. None if there is nothing to say.
+    pub fn notice(self) -> Option<&'static str> {
+        match self {
+            Sharing {
+                connected: false, ..
+            } => Some("This computer is not connected to a network. Click to connect\u{2026}"),
+            Sharing {
+                discovery: false,
+                files: false,
+                ..
+            } => Some(
+                "Network discovery and file sharing are turned off. Network computers and devices \
+                 are not visible. Click to change\u{2026}",
+            ),
+            Sharing {
+                discovery: false, ..
+            } => Some(
+                "Network discovery is turned off. Network computers and devices are not visible. \
+                 Click to change\u{2026}",
+            ),
+            Sharing { files: false, .. } => Some(
+                "File sharing is turned off. Some network computers and devices might not be \
+                 visible. Click to change\u{2026}",
+            ),
+            _ => None,
+        }
+    }
+}
+
 /// Splits a path to the files of a Linux distribution (WSL), "\\\\wsl.localhost\\Ubuntu\\home",
 /// into the root that holds the distributions, "\\\\wsl.localhost", and the names under it.
 /// Windows has two names for the root. None for other paths.
@@ -2771,12 +3120,20 @@ pub fn is_linux_root(path: &Path) -> bool {
     linux_path(path).is_some_and(|(_, names)| names.is_empty())
 }
 
-/// Where Up goes from a folder. From a drive that is "This PC", whose path is empty, and from a
-/// Linux distribution "Linux"; from those, from Home, or from a network share, there is nowhere to
-/// go.
+/// Where Up goes from a folder. From a drive that is "This PC", whose path is empty, from a
+/// Linux distribution "Linux", and from what a computer shares that computer, and then "Network". From
+/// those, or from Home, there is nowhere to go.
 pub fn up_from(folder: &Path) -> Option<PathBuf> {
-    if is_home(folder) {
+    if is_home(folder) || is_network_root(folder) {
         return None;
+    }
+    if let Some(names) = network_path(folder)
+        && names.len() <= 2
+    {
+        return Some(match names.len() {
+            1 => PathBuf::from(NETWORK),
+            _ => PathBuf::from(format!("\\\\{}", names[0])),
+        });
     }
     if let Some((root, names)) = linux_path(folder)
         && names.len() < 2
@@ -3166,10 +3523,12 @@ pub fn can_share(folders: &[bool]) -> bool {
 }
 
 /// Whether one of Windows' commands for a drive is on the first right-click menu too, as in
-/// Explorer: those of BitLocker (such as "encrypt-bde-elev" and "manage-bde"), Format and Eject.
+/// Explorer: those of BitLocker (such as "encrypt-bde-elev" and "manage-bde"), Format, Eject and,
+/// for a network drive, Disconnect.
 pub fn is_drive_command(verb: &str) -> bool {
     let verb = verb.to_ascii_lowercase();
-    matches!(verb.as_str(), "format" | "eject") || verb.split('-').any(|part| part == "bde")
+    matches!(verb.as_str(), "format" | "eject" | "disconnectnetworkdrive")
+        || verb.split('-').any(|part| part == "bde")
 }
 
 /// Whether Windows has put the commands of app packages on a menu, which it does some time after a
@@ -3719,6 +4078,259 @@ mod tests {
     }
 
     #[test]
+    fn network_paths_are_told_from_others() {
+        let names = |path: &str| network_path(Path::new(path));
+        let some = |names: &[&str]| Some(names.iter().map(|&name| name.to_owned()).collect());
+        assert_eq!(names("\\\\NAS"), some(&["NAS"]));
+        assert_eq!(names("//NAS/"), some(&["NAS"]));
+        assert_eq!(names("\\\\NAS\\Films\\Old"), some(&["NAS", "Films", "Old"]));
+        for path in [
+            "\\\\wsl.localhost\\Ubuntu",
+            "\\\\?\\C:\\x",
+            "\\\\.\\COM1",
+            "\\\\",
+            "C:\\x",
+            "",
+            NETWORK,
+            HOME,
+        ] {
+            assert_eq!(names(path), None, "{path}");
+        }
+        for (path, roots, files) in [
+            (NETWORK, true, false),
+            ("\\\\NAS", true, false),
+            ("\\\\wsl$", true, false),
+            ("\\\\NAS\\Films", false, true),
+            ("C:\\", false, true),
+            (HOME, false, false),
+            ("", false, false),
+        ] {
+            let path = Path::new(path);
+            assert_eq!((holds_only_roots(path), holds_files(path)), (roots, files));
+        }
+    }
+
+    #[test]
+    fn up_from_the_network_goes_by_the_computer() {
+        let up = |path: &str| up_from(Path::new(path));
+        assert_eq!(up("\\\\NAS\\Films"), Some("\\\\NAS".into()));
+        assert_eq!(up("\\\\NAS\\Films\\"), Some("\\\\NAS".into()));
+        assert_eq!(up("\\\\NAS"), Some(NETWORK.into()));
+        assert_eq!(up(NETWORK), None);
+    }
+
+    #[test]
+    fn the_address_bar_starts_at_network() {
+        let crumbs = |path: &str| {
+            let crumbs = network_crumbs(Path::new(path))?.into_iter();
+            let crumb = |(name, path): (String, PathBuf)| format!("{name}={}", path.display());
+            Some(crumbs.map(crumb).collect::<Vec<_>>())
+        };
+        let root = format!("Network={NETWORK}");
+        assert_eq!(crumbs(NETWORK), Some(vec![root.clone()]));
+        let found = crumbs("\\\\NAS\\Films").unwrap();
+        assert_eq!(found[..2], [root, "NAS=\\\\NAS".to_owned()]);
+        // Joined with this system's separator.
+        assert!(found[2].starts_with("Films=\\\\NAS") && found[2].ends_with("Films"));
+        assert_eq!(crumbs("C:\\x"), None);
+    }
+
+    #[test]
+    fn neighbours_are_read_from_their_lines() {
+        let computer = Neighbour {
+            path: "\\\\NAS".into(),
+            category: "Computer".into(),
+            workgroup: "WORKGROUP".into(),
+            location: "Network".into(),
+            icon: ("C:\\imageres.dll".into(), -104),
+            ..Neighbour::default()
+        };
+        let line = computer.line("NAS");
+        assert_eq!(Neighbour::from_line(&line).as_ref(), Some(&computer));
+        assert!(computer.entry().is_real_folder());
+        assert_eq!(computer.entry().file_name(), "NAS");
+        assert_eq!(computer.details().cell(Column::Workgroup), "WORKGROUP");
+
+        let device = Neighbour {
+            path: "::{F0}\\Provider\\uuid:1".into(),
+            category: "Media\tDevices".into(),
+            id_list: hex(&[0, 10, 255]),
+            page: "http://10.0.0.2/".into(),
+            ..Neighbour::default()
+        };
+        let read = Neighbour::from_line(&device.line("TV 1\\2")).unwrap();
+        assert_eq!(read.id_list, "000aff");
+        assert_eq!(read.web_page(), Some("http://10.0.0.2/"));
+        assert_eq!(from_hex(&read.id_list), Some(vec![0, 10, 255]));
+        assert_eq!((from_hex("0"), from_hex("0g")), (None, None));
+        assert_eq!(read.category, "Media Devices");
+        let entry = read.entry();
+        assert_eq!((entry.file_name(), entry.is_dir), ("TV 1/2", false));
+        assert_eq!(device_path(&entry.name), Some("::{F0}\\Provider\\uuid:1"));
+        assert_eq!(device_path("\\\\NAS"), None);
+        assert_eq!(Neighbour::from_line("1111"), None);
+        assert_eq!(Neighbour::from_line(""), None);
+    }
+
+    #[test]
+    fn pinned_computers_are_told_from_other_things_without_a_path() {
+        let network = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
+        for name in ["\\\\NAS".to_owned(), format!("{network}\\\\\\NAS")] {
+            assert_eq!(server_from_shell(&name), Some("\\\\NAS"), "{name}");
+        }
+        for name in [
+            network.to_owned(),
+            format!("{network}\\\\\\NAS\\Films"),
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\\\\?\\usb#phone".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(server_from_shell(&name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn network_has_its_icon_down_to_the_shared_folders() {
+        for path in [NETWORK, "\\\\NAS", "\\\\NAS\\Films", "\\\\NAS\\Films\\"] {
+            assert!(has_network_icon(Path::new(path)), "{path}");
+        }
+        for path in [
+            "\\\\NAS\\Films\\Old",
+            "",
+            HOME,
+            "Y:\\",
+            "\\\\wsl.localhost\\Ubuntu",
+        ] {
+            assert!(!has_network_icon(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_computer_that_is_missed_for_a_moment_stays_in_network() {
+        let nas = Neighbour {
+            path: "\\\\NAS".to_owned(),
+            ..Neighbour::default()
+        };
+        let seen = [nas.path.clone()];
+        let mut known = vec![nas];
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        // However often it is missed in that time. Once found, it has as long again.
+        for (time, seen) in [
+            (0, &[][..]),
+            (1, &[]),
+            (2, &[]),
+            (179, &[]),
+            (200, &seen),
+            (210, &[]),
+            (380, &[]),
+        ] {
+            forget_missing(&mut known, seen, false, at(time));
+            assert_eq!(known.len(), 1, "after {time} seconds");
+        }
+        forget_missing(&mut known, &[], false, at(390));
+        assert!(known.is_empty());
+
+        known.push(Neighbour::default());
+        forget_missing(&mut known, &[], true, start);
+        assert!(known.is_empty(), "after Refresh");
+    }
+
+    #[test]
+    fn only_web_pages_of_devices_are_opened() {
+        let device = |page: &str| Neighbour {
+            page: page.into(),
+            ..Neighbour::default()
+        };
+        for page in ["http://192.168.1.1", "HTTPS://tv.local:8443/setup?a=1"] {
+            assert_eq!(device(page).web_page(), Some(page));
+        }
+        for page in [
+            "",
+            "calc.exe",
+            "http://",
+            "file://server/share/run.exe",
+            "ms-settings://about",
+            "\\\\server\\share\\run.exe",
+            "http://tv\\..\\run.exe",
+            "http://tv/ --option",
+        ] {
+            assert_eq!(device(page).web_page(), None, "{page}");
+        }
+    }
+
+    #[test]
+    fn what_is_in_network_is_grouped_by_category() {
+        let neighbour = |path: &str| Neighbour {
+            path: path.into(),
+            ..Neighbour::default()
+        };
+        let all = [neighbour("\\\\NAS"), neighbour("::{F0}\\1\\TV")];
+        let details: Vec<Drive> = all.iter().map(Neighbour::details).collect();
+        let mut entries: Vec<Entry> = all.iter().map(Neighbour::entry).collect();
+        let grouping = Grouping {
+            drives: &details,
+            type_name: |entry: &Entry| match entry.is_dir {
+                true => "Computer",
+                false => "Audio Devices",
+            },
+            local_day: |_| None,
+            today: 0,
+            first_weekday: 0,
+        };
+        grouping.sort_groups(&mut entries, Column::Type, true);
+        let runs = grouping.runs(&entries, Column::Type);
+        let labels: Vec<&str> = runs.iter().map(|run| run.label.as_str()).collect();
+        assert_eq!(labels, ["Audio Devices", "Computer"]);
+    }
+
+    #[test]
+    fn the_bar_above_network_says_what_is_off() {
+        let all = Sharing {
+            connected: true,
+            discovery: true,
+            files: true,
+            public: false,
+        };
+        assert_eq!(all.notice(), None);
+        assert_eq!(all.line(), "1110");
+        let says = |line: &str| {
+            Sharing::from_line(line)
+                .unwrap()
+                .notice()
+                .unwrap_or_default()
+        };
+        assert!(says("1000").starts_with("Network discovery and file sharing are"));
+        assert!(says("1011").starts_with("Network discovery is"));
+        assert!(says("1100").starts_with("File sharing is"));
+        assert!(says("0110").starts_with("This computer is not connected"));
+        for line in ["", "111", "11111", "1x11"] {
+            assert_eq!(Sharing::from_line(line), None);
+        }
+        assert_eq!(Sharing::from_line(&all.line()), Some(all));
+    }
+
+    #[test]
+    fn a_name_and_password_are_asked_for_computers_and_shares() {
+        let wants = |path: &str, error| wants_sign_in(Path::new(path), error);
+        assert!(wants("\\\\NAS", 5));
+        assert!(wants("\\\\NAS\\Films", 1326));
+        assert!(wants("\\\\NAS\\Films\\Old", 1326));
+        // Not found, a folder of someone else, and a folder here.
+        assert!(!wants("\\\\NAS\\Films", 53));
+        assert!(!wants("\\\\NAS\\Films\\Private", 5));
+        assert!(!wants("C:\\Private", 5));
+    }
+
+    #[test]
+    fn nothing_can_be_dropped_beside_shared_folders() {
+        let files = [PathBuf::from("C:\\a.txt")];
+        let on = |folder: &str| drop_action(&files, Path::new(folder), DropKeys::default());
+        assert_eq!(on(NETWORK), DropAction::None);
+        assert_eq!(on("\\\\NAS"), DropAction::None);
+        assert_eq!(on("\\\\NAS\\Films"), DropAction::Copy);
+    }
+
+    #[test]
     fn up_from_a_linux_distribution_is_linux() {
         let root = PathBuf::from("\\\\wsl.localhost");
         for path in ["\\\\wsl.localhost\\Ubuntu", "\\\\wsl.localhost\\Ubuntu\\"] {
@@ -3753,7 +4365,6 @@ mod tests {
             typed("Ubuntu", "\\\\wsl.localhost"),
             is("\\\\wsl.localhost\\Ubuntu\\")
         );
-        assert_eq!(typed("\\\\server", ""), None);
         assert_eq!(
             typed("\\b", "\\\\server\\share\\a"),
             is("\\\\server\\share\\b")
@@ -4379,9 +4990,40 @@ mod tests {
             Copy
         );
         assert_eq!(drop_action(&share, &p("C:\\Temp"), false, false), Copy);
+        // What a computer shares gets a shortcut, unless a copy is asked for.
+        let shared = [p("\\\\server\\share")];
+        assert_eq!(drop_action(&shared, &p("C:\\Temp"), false, false), Link);
+        assert_eq!(drop_action(&shared, &p("C:\\Temp"), true, false), Copy);
         // Nothing to drop, or nowhere to drop it.
         assert_eq!(drop_action(&[], &p("C:\\Temp"), false, false), None);
         assert_eq!(drop_action(&files, &p(""), false, false), None);
+    }
+
+    #[test]
+    fn computers_and_devices_can_only_have_shortcuts() {
+        let p = |s: &str| PathBuf::from(s);
+        let device = PathBuf::from(format!("{ID_LIST}14001f50"));
+        for source in [p("\\\\NAS"), device] {
+            let on = |folder, ctrl, shift| {
+                let alt = false;
+                let keys = DropKeys { ctrl, shift, alt };
+                drop_action(std::slice::from_ref(&source), &p(folder), keys)
+            };
+            assert_eq!(on("C:\\Temp", false, false), DropAction::Link);
+            assert_eq!(on("C:\\Temp", true, true), DropAction::Link);
+            assert_eq!(on("C:\\Temp", true, false), DropAction::None);
+            assert_eq!(on("C:\\Temp", false, true), DropAction::None);
+            assert_eq!(on("\\\\NAS\\Films", false, false), DropAction::Link);
+            assert_eq!(on(NETWORK, false, false), DropAction::None);
+            assert_eq!(on("\\\\other", false, false), DropAction::None);
+            assert_eq!(on("", false, false), DropAction::None);
+        }
+    }
+
+    #[test]
+    fn drops_between_rows_are_told_from_those_on_one() {
+        let between = [0, 7, 8, 16, 23, 24, 31].map(|place| is_between_rows(place, 32));
+        assert_eq!(between, [true, true, false, false, false, true, true]);
     }
 
     #[test]
@@ -4449,7 +5091,11 @@ mod tests {
             parse("\\\\server\\share").as_deref(),
             Some("\\\\server\\share\\")
         );
-        assert_eq!(parse("\\\\server"), None);
+        for text in ["\\\\server", "\\\\server\\", "//server"] {
+            assert_eq!(parse(text).as_deref(), Some("\\\\server"));
+        }
+        assert_eq!(parse("\\\\"), None);
+        assert_eq!(parse("\\\\?"), None);
         // Nothing typed, or nowhere for a relative path to start.
         assert_eq!(parse("   "), None);
         assert_eq!(parse_typed_path("Documents", Path::new("")), None);
@@ -5044,7 +5690,13 @@ mod tests {
 
     #[test]
     fn drive_commands() {
-        for verb in ["format", "Eject", "encrypt-bde-elev", "manage-bde"] {
+        for verb in [
+            "format",
+            "Eject",
+            "disconnectNetworkDrive",
+            "encrypt-bde-elev",
+            "manage-bde",
+        ] {
             assert!(is_drive_command(verb), "{verb}");
         }
         for verb in ["", "open", "properties", "PowerShell7x64", "formatted"] {

@@ -71,7 +71,12 @@ public class Command : IExplorerCommand {
         return 0;
     }
     static string Name(IShellItemArray items, uint index) {
-        return items.GetItemAt(index).GetDisplayName(0x80058000); // SIGDN_FILESYSPATH
+        try {
+            return items.GetItemAt(index).GetDisplayName(0x80058000); // SIGDN_FILESYSPATH
+        } catch (Exception) {
+            // A computer in Network has none.
+            return items.GetItemAt(index).GetDisplayName(0x80028000); // SIGDN_DESKTOPABSOLUTEPARSING
+        }
     }
 }
 

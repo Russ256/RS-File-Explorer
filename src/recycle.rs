@@ -80,17 +80,28 @@ pub fn bin_for(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Whether two paths are the same, apart from case.
+/// Whether two paths are the same, apart from case and, on a network, a backslash at the end: Rust
+/// has one after the shared folder that holds a file, but not in the path of the folder alone.
 pub fn same_path(a: &Path, b: &Path) -> bool {
     // This is asked very often, such as for each item that is drawn and each that was cut. Most
     // paths differ near their ends, in plain letters, which is quick to see.
-    let ends = |path| Path::as_os_str(path).as_encoded_bytes().iter().rev();
+    let on_network = |path: &Path| path.as_os_str().as_encoded_bytes().starts_with(b"\\\\");
+    let ends = |path| {
+        let bytes = Path::as_os_str(path).as_encoded_bytes();
+        let end = if on_network(path) { b"\\" } else { &b""[..] };
+        bytes.strip_suffix(end).unwrap_or(bytes).iter().rev()
+    };
     let plain = |(x, y): &(&u8, &u8)| x.is_ascii() && y.is_ascii();
     let mut both = ends(a).zip(ends(b)).take_while(plain);
     if both.any(|(x, y)| !x.eq_ignore_ascii_case(y)) {
         return false;
     }
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    let whole = |path: &Path| {
+        let text = path.to_string_lossy();
+        let end = if on_network(path) { "\\" } else { "" };
+        text.strip_suffix(end).unwrap_or(&text).to_lowercase()
+    };
+    whole(a) == whole(b)
 }
 
 /// Finds, for each path in `wanted`, the most recent item in the Recycle Bin at `bin` that
@@ -162,6 +173,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_shared_folder_is_the_same_with_a_backslash_after_it() {
+        let same = |a: &str, b: &str| same_path(a.as_ref(), b.as_ref());
+        assert!(same("\\\\NAS\\Films", "\\\\nas\\films\\"));
+        assert!(same("\\\\NAS\\\u{c9}t\u{e9}\\", "\\\\nas\\\u{e9}t\u{e9}"));
+        assert!(!same("\\\\NAS\\Films", "\\\\NAS\\Films\\Old"));
+        assert!(!same("\\\\NAS", "\\\\NAS\\Films"));
+    }
+
+    #[test]
     fn paths_are_the_same_apart_from_case() {
         let same = |a: &str, b: &str| same_path(a.as_ref(), b.as_ref());
         assert!(same("C:\\Docs\\Año.TXT", "c:\\docs\\aÑo.txt"));
@@ -169,6 +189,7 @@ mod tests {
         assert!(!same("C:\\Docs\\a.txt", "D:\\Docs\\a.txt"));
         assert!(!same("C:\\Docs\\a.txt", "Docs\\a.txt"));
         assert!(!same("C:\\Docs", "C:\\Docs\\"));
+        assert!(!same("C:\\\u{c9}", "C:\\\u{c9}\\"));
     }
 
     #[test]

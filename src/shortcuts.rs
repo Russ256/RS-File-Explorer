@@ -12,25 +12,21 @@ use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::core::{BOOL, HRESULT, PCWSTR};
 
-use crate::com::{check, create, from_wide, get_text, method, wide_path};
+use crate::com::{check, create, from_wide, get_text, id_list_of, method, wide_path};
 use crate::open_with::{CLSID_SHELL_LINK, IID_IPERSISTFILE, IID_ISHELLLINKW};
 
-/// Makes a shortcut in `folder` to anything that has a place in the shell: a file, folder or drive.
+/// Makes a shortcut in `folder` to anything that has a place in the shell, such as a file, a drive or
+/// a device in Network.
 /// Returns its path. It never replaces a file, as Windows picks a name that is free.
 pub fn make(target: &Path, folder: &Path) -> Result<PathBuf, HRESULT> {
     if !folder.is_dir() {
         return Err(E_FAIL);
     }
-    let mut item: *mut ITEMIDLIST = null_mut();
+    let item = id_list_of(target);
+    if item.is_null() {
+        return Err(E_FAIL);
+    }
     unsafe {
-        let name = wide_path(target);
-        check(SHParseDisplayName(
-            name.as_ptr(),
-            null_mut(),
-            &mut item,
-            0,
-            null_mut(),
-        ))?;
         let made = make_for(item, target, folder);
         ILFree(item);
         made

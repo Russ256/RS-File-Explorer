@@ -100,3 +100,27 @@ Get-ChildItem $folder -Directory | Where-Object Name -in 'Trunk', 'Branch', 'Far
 Check 'the branches go' { -not (Find-InTree 'Trunk') -and -not (Find-InTree 'Farther') }
 Send-Keys '{LEFT}'
 Click-Item 'one.txt'
+
+# Dropped between the links, a folder gets one, as in Explorer.
+Click-InTree $leaf
+$folderLink = {
+    $names = @([Native]::TreeRows($app.MainWindowHandle).Name)
+    $place = [array]::IndexOf($names, 'Alpha')
+    $place -ge 0 -and $place -lt [array]::IndexOf($names, 'This PC')
+}
+# The edge under a link, once it is in sight.
+$under = {
+    [Native]::ShowRow($app.MainWindowHandle, 'Downloads')
+    Wait-Quiet
+    Find-InTree 'Downloads'
+}
+$row = & $under
+Drag-ItemTo 'one.txt' ($row.Left + 40) ($row.Top + $row.Height - 2) '30-dragging-file-between-links'
+Check 'a file dropped between the links stays where it is' { (Test-Path "$folder\one.txt") -and (Find-Item 'one.txt') }
+$row = & $under
+Drag-ItemTo 'Alpha' ($row.Left + 40) ($row.Top + $row.Height - 2) '30-dragging-between-links'
+Check 'a folder dropped between the links is pinned' $folderLink
+Check 'and stays where it is' { Test-Path "$folder\Alpha" }
+Click-Item 'Alpha' -Right
+Click-Menu 'Unpin from Quick access'
+Check 'and can be unpinned' { -not (& $folderLink) }

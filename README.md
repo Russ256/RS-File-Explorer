@@ -18,7 +18,8 @@ It needs 64-bit Windows. The program isn't signed, so Windows may warn you the f
 ## Why use it?
 
 - **It's private.** The app has no code for going online, so it can't report what you do or which
-  files you have. There is no account to sign in to.
+  files you have. There is no account to sign in to. It only looks for other computers, on your own
+  network, when you open Network.
 - **It's small.** The whole app is one file of less than 1 MB, written in Rust and designed to use
   little memory.
 - **It's familiar.** The layout, menus and keyboard shortcuts follow File Explorer, so there is
@@ -37,6 +38,8 @@ It needs 64-bit Windows. The program isn't signed, so Windows may warn you the f
   and ZIP files too.
 - **See things your way:** eight views, thumbnails, sorting, grouping, column filters and a choice
   of columns, remembered for each folder.
+- **Use your network:** Network has the computers and devices near you and the folders they share,
+  and helps you turn on network discovery if it is off.
 - **Use OneDrive and Linux:** your OneDrive folders show their sync status, and your Linux (WSL)
   files are in the tree.
 

@@ -50,9 +50,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{GUID, HRESULT, PCWSTR, w};
 
 use crate::archive;
-use crate::classic_menu::{self, DriveCommand, Errand, Prepared};
+use crate::classic_menu::{self, DriveCommand, Errand, Prepared, Ready};
 use crate::cloud::{self, Cloud, Keep, Statuses, WM_CLOUD_STATUS};
-use crate::com::{from_wide, from_wide_ptr, wide, wide_path};
+use crate::com::{from_wide, from_wide_ptr, id_list_of, wide, wide_path};
 use crate::details;
 use crate::dnd::{self, DropEvent};
 use crate::drives::{self, WM_DRIVE_READ};
@@ -61,8 +61,9 @@ use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
 use crate::folder_views;
 use crate::fs_model::{
     self, CloudStatus, Column, ColumnSizes, Columns, Drive, DropAction, Entry, Filters, FolderLook,
-    Group, GroupColumns, GroupRun, Grouping, History, MenuItemKind, PinChoice, QuickChange,
-    SEARCH_FILTERS, ShellCommand, ShellCommands, Space, Transfer, View, Widths,
+    Group, GroupColumns, GroupRun, Grouping, History, MenuItemKind, Neighbour, PinChoice,
+    QuickChange, SEARCH_FILTERS, Sharing, ShellCommand, ShellCommands, Space, Transfer, View,
+    Widths,
 };
 use crate::grey_icons;
 use crate::groups::Groups;
@@ -70,6 +71,7 @@ use crate::icons::{self, Icon, Mark};
 use crate::linux;
 use crate::menu_keys;
 use crate::menu_row;
+use crate::network::{self, Looking, Reach, WM_NETWORK_READ, WM_SHARING_CHANGED};
 use crate::new_menu::NewMenu;
 use crate::open_with::{self, OpenWith, Opener};
 use crate::options::{
@@ -98,6 +100,9 @@ use windows_sys::Win32::System::Ole::{
 const ID_TREE: usize = 1;
 const ID_LIST: usize = 2;
 const ID_TILES: usize = 4;
+/// The bar above Network, and the cross that closes it.
+const ID_NOTICE: usize = 5;
+const ID_NOTICE_CLOSE: usize = 6;
 /// Checks the folder again after a drag out of the window (see `dragged_out`).
 const TIMER_AFTER_DRAG: usize = 1;
 /// Updates the panes shortly after something changed the folder being shown (see
@@ -131,6 +136,16 @@ const TIMER_KEEP_FAILED: usize = 11;
 const TIMER_DRIVES_CHANGED: usize = 12;
 /// Runs from when a drive was read until there is a good moment to show that.
 const TIMER_DRIVES_READ: usize = 15;
+/// Runs from when something in Network was found until there is a good moment to show that.
+const TIMER_NETWORK: usize = 16;
+/// Shows the message that network discovery couldn't be turned on.
+const TIMER_SHARING: usize = 17;
+/// Ends `App::set_waiting`.
+const TIMER_WAITING: usize = 19;
+const LONGEST_WAITING: u32 = 30_000;
+/// Looks through Network again while it is shown, as computers come and go. Windows doesn't tell.
+const TIMER_LOOK_NETWORK: usize = 18;
+const LOOK_NETWORK_EVERY: u32 = 10_000;
 /// How long to wait first, in ms: Windows tells of it before it has the drive's name, and a disk
 /// can have several.
 const DRIVES_CHANGED_DELAY: u32 = 500;
@@ -216,6 +231,8 @@ const DROP_GAP: f32 = 7.0;
 const DROP_ICON: f32 = 16.0;
 const DROP_ARROW: f32 = 8.0;
 const ADDRESS_HEIGHT: f32 = 26.0;
+/// Height of the bar above Network that says what is turned off.
+const NOTICE_HEIGHT: f32 = 28.0;
 /// How wide the search box is, unless that is more than a third of the window.
 const SEARCH_WIDTH: f32 = 240.0;
 /// The space at its end for the magnifying glass, or the cross that ends a search.
@@ -248,10 +265,11 @@ const HOME_LINK: isize = -1;
 const BRANCH_LINK: isize = isize::MIN;
 /// And that of the row under Home, which only has a line across it, as in Explorer.
 const LINE_LINK: isize = -2;
-/// The lParams of the rest of the outermost items: This PC, the line above it, and Linux.
+/// The lParams of the rest of the outermost items: This PC, the line above it, Linux and Network.
 const THIS_PC_ROOT: isize = isize::MIN + 1;
 const TREE_LINE: isize = isize::MIN + 2;
 const LINUX_ROOT: isize = isize::MIN + 3;
+const NETWORK_ROOT: isize = isize::MIN + 4;
 /// The same for the first of `App::clouds`, which are between those two. The next is one less.
 const CLOUD_LINK: isize = -3;
 /// The drawing of one column of an item.
@@ -337,7 +355,9 @@ const MENU_TAR: i32 = 21;
 const MENU_COMPRESS_MORE: i32 = 22;
 /// Expand or Collapse, in the tree.
 const MENU_BRANCH: i32 = 23;
-const MENU_SHARE: i32 = 24;
+const MENU_MAP_DRIVE: i32 = 24;
+const MENU_DISCONNECT_DRIVE: i32 = 25;
+const MENU_SHARE: i32 = 26;
 /// The first of a drive's commands, such as Format.
 const MENU_DRIVE: i32 = 100;
 /// The row of buttons, which gives the command of the one picked instead.
@@ -475,8 +495,10 @@ struct HomeParts {
 #[derive(Clone, Copy)]
 enum CrumbsIcon {
     Home,
-    /// For This PC, Linux and all that is in them.
+    /// For This PC, Linux and all that is in them, and the folders in shared ones.
     Computer,
+    /// For what `fs_model::has_network_icon` holds for.
+    Network,
     /// That of the cloud the path starts at, in the system image list.
     Cloud(i32),
 }
@@ -534,6 +556,9 @@ enum Page {
     /// This PC, unless it is being searched.
     Drives,
     Home,
+    /// Network, and a computer in it, with what that shares.
+    Network,
+    Server,
 }
 
 /// How the contents pane shows its items, as `App::view`, `App::sort` and `App::group_by` have it.
@@ -710,12 +735,43 @@ struct App {
     /// Which kind of place the contents pane is set up for (see `set_page`).
     page_kind: Cell<Page>,
     /// How the other kinds of place looked when they were left, by `Page`.
-    looks: [Cell<Look>; 3],
+    looks: [Cell<Look>; 5],
     /// With `Options::folder_views`, how the folder being shown looks, which is what is saved for
     /// it. Its columns and widths are then used, and not those of `Options`.
     look: Cell<Option<FolderLook>>,
-    /// What is known of the drives in This PC.
+    /// What is known of the drives in This PC, and of what is in Network and its computers.
     drives: RefCell<Vec<Drive>>,
+    /// The computers and devices found in Network, also before it was last looked through again.
+    neighbours: RefCell<Vec<Neighbour>>,
+    /// The paths of those that were found since then.
+    neighbours_seen: RefCell<Vec<String>>,
+    /// Computers that weren't found, but gone to by name. They are only in the tree.
+    visited: RefCell<Vec<String>>,
+    /// The search for them that is going on.
+    looking: RefCell<Option<Looking>>,
+    /// Whether that is only to see if anything has changed, which isn't shown.
+    looking_again: Cell<bool>,
+    /// Whether the user asked for it with Refresh, and not by going to Network.
+    refreshing: Cell<bool>,
+    /// A process to show the menu of a device with, while there are any on the page.
+    device_menu: RefCell<Option<Ready>>,
+    /// The devices that it has made the menus of.
+    device_menu_for: RefCell<Vec<PathBuf>>,
+    /// The pane that had the focus when another window was last used.
+    was_focused: Cell<HWND>,
+    /// See `set_waiting`.
+    waiting: Cell<bool>,
+    /// Whether to open Network in the tree once there is something in it.
+    network_opening: Cell<bool>,
+    /// How Windows is set up for them, once that is known.
+    sharing: Cell<Option<Sharing>>,
+    /// The bar that says so if something is turned off, with its cross, and whether the user has
+    /// closed it.
+    notice: HWND,
+    notice_close: HWND,
+    notice_closed: Cell<bool>,
+    /// Why network discovery couldn't be turned on, until there is a good moment to say so.
+    sharing_error: Cell<u32>,
     drive_readings: RefCell<Vec<DriveReading>>,
     /// What was read of drives and isn't shown yet.
     drives_read: RefCell<Vec<Drive>>,
@@ -809,6 +865,10 @@ struct App {
     drop_image: dnd::DropImage,
     /// Whether the drag is with the right mouse button, which ends in a menu.
     drop_right: Cell<bool>,
+    /// Whether what is dragged are all folders, once that was needed.
+    drop_folders: Cell<Option<bool>>,
+    /// See `set_pin_mark`.
+    pin_mark: Cell<bool>,
     drop_files: RefCell<Vec<PathBuf>>,
     /// The data being dragged over us (valid from DragEnter to DragLeave or Drop), and the
     /// "Move to ..." text last put under its picture.
@@ -911,7 +971,7 @@ fn shell_info(path: &[u16], attributes: u32, flags: SHGFI_FLAGS) -> SHFILEINFOW 
 }
 
 /// One of Windows' own icons, in the system image list.
-fn stock_icon(id: SHSTOCKICONID) -> Option<i32> {
+pub fn stock_icon(id: SHSTOCKICONID) -> Option<i32> {
     let mut info: SHSTOCKICONINFO = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
     let flags = SHGSI_SYSICONINDEX | SHGSI_SMALLICON;
@@ -1055,7 +1115,7 @@ fn tree_is_open(tree: HWND, item: HTREEITEM) -> bool {
 
 /// Whether the lParam of an outermost tree item is that of a cloud.
 fn is_cloud(param: isize) -> bool {
-    LINUX_ROOT < param && param <= CLOUD_LINK
+    NETWORK_ROOT < param && param <= CLOUD_LINK
 }
 
 /// Draws a tree item faded (cut or hidden) or normally.
@@ -1325,6 +1385,7 @@ impl App {
                     (list_w - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi(self.scale.get()))).max(0);
                 send(self.list, LVM_SETCOLUMNWIDTH, 0, row_w.min(fits) as isize);
             }
+            self.place_notice(w);
             let height = (bottom - top).max(0);
             MoveWindow(self.page, list_x, top, list_w, height, 1);
             self.size_tiles();
@@ -1459,9 +1520,9 @@ impl App {
         self.px(6.0) + self.px(BAR_HEIGHT) + self.px(6.0)
     }
 
-    /// Where the two panes start, below the address bar and the toolbar.
+    /// Where the two panes start, below the address bar, the toolbar and the bar above Network.
     fn panes_top(&self) -> i32 {
-        self.address_bottom() + self.px(BAR_HEIGHT) + self.px(6.0)
+        self.address_bottom() + self.px(BAR_HEIGHT) + self.px(6.0) + self.notice_height()
     }
 
     /// Where the splitter is: where the user put it, or as near as fits in the window. That
@@ -1555,6 +1616,11 @@ impl App {
 
     /// The same, if the options were these.
     fn columns_of(&self, options: Options) -> Columns {
+        match self.page_kind.get() {
+            Page::Network => return Columns::for_network(),
+            Page::Server => return Columns::for_server(),
+            _ => {}
+        }
         if self.at_home() {
             Columns::for_home()
         } else if self.showing_drives() {
@@ -1566,10 +1632,27 @@ impl App {
         }
     }
 
+    /// Whether the place being shown always has the same columns, whose widths aren't saved.
+    fn has_fixed_columns(&self) -> bool {
+        let page = self.page_kind.get();
+        matches!(page, Page::Home | Page::Network | Page::Server)
+    }
+
+    /// What a column is called in the place being shown.
+    fn title_of(&self, column: Column) -> &'static str {
+        match (column, self.page_kind.get()) {
+            (Column::Folder, Page::Home) => "File location",
+            (Column::Type, Page::Network) => "Category",
+            _ => column.title(),
+        }
+    }
+
     /// How wide the options have the columns shown now.
     fn widths_of(&self, options: Options) -> Widths {
         if self.showing_drives() {
             options.drive_widths
+        } else if self.showing_network() {
+            Widths::default()
         } else {
             let own = self.look.get().map(|look| look.widths);
             own.unwrap_or(options.widths)
@@ -1836,12 +1919,14 @@ impl App {
                 if options != saved {
                     options::save_search(options);
                 }
-                // This PC itself has only drives, Linux only distributions, and Home isn't a folder.
-                let everywhere = self.at_home() || self.showing_roots();
+                // This PC itself has only drives, Linux only distributions, and Home and Network
+                // aren't folders.
+                let nowhere = self.at_home() || fs_model::is_network_root(&self.current.borrow());
+                let everywhere = nowhere || self.showing_roots();
                 let subfolders = options.subfolders || everywhere;
                 let query = Query { text, subfolders };
-                if self.at_home() {
-                    // It searches This PC. Back returns to Home.
+                if nowhere {
+                    // It searches This PC. Back returns to Home or Network.
                     let this_pc = Path::new("");
                     self.record_history(this_pc);
                     let moving = self.moving_through_history.replace(true);
@@ -1913,7 +1998,7 @@ impl App {
             self.forward.borrow_mut().clear();
         }
         self.clear_filters();
-        if self.showing_drives() {
+        if self.showing_drives() || self.showing_network() {
             // What is found in them are files and folders.
             self.save_column_widths();
             self.set_page(Page::Folder);
@@ -2106,7 +2191,7 @@ impl App {
 
     /// Gives the address bar its parts for the folder being shown. In OneDrive or the like they
     /// start there, with its icon, as in Explorer, and not at the drive. Home has a house before
-    /// it, and everything else a computer.
+    /// it, Network a globe, and nearly everything else a computer.
     fn set_crumbs(&self) {
         let current = self.current.borrow();
         let clouds = self.clouds.borrow();
@@ -2118,6 +2203,7 @@ impl App {
         self.crumbs_icon.set(match &holding {
             Some((cloud, _)) => CrumbsIcon::Cloud(cloud.icon),
             None if fs_model::is_home(&current) => CrumbsIcon::Home,
+            None if fs_model::has_network_icon(&current) => CrumbsIcon::Network,
             None => CrumbsIcon::Computer,
         });
         *self.crumbs.borrow_mut() = match holding {
@@ -2196,6 +2282,7 @@ impl App {
         let glyph = match self.crumbs_icon.get() {
             CrumbsIcon::Home => w!("\u{E80F}"),
             CrumbsIcon::Computer => w!("\u{E7F4}"),
+            CrumbsIcon::Network => w!("\u{EC27}"), // a globe and a computer
             CrumbsIcon::Cloud(icon) => {
                 let icons = self.row_icons.get();
                 let (mut w, mut h) = (0, 0);
@@ -2336,7 +2423,7 @@ impl App {
                         .unwrap_or_default()
                         .into_iter()
                         .map(|e| {
-                            let path = folder.join(&e.name);
+                            let path = fs_model::child_path(&folder, &e.name);
                             // "Local Disk (C:)", not "C:\".
                             let is_drive = fs_model::is_drive_root(&e.name);
                             (if is_drive { self.label(&e) } else { e.name }, path)
@@ -2368,6 +2455,9 @@ impl App {
             choices.push((cloud.name.clone(), cloud.path.clone()));
         }
         choices.push(("This PC".to_owned(), PathBuf::new()));
+        if self.network() != 0 {
+            choices.push(("Network".to_owned(), PathBuf::from(fs_model::NETWORK)));
+        }
         if self.linux() != 0 {
             choices.push(("Linux".to_owned(), PathBuf::from(linux::root())));
         }
@@ -2379,7 +2469,10 @@ impl App {
                 CrumbsIcon::Computer if fs_model::linux_path(&current).is_some() => {
                     PathBuf::from(linux::root())
                 }
-                CrumbsIcon::Computer => PathBuf::new(),
+                _ if fs_model::network_crumbs(&current).is_some() => {
+                    PathBuf::from(fs_model::NETWORK)
+                }
+                CrumbsIcon::Network | CrumbsIcon::Computer => PathBuf::new(),
             }
         };
         self.crumb_menu(CrumbPart::Start, choices, Some(holding));
@@ -2452,6 +2545,8 @@ impl App {
     fn begin_address_edit(&self) {
         let text = if self.at_home() {
             "Home".to_owned()
+        } else if fs_model::is_network_root(&self.current.borrow()) {
+            "Network".to_owned()
         } else {
             self.current.borrow().display().to_string()
         };
@@ -2486,26 +2581,48 @@ impl App {
     /// Explorer's message and can be corrected.
     fn address_enter(&self) {
         let typed = window_text(self.address);
-        let current = if self.at_home() {
+        let at_network = fs_model::is_network_root(&self.current.borrow());
+        let current = if self.at_home() || at_network {
             PathBuf::new()
         } else {
             self.current.borrow().clone()
         };
         let Some(path) = fs_model::parse_typed_path(&expand_environment(&typed), &current) else {
             self.cancel_address_edit();
+            if !at_network && typed.trim().eq_ignore_ascii_case("Network") {
+                self.go_to(Path::new(fs_model::NETWORK));
+            }
             return;
         };
-        if path.is_dir() || fs_model::is_linux_root(&path) {
+        let reached = {
+            let _busy = BusyCursor::for_folder(&path);
+            self.reach(&path)
+        };
+        if reached == Err(ERROR_CANCELLED) {
+            self.cancel_address_edit();
+            return;
+        }
+        if path.is_dir() || fs_model::holds_only_roots(&path) && reached.is_ok() {
             self.cancel_address_edit();
             self.go_to(&path);
         } else if path.is_file() {
             self.cancel_address_edit();
             self.open_file(&path);
+        } else if typed.trim().eq_ignore_ascii_case("Network") {
+            self.cancel_address_edit();
+            self.go_to(Path::new(fs_model::NETWORK));
         } else {
-            let text = wide(&format!(
-                "Windows can't find '{}'. Check the spelling and try again.",
-                typed.trim()
-            ));
+            let typed = typed.trim();
+            let text = wide(&match reached {
+                Ok(()) => {
+                    format!("Windows can't find '{typed}'. Check the spelling and try again.")
+                }
+                Err(error) => format!(
+                    "Windows can't access '{typed}'. Check the spelling of the name. Otherwise, \
+                     there might be a problem with your network.\n\n{}",
+                    std::io::Error::from_raw_os_error(error as i32)
+                ),
+            });
             unsafe {
                 MessageBoxW(
                     self.main,
@@ -2553,10 +2670,23 @@ impl App {
         self.page_kind.get() == Page::Drives
     }
 
-    /// Whether the contents pane lists the drives or the Linux distributions. Those can't be
-    /// renamed, deleted and so on, and nothing can be put beside them.
+    /// The root of the tree that holds the computers on the network, or 0 if the user has taken it
+    /// out of Explorer's.
+    fn network(&self) -> HTREEITEM {
+        self.root(NETWORK_ROOT)
+    }
+
+    /// Whether the contents pane lists what is in Network or what a computer there shares.
+    fn showing_network(&self) -> bool {
+        matches!(self.page_kind.get(), Page::Network | Page::Server)
+    }
+
+    /// Whether the contents pane lists the drives, the Linux distributions or what is in Network.
+    /// Those can't be renamed, deleted and so on, and nothing can be put beside them.
     fn showing_roots(&self) -> bool {
-        self.showing_this_pc() && !self.searching() || self.showing_linux()
+        self.showing_this_pc() && !self.searching()
+            || self.showing_linux()
+            || self.showing_network()
     }
 
     /// Puts "This PC", open, with the drives in it, and a line above it, under what else is there.
@@ -2567,7 +2697,503 @@ impl App {
         let item = tree_insert(self.tree, TVI_ROOT, TVI_LAST, "This PC", icon, icon, root);
         self.sync_drives();
         send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item);
+        self.sync_network();
         self.sync_linux();
+    }
+
+    /// Brings "Network" in the tree up to date with the computers that are known, leaving the
+    /// branches under them open.
+    fn sync_network(&self) {
+        let mut item = self.network();
+        if network::is_unpinned() {
+            if item != 0 {
+                send(self.tree, TVM_DELETEITEM, 0, item);
+            }
+            return;
+        }
+        if item == 0 {
+            let icon = network::icon().or_else(|| stock_icon(SIID_MYNETWORK));
+            let icon = self.row_icon(icon.unwrap_or(self.folder_icon));
+            let after = self.this_pc();
+            let root = NETWORK_ROOT;
+            item = tree_insert(self.tree, TVI_ROOT, after, "Network", icon, icon, root);
+        }
+        let computers = self.computers();
+        self.sync_item(item, Path::new(fs_model::NETWORK), &computers);
+    }
+
+    /// The computers that Network has in the tree, by their names alone.
+    fn computers(&self) -> Vec<Entry> {
+        let neighbours = self.neighbours.borrow();
+        let found = neighbours.iter().filter(|found| found.is_computer());
+        let mut names: Vec<String> = found
+            .map(|found| found.path.trim_start_matches('\\').to_owned())
+            .collect();
+        for name in self.visited.borrow().iter() {
+            if !names.iter().any(|found| found.eq_ignore_ascii_case(name)) {
+                names.push(name.clone());
+            }
+        }
+        names.sort_by_key(|name| name.to_lowercase());
+        let entry = |name| Entry {
+            name,
+            is_dir: true,
+            ..Entry::default()
+        };
+        names.into_iter().map(entry).collect()
+    }
+
+    /// Has a computer that is gone to in the tree, even if Network doesn't have it.
+    fn add_visited(&self, path: &Path) {
+        let Some(name) = fs_model::network_path(path).map(|mut names| names.swap_remove(0)) else {
+            return;
+        };
+        let is_it = |other: &str| other.eq_ignore_ascii_case(&name);
+        let known = self.computers().iter().any(|entry| is_it(&entry.name));
+        // Also if Network has it, as it may not be found the next time.
+        if !self.visited.borrow().iter().any(|visited| is_it(visited)) {
+            self.visited.borrow_mut().push(name.clone());
+        }
+        if !known && self.network() != 0 {
+            self.sync_network();
+        }
+    }
+
+    /// Whether Network is being looked through and more may be found.
+    fn is_looking(&self) -> bool {
+        self.looking.borrow().is_some() && !self.looking_again.get()
+    }
+
+    /// Looks through the network. What was known of it shows until then.
+    fn look_for_neighbours(&self) {
+        self.looking_again.set(false);
+        self.start_looking();
+        self.update_status();
+    }
+
+    /// Looks for what has changed since. Called when `TIMER_LOOK_NETWORK` goes off, and when the user
+    /// comes back from another program, as nothing is looked for while that is used.
+    fn look_again_for_neighbours(&self) {
+        if self.page_kind.get() != Page::Network {
+            unsafe { KillTimer(self.main, TIMER_LOOK_NETWORK) };
+            return;
+        }
+        let in_use = unsafe { GetForegroundWindow() } == self.main;
+        if in_use && self.looking.borrow().is_none() {
+            self.looking_again.set(true);
+            self.start_looking();
+        }
+    }
+
+    fn start_looking(&self) {
+        unsafe { KillTimer(self.main, TIMER_LOOK_NETWORK) };
+        self.neighbours_seen.borrow_mut().clear();
+        // Stops the last search first.
+        self.looking.take();
+        *self.looking.borrow_mut() = Some(Looking::start(self.main));
+    }
+
+    /// Shows what was found in Network. Called when `TIMER_NETWORK` goes off, which it does again if
+    /// this returns early.
+    fn show_neighbours(&self) {
+        if self.items_in_use() {
+            return;
+        }
+        unsafe { KillTimer(self.main, TIMER_NETWORK) };
+        let Some(news) = self.looking.borrow().as_ref().map(Looking::take) else {
+            return;
+        };
+        if news.sharing.is_some() {
+            let notice = self.notice_text();
+            self.sharing.set(news.sharing);
+            if self.notice_text() != notice {
+                self.layout();
+                let selected = self.selected_tree_item();
+                if selected != 0 {
+                    // The bar can have pushed it out of sight.
+                    send(self.tree, TVM_ENSUREVISIBLE, 0, selected);
+                }
+            }
+        }
+        for found in news.found {
+            self.neighbours_seen.borrow_mut().push(found.path.clone());
+            self.note_neighbour(&found);
+            let mut neighbours = self.neighbours.borrow_mut();
+            match neighbours.iter_mut().find(|old| old.path == found.path) {
+                Some(old) => *old = found,
+                None => neighbours.push(found),
+            }
+        }
+        if news.done {
+            self.looking.take();
+            let seen = self.neighbours_seen.take();
+            if news.complete {
+                let asked = self.refreshing.take();
+                let now = Instant::now();
+                let mut known = self.neighbours.borrow_mut();
+                fs_model::forget_missing(&mut known, &seen, asked, now);
+            }
+        }
+        let done = news.done;
+        self.set_neighbour_details();
+        // Taking the selected item from the tree would select, and show, another one.
+        let selected = self.selected_tree_item();
+        let quiet = self.quiet_select.replace(true);
+        self.sync_network();
+        let network = self.network();
+        if self.network_opening.get() && !self.computers().is_empty() {
+            self.network_opening.set(false);
+            // Which the control may not ask for, as it did when it was opened.
+            self.fill_branch(network);
+            send(self.tree, TVM_EXPAND, TVE_EXPAND as usize, network);
+        }
+        if done {
+            self.network_opening.set(false);
+            if self.page_kind.get() == Page::Network {
+                let every = LOOK_NETWORK_EVERY;
+                unsafe { SetTimer(self.main, TIMER_LOOK_NETWORK, every, None) };
+            }
+        }
+        if selected != 0 && self.selected_tree_item() != selected {
+            let current = self.current.borrow().clone();
+            self.select_tree_item(self.open_tree_to(&current).0);
+        }
+        self.quiet_select.set(quiet);
+        if self.page_kind.get() == Page::Network {
+            self.replace_entries(self.prepare_entries(self.neighbour_entries()));
+            unsafe { InvalidateRect(self.list, null(), 1) };
+            send(self.list, LVM_RESETEMPTYTEXT, 0, 0);
+            self.get_device_menu_ready();
+        }
+        self.update_status();
+    }
+
+    /// Has a process get ready for the menu of a device in Network, if there are any and none is. It
+    /// is also called after each menu, as picking something from that uses it up.
+    fn get_device_menu_ready(&self) {
+        if self.page_kind.get() != Page::Network {
+            return;
+        }
+        let neighbours = self.neighbours.borrow();
+        // Windows takes as long for the first menu of each.
+        let devices: Vec<PathBuf> = (neighbours.iter())
+            .filter_map(|found| fs_model::device_path(&found.path))
+            .map(PathBuf::from)
+            .collect();
+        let is_running = (self.device_menu.borrow().as_ref()).is_some_and(Ready::is_running);
+        let ready_for = self.device_menu_for.borrow();
+        // While they are still being found, there would be a new process for each.
+        let is_enough = self.looking.borrow().is_some()
+            || devices.iter().all(|device| ready_for.contains(device));
+        if is_running && is_enough {
+            return;
+        }
+        drop(ready_for);
+        *self.device_menu_for.borrow_mut() = devices.clone();
+        let devices: Vec<PathBuf> = (devices.iter())
+            .map(|path| self.with_id_list(path))
+            .collect();
+        let ready = (!devices.is_empty()).then(|| classic_menu::make_ready(&devices));
+        *self.device_menu.borrow_mut() = ready.flatten();
+    }
+
+    /// Replaces what is known of the items that `which` holds for, by their names.
+    fn set_details(&self, which: fn(&str) -> bool, details: Vec<Drive>) {
+        let mut all = self.drives.borrow_mut();
+        all.retain(|item| !which(&item.root));
+        all.extend(details);
+    }
+
+    /// Has the columns of Network show what is known of each item there.
+    fn set_neighbour_details(&self) {
+        let neighbours = self.neighbours.borrow();
+        let details = neighbours.iter().map(Neighbour::details).collect();
+        self.set_details(|root| !fs_model::is_drive_root(root), details);
+    }
+
+    /// What Network holds, as the contents of it.
+    fn neighbour_entries(&self) -> Vec<Entry> {
+        self.neighbours
+            .borrow()
+            .iter()
+            .map(Neighbour::entry)
+            .collect()
+    }
+
+    /// Notes the icon and category of something in Network for the contents pane.
+    fn note_neighbour(&self, found: &Neighbour) {
+        let (file, index) = &found.icon;
+        let icon = match file.is_empty() {
+            true => -1,
+            false => unsafe { Shell_GetCachedImageIndexW(wide(file).as_ptr(), *index, 0) },
+        };
+        let icon = (icon >= 0)
+            .then_some(icon)
+            .or_else(|| stock_icon(SIID_SERVER));
+        let category = found.category.clone();
+        self.set_kind(
+            found.path.clone(),
+            icon.unwrap_or(self.folder_icon),
+            category,
+        );
+    }
+
+    /// The icon of a computer for the tree, in the system image list.
+    fn server_icon(&self, name: &str) -> i32 {
+        let kinds = self.kind_by_ext.borrow();
+        let is_it = |path: &str| {
+            path.strip_prefix("\\\\")
+                .is_some_and(|path| path.eq_ignore_ascii_case(name))
+        };
+        let known = kinds.iter().find(|(path, _)| is_it(path));
+        match known {
+            Some((_, &kind)) => self.kinds.borrow()[kind as usize].system_icon,
+            None => stock_icon(SIID_SERVER).unwrap_or(self.folder_icon),
+        }
+    }
+
+    /// What a computer shares, as the contents of it. The tree only has the folders, and no
+    /// details.
+    fn server_entries(&self, server: &str, for_tree: bool) -> std::io::Result<Vec<Entry>> {
+        let shares = network::shares(server)
+            .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        if !for_tree {
+            let details = shares.iter().map(|share| Drive {
+                root: share.name.clone(),
+                comments: share.comment.clone(),
+                ..Drive::default()
+            });
+            // Those of another computer can have the same names.
+            self.set_details(|root| !root.contains('\\'), details.collect());
+        }
+        let entry = |share: network::Share| Entry {
+            name: share.name,
+            is_dir: !share.is_printer,
+            ..Entry::default()
+        };
+        let entries = shares.into_iter().map(entry);
+        Ok(entries.filter(|e| e.is_dir || !for_tree).collect())
+    }
+
+    /// Checks that a computer in Network, or a folder that it shares, can be opened, and has the
+    /// user sign in if that is what it takes. Fails with Windows' error. Anywhere else is fine.
+    fn reach(&self, path: &Path) -> Result<(), u32> {
+        let Some(names) = fs_model::network_path(path) else {
+            return Ok(());
+        };
+        let open = || match names.as_slice() {
+            [server] => network::shares(server).map(|_| ()),
+            [server, share, ..] => {
+                let share = PathBuf::from(format!("\\\\{server}\\{share}\\"));
+                let error = |err: std::io::Error| err.raw_os_error().unwrap_or_default() as u32;
+                std::fs::read_dir(share).map(|_| ()).map_err(error)
+            }
+            [] => Ok(()),
+        };
+        let error = match open() {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        // It was the computer or the shared folder that was tried.
+        let place = names[..names.len().min(2)].join("\\");
+        let place = PathBuf::from(format!("\\\\{place}"));
+        if !fs_model::wants_sign_in(&place, error as i32) {
+            return Err(error);
+        }
+        network::sign_in(self.main, &names)?;
+        open()
+    }
+
+    // ---- The bar above Network ----
+
+    /// What the bar says, if it is to be there: while Network or something in it is shown.
+    fn notice_text(&self) -> Option<&'static str> {
+        let shown = self.page_kind.get() == Page::Network && !self.notice_closed.get();
+        shown.then(|| self.sharing.get()?.notice()).flatten()
+    }
+
+    fn notice_height(&self) -> i32 {
+        self.notice_text().map_or(0, |_| self.px(NOTICE_HEIGHT))
+    }
+
+    /// Puts the bar where it goes, under the toolbar, if there is something to say.
+    fn place_notice(&self, width: i32) {
+        let text = self.notice_text();
+        let height = self.notice_height();
+        let top = self.panes_top() - height;
+        let cross = if text.is_some() { height } else { 0 };
+        unsafe {
+            if let Some(text) = text {
+                SetWindowTextW(self.notice, wide(text).as_ptr());
+                MoveWindow(self.notice, 0, top, (width - cross).max(0), height, 1);
+                MoveWindow(
+                    self.notice_close,
+                    (width - cross).max(0),
+                    top,
+                    cross,
+                    height,
+                    1,
+                );
+            }
+            let show = if text.is_some() { SW_SHOWNA } else { SW_HIDE };
+            for part in [self.notice, self.notice_close] {
+                if show == SW_HIDE && GetFocus() == part {
+                    SetFocus(self.list);
+                }
+                ShowWindow(part, show);
+            }
+        }
+    }
+
+    /// Draws the bar or its cross, in Explorer's colours: yellow, and light blue under the mouse.
+    fn paint_notice(&self, draw: &NMCUSTOMDRAW) {
+        let hot = draw.uItemState & (CDIS_HOT | CDIS_SELECTED) != 0;
+        let dc = draw.hdc;
+        let mut place = draw.rc;
+        let fonts = self.fonts.get();
+        let is_cross = draw.hdr.hwndFrom == self.notice_close;
+        unsafe {
+            let saved = SaveDC(dc);
+            // Not blue if other colours are in use, as with a contrast theme.
+            let ordinary = GetSysColor(COLOR_WINDOW) == 0x00FF_FFFF;
+            let (back, front) = match (hot, ordinary) {
+                (true, true) => (0x00FB_EFD9, GetSysColor(COLOR_INFOTEXT)),
+                (true, false) => (
+                    GetSysColor(COLOR_HIGHLIGHT),
+                    GetSysColor(COLOR_HIGHLIGHTTEXT),
+                ),
+                _ => (GetSysColor(COLOR_INFOBK), GetSysColor(COLOR_INFOTEXT)),
+            };
+            SetDCBrushColor(dc, back);
+            FillRect(dc, &place, GetStockObject(DC_BRUSH));
+            let line = RECT {
+                top: place.bottom - 1,
+                ..place
+            };
+            FillRect(dc, &line, GetSysColorBrush(COLOR_BTNSHADOW));
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, front);
+            let one_line = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+            if is_cross {
+                SelectObject(dc, fonts.group_arrow);
+                DrawTextW(dc, w!("\u{E711}"), -1, &mut place, one_line | DT_CENTER);
+            } else {
+                SelectObject(dc, fonts.text);
+                place.left += self.px(8.0);
+                let text = wide(self.notice_text().unwrap_or_default());
+                DrawTextW(dc, text.as_ptr(), -1, &mut place, one_line | DT_LEFT);
+            }
+            RestoreDC(dc, saved);
+        }
+    }
+
+    /// A click on the bar: a menu with what can be done about it, as in Explorer.
+    fn notice_menu(&self) {
+        const TURN_ON: usize = 1;
+        const SETTINGS: usize = 2;
+        unsafe { SetFocus(self.list) };
+        let Some(sharing) = self.sharing.get() else {
+            return;
+        };
+        if !sharing.connected {
+            self.open_place(w!("ms-settings:network"));
+            return;
+        }
+        let mut menu_icons = MenuIcons::new(self.icon_size());
+        let picked = unsafe {
+            let menu = CreatePopupMenu();
+            let text = w!("&Turn on network discovery and file sharing");
+            let shield = MenuPicture::Glyph(w!("\u{E7EF}"));
+            menu_icons.append(menu, TURN_ON as i32, text, shield, true);
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let text = w!("&Open Network and Sharing Center");
+            let settings = MenuPicture::Glyph(w!("\u{E713}"));
+            menu_icons.append(menu, SETTINGS as i32, text, settings, true);
+            let mut place = POINT::default();
+            GetCursorPos(&mut place);
+            let how = TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN;
+            let picked = TrackPopupMenu(menu, how, place.x, place.y, 0, self.main, null());
+            DestroyMenu(menu);
+            picked as usize
+        };
+        match picked {
+            TURN_ON => {
+                if let Some(reach) = self.ask_reach(sharing) {
+                    network::turn_on(self.main, reach);
+                }
+            }
+            SETTINGS => self.open_sharing_center(),
+            _ => {}
+        }
+    }
+
+    /// For which networks to turn it on. On a public one Explorer asks, in these words. None to not
+    /// do it after all.
+    fn ask_reach(&self, sharing: Sharing) -> Option<Reach> {
+        if !sharing.public {
+            return Some(Reach::Current);
+        }
+        const PRIVATE: i32 = 101;
+        const PUBLIC: i32 = 102;
+        let buttons = [
+            TASKDIALOG_BUTTON {
+                nButtonID: PRIVATE,
+                pszButtonText: w!(
+                    "No, make the network that I am connected to a private network\nNetwork discovery and file sharing will be turned on for private networks, such as those in homes and workplaces."
+                ),
+            },
+            TASKDIALOG_BUTTON {
+                nButtonID: PUBLIC,
+                pszButtonText: w!(
+                    "Yes, turn on network discovery and file sharing for all public networks"
+                ),
+            },
+        ];
+        let question = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: self.main,
+            dwFlags: TDF_USE_COMMAND_LINKS
+                | TDF_ALLOW_DIALOG_CANCELLATION
+                | TDF_POSITION_RELATIVE_TO_WINDOW,
+            dwCommonButtons: TDCBF_CANCEL_BUTTON,
+            pszWindowTitle: w!("Network discovery and file sharing"),
+            pszMainInstruction: w!(
+                "Do you want to turn on network discovery and file sharing for all public networks?"
+            ),
+            cButtons: buttons.len() as u32,
+            pButtons: buttons.as_ptr(),
+            nDefaultButton: PRIVATE,
+            ..Default::default()
+        };
+        let mut picked = 0;
+        unsafe { TaskDialogIndirect(&question, &mut picked, null_mut(), null_mut()) };
+        match picked {
+            PRIVATE => Some(Reach::Private),
+            PUBLIC => Some(Reach::Public),
+            _ => None,
+        }
+    }
+
+    /// Says that network discovery couldn't be turned on. Called when `TIMER_SHARING` goes off.
+    fn say_sharing_failed(&self) {
+        unsafe { KillTimer(self.main, TIMER_SHARING) };
+        let error = std::io::Error::from_raw_os_error(self.sharing_error.get() as i32);
+        let text = wide(&format!(
+            "Network discovery and file sharing couldn't be turned on.\n\n{error}"
+        ));
+        let title = w!("RS File Explorer");
+        unsafe { MessageBoxW(self.main, text.as_ptr(), title, MB_OK | MB_ICONERROR) };
+    }
+
+    fn open_sharing_center(&self) {
+        self.run_windows_tool("control.exe", "/name Microsoft.NetworkAndSharingCenter");
+    }
+
+    /// Opens one of Windows' own places, such as a page of its settings.
+    fn open_place(&self, place: PCWSTR) {
+        unsafe {
+            ShellExecuteW(self.main, w!("open"), place, null(), null(), SW_SHOWNORMAL);
+        }
     }
 
     /// Brings "Linux" in the tree up to date with the distributions that are installed, leaving
@@ -2648,7 +3274,7 @@ impl App {
                 send(self.tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
             }
             after = item;
-            self.set_drive_kind(root, &info);
+            self.set_kind(root, info.iIcon, from_wide(&info.szTypeName));
         }
         tree_set_has_children(self.tree, this_pc, after != TVI_FIRST);
     }
@@ -2767,21 +3393,22 @@ impl App {
         }
     }
 
-    /// Notes a drive's icon and type name for the contents pane. Each drive has its own.
-    fn set_drive_kind(&self, root: String, info: &SHFILEINFOW) {
+    /// Notes the icon, in the system image list, and type name of a drive, or of something in
+    /// Network, for the contents pane. Each has its own.
+    fn set_kind(&self, name: String, icon: i32, type_name: String) {
         let kind = Kind {
-            icon: self.row_icon(info.iIcon),
-            system_icon: info.iIcon,
-            type_name: from_wide(&info.szTypeName),
+            icon: self.row_icon(icon),
+            system_icon: icon,
+            type_name,
             own_icons: false,
             extension: ExtensionShown::Always,
         };
         let mut kinds = self.kinds.borrow_mut();
         let mut kind_by_ext = self.kind_by_ext.borrow_mut();
-        if let Some(&k) = kind_by_ext.get(&root) {
+        if let Some(&k) = kind_by_ext.get(&name) {
             kinds[k as usize] = kind;
         } else {
-            kind_by_ext.insert(root, kinds.len() as u32);
+            kind_by_ext.insert(name, kinds.len() as u32);
             kinds.push(kind);
         }
     }
@@ -2820,8 +3447,23 @@ impl App {
             return;
         }
         let path = self.item_path(item);
+        let is_network = item == self.network();
+        let is_known = self.sharing.get().is_some() && !self.computers().is_empty();
+        if is_network && !is_known && !self.is_looking() {
+            self.look_for_neighbours();
+        }
         let _busy = BusyCursor::for_folder(&path);
-        let folders = self.read_folder(&path, true).unwrap_or_default();
+        let folders = self.read_folder(&path, true);
+        if folders.is_err() && fs_model::is_server(&path) {
+            // It may be reached the next time, once it is on or the user has signed in.
+            return;
+        }
+        let folders = folders.unwrap_or_default();
+        if is_network && folders.is_empty() {
+            // It is opened when the first computer is found.
+            self.network_opening.set(true);
+            return;
+        }
         if folders.is_empty() {
             tree_set_has_children(self.tree, item, false);
             return;
@@ -2839,6 +3481,12 @@ impl App {
         let (name, hidden) = (folder.name.as_str(), folder.hidden);
         let icons = if parent == self.linux() {
             (self.distribution_icon(), self.distribution_icon())
+        } else if fs_model::is_network_root(path) {
+            let icon = self.server_icon(name);
+            (icon, icon)
+        } else if fs_model::is_server(path) {
+            let icon = stock_icon(SIID_SERVERSHARE).unwrap_or(self.folder_icon);
+            (icon, icon)
         } else if let Some(own) = own_folder_icon(&path.join(name), folder.attributes) {
             (own, own)
         } else {
@@ -2855,7 +3503,7 @@ impl App {
             hidden as isize,
         );
         // A cut folder shows faded when its branch is opened later, too.
-        if hidden || self.is_cut(&path.join(name)) {
+        if hidden || self.is_cut(&fs_model::child_path(path, name)) {
             tree_set_faded(self.tree, child, true);
         }
     }
@@ -2877,6 +3525,11 @@ impl App {
                         PathBuf::from(format!("{}:\\", drive as u8 as char))
                     }
                     LINUX_ROOT => PathBuf::from(linux::root()),
+                    NETWORK_ROOT if names.is_empty() => PathBuf::from(fs_model::NETWORK),
+                    NETWORK_ROOT => {
+                        names.reverse();
+                        return PathBuf::from(format!("\\\\{}", names.join("\\")));
+                    }
                     _ => {
                         let clouds = self.clouds.borrow();
                         let index = usize::try_from(CLOUD_LINK.wrapping_sub(param)).ok();
@@ -2906,9 +3559,11 @@ impl App {
         }
     }
 
-    /// Whether an item is This PC, Linux or something in them, and not in the part above them.
+    /// Whether an item is This PC, Network, Linux or something in them, and not in the part above
+    /// them.
     fn is_under_line(&self, item: HTREEITEM) -> bool {
-        matches!(self.root_of(item), THIS_PC_ROOT | LINUX_ROOT)
+        let root = self.root_of(item);
+        matches!(root, THIS_PC_ROOT | NETWORK_ROOT | LINUX_ROOT)
     }
 
     fn caret(&self) -> HTREEITEM {
@@ -2953,13 +3608,19 @@ impl App {
     }
 
     /// The tree item that a path starts from, and the names under it that lead to the folder.
-    /// The item is 0 if the tree doesn't have it, as for a network share.
+    /// The item is 0 if the tree doesn't have it.
     fn tree_start(&self, path: &Path) -> (HTREEITEM, Vec<String>) {
         use std::path::Component;
         if let Some((_, names)) = fs_model::linux_path(path) {
             return (self.linux(), names);
         }
-        // An empty path is "This PC"; any other starts with a drive (or a network share).
+        if fs_model::is_network_root(path) {
+            return (self.network(), Vec::new());
+        }
+        if let Some(names) = fs_model::network_path(path) {
+            return (self.network(), names);
+        }
+        // An empty path is "This PC"; any other starts with a drive.
         let mut item = self.this_pc();
         let mut names = Vec::new();
         for component in path.components() {
@@ -2976,6 +3637,7 @@ impl App {
     /// whether it is the folder itself; if the tree doesn't have the folder (a hidden one,
     /// say, or one that no longer exists), the deepest folder on its path that it does have.
     fn open_tree_to(&self, path: &Path) -> (HTREEITEM, bool) {
+        self.add_visited(path);
         self.open_branches(self.tree_start(path))
     }
 
@@ -3177,10 +3839,11 @@ impl App {
         let selected = in_folder
             && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0
             && !self.archived_selected();
-        let can_copy = selected
+        let can_rename = selected
             || self.showing_this_pc()
                 && !self.searching()
                 && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 0;
+        let can_copy = can_rename || self.shares_selected();
         let can_paste =
             in_folder && !gathered && unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0;
         for (command, enabled) in [
@@ -3188,7 +3851,7 @@ impl App {
             (CMD_CUT, selected),
             (CMD_COPY, can_copy),
             (CMD_PASTE, can_paste),
-            (CMD_RENAME, can_copy),
+            (CMD_RENAME, can_rename),
             (CMD_DELETE, selected),
             (CMD_SORT, !self.showing_linux() && !self.at_home()),
         ] {
@@ -3302,96 +3965,102 @@ impl App {
     fn sort_menu(&self) {
         // Finishes a name being typed, as sorting moves the items.
         unsafe { SetFocus(self.list) };
-        let (by, ascending) = self.sort.get();
-        const COLUMNS: usize = Column::ALL.len();
-        const ASCENDING: usize = COLUMNS + 1;
-        const DESCENDING: usize = COLUMNS + 2;
-        const CHOOSE: usize = 99;
-        // For grouping, the columns come after this, by number.
-        const GROUP: usize = 100;
-        const GROUP_NONE: usize = GROUP + COLUMNS;
-        const GROUP_ASCENDING: usize = GROUP + COLUMNS + 1;
-        const GROUP_DESCENDING: usize = GROUP + COLUMNS + 2;
-        let group_by = self.group_by.get();
-        // The first are Name, Date modified and Type or, for drives, Explorer's four columns.
-        let (columns, on_menu) = match self.showing_drives() {
-            true => (&Column::FOR_DRIVES[..], 4),
-            false => (Column::choices(self.searching()), 3),
-        };
         let picked = unsafe {
             let menu = CreatePopupMenu();
-            let more = CreatePopupMenu();
-            for (i, &column) in columns.iter().enumerate() {
-                let menu = if i < on_menu { menu } else { more };
-                let id = column as usize + 1;
-                AppendMenuW(menu, MF_STRING, id, wide(column.title()).as_ptr());
-            }
-            // Destroyed with the menu it is on.
-            AppendMenuW(menu, MF_POPUP, more as usize, w!("&More"));
-            // A column under More has a dot there, and More has one too.
-            let used = columns.iter().position(|&column| column == by);
-            let used = used.unwrap_or_default() as u32;
-            let first = on_menu as u32;
-            CheckMenuRadioItem(menu, 0, first, used.min(first), MF_BYPOSITION);
-            if used >= first {
-                let last = columns.len() as u32 - 1 - first;
-                CheckMenuRadioItem(more, 0, last, used - first, MF_BYPOSITION);
-            }
-            // Here it can be found in every view, as only one has headings with a menu.
-            AppendMenuW(more, MF_SEPARATOR, 0, null());
-            AppendMenuW(more, MF_STRING, CHOOSE, w!("&Choose details..."));
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, ASCENDING, w!("&Ascending"));
-            AppendMenuW(menu, MF_STRING, DESCENDING, w!("&Descending"));
-            let direction = if ascending { ASCENDING } else { DESCENDING };
-            CheckMenuRadioItem(
-                menu,
-                ASCENDING as u32,
-                DESCENDING as u32,
-                direction as u32,
-                MF_BYCOMMAND,
-            );
+            self.add_sorting(menu, 0);
             let groups = CreatePopupMenu();
-            for &column in columns {
-                let id = GROUP + column as usize;
-                AppendMenuW(groups, MF_STRING, id, wide(column.title()).as_ptr());
-            }
-            AppendMenuW(groups, MF_STRING, GROUP_NONE, w!("(&None)"));
-            let used = group_by.map_or(GROUP_NONE, |(column, _)| GROUP + column as usize);
-            let (first, last) = (GROUP as u32, GROUP_NONE as u32);
-            CheckMenuRadioItem(groups, first, last, used as u32, MF_BYCOMMAND);
-            AppendMenuW(groups, MF_SEPARATOR, 0, null());
-            let grey = if group_by.is_none() { MF_GRAYED } else { 0 };
-            AppendMenuW(groups, MF_STRING | grey, GROUP_ASCENDING, w!("&Ascending"));
-            AppendMenuW(
-                groups,
-                MF_STRING | grey,
-                GROUP_DESCENDING,
-                w!("&Descending"),
-            );
-            if let Some((_, ascending)) = group_by {
-                let direction = if ascending {
-                    GROUP_ASCENDING
-                } else {
-                    GROUP_DESCENDING
-                };
-                CheckMenuRadioItem(
-                    groups,
-                    GROUP_ASCENDING as u32,
-                    GROUP_DESCENDING as u32,
-                    direction as u32,
-                    MF_BYCOMMAND,
-                );
-            }
+            self.add_grouping(groups, 0);
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_POPUP, groups as usize, w!("&Group by"));
             self.drop_menu(CMD_SORT, menu)
         };
+        self.pick_sorting(picked);
+    }
+
+    /// The columns to sort by, and how many of them are on the menu itself. The first are Name, Date
+    /// modified and Type or, for drives, Explorer's four columns. In Network there are no more than
+    /// those.
+    fn sorting_columns(&self) -> (&'static [Column], usize) {
+        match self.page_kind.get() {
+            Page::Network => (&Column::FOR_NETWORK[..], 4),
+            Page::Server => (&Column::FOR_SERVER[..], 3),
+            Page::Drives => (&Column::FOR_DRIVES[..], 4),
+            _ => (Column::choices(self.searching()), 3),
+        }
+    }
+
+    /// Adds what is on Sort by to a menu. `first` is added to the numbers that `pick_sorting` takes.
+    unsafe fn add_sorting(&self, menu: HMENU, first: usize) {
+        let (by, ascending) = self.sort.get();
+        let (columns, on_menu) = self.sorting_columns();
+        let has_more = columns.len() > on_menu;
+        unsafe {
+            let more = CreatePopupMenu();
+            for (i, &column) in columns.iter().enumerate() {
+                let menu = if i < on_menu { menu } else { more };
+                let id = first + column as usize + 1;
+                AppendMenuW(menu, MF_STRING, id, wide(self.title_of(column)).as_ptr());
+            }
+            if has_more {
+                // Destroyed with the menu it is on.
+                AppendMenuW(menu, MF_POPUP, more as usize, w!("&More"));
+            } else {
+                DestroyMenu(more);
+            }
+            // A column under More has a dot there, and More has one too.
+            let used = columns.iter().position(|&column| column == by);
+            let used = used.unwrap_or_default() as u32;
+            let under_more = on_menu as u32;
+            let last = under_more - !has_more as u32;
+            CheckMenuRadioItem(menu, 0, last, used.min(under_more), MF_BYPOSITION);
+            if used >= under_more {
+                let last = columns.len() as u32 - 1 - under_more;
+                CheckMenuRadioItem(more, 0, last, used - under_more, MF_BYPOSITION);
+            }
+            if has_more {
+                // Here it can be found in every view, as only one has headings with a menu.
+                AppendMenuW(more, MF_SEPARATOR, 0, null());
+                let text = w!("&Choose details...");
+                AppendMenuW(more, MF_STRING, first + CHOOSE_DETAILS, text);
+            }
+            let directions = (first + SORT_ASCENDING, first + SORT_DESCENDING);
+            add_directions(menu, directions, Some(ascending));
+        }
+    }
+
+    /// `add_sorting` for Group by.
+    unsafe fn add_grouping(&self, menu: HMENU, first: usize) {
+        let group_by = self.group_by.get();
+        let first_group = first + GROUP;
+        let none = first + GROUP_NONE;
+        unsafe {
+            for &column in self.sorting_columns().0 {
+                let id = first_group + column as usize;
+                AppendMenuW(menu, MF_STRING, id, wide(self.title_of(column)).as_ptr());
+            }
+            AppendMenuW(menu, MF_STRING, none, w!("(&None)"));
+            let used = group_by.map_or(none, |(column, _)| first_group + column as usize);
+            CheckMenuRadioItem(
+                menu,
+                first_group as u32,
+                none as u32,
+                used as u32,
+                MF_BYCOMMAND,
+            );
+            let directions = (first + GROUP_ASCENDING, first + GROUP_DESCENDING);
+            add_directions(menu, directions, group_by.map(|(_, ascending)| ascending));
+        }
+    }
+
+    /// Does what was picked from Sort by or Group by, if anything was.
+    fn pick_sorting(&self, picked: usize) {
+        let (by, _) = self.sort.get();
+        let group_by = self.group_by.get();
         match picked {
             0 => {}
-            ASCENDING => self.sort_by(by, true),
-            DESCENDING => self.sort_by(by, false),
-            CHOOSE => self.choose_details(),
+            SORT_ASCENDING => self.sort_by(by, true),
+            SORT_DESCENDING => self.sort_by(by, false),
+            CHOOSE_DETAILS => self.choose_details(),
             GROUP_NONE => self.set_group_by(None),
             GROUP_ASCENDING | GROUP_DESCENDING => {
                 let ascending = picked == GROUP_ASCENDING;
@@ -3408,6 +4077,95 @@ impl App {
                 let column = Column::ALL[picked - 1];
                 if column != by {
                     self.sort_by(column, !column.starts_descending());
+                }
+            }
+        }
+    }
+
+    /// The right-click menu of the empty space on the page of Network or of a computer there, which
+    /// Explorer has these for. `in_old_style` is for Show more options, which Windows has nothing for:
+    /// in Explorer it comes from the window. `by_keyboard` is for `menu_keys`.
+    fn network_page_menu(&self, place: POINT, in_old_style: bool, by_keyboard: bool) {
+        const MORE: i32 = 1;
+        const UNDO: i32 = 2;
+        const REFRESH: i32 = 3;
+        const PASTE: i32 = 4;
+        const VIEWS: usize = 100;
+        const SORTING: usize = 200;
+        let path = match self.page_kind.get() {
+            Page::Network => PathBuf::from(network::SHELL_FOLDER),
+            _ => self.current.borrow().clone(),
+        };
+        let kinds = vec![MenuItemKind::Background];
+        let extensions = Extensions::ask(vec![path], kinds, self.icon_size());
+        let undo = (self.history.borrow().last_done()).map(|last| last.menu_text());
+        let mut menu_icons = MenuIcons::new(self.icon_size());
+        let command = unsafe {
+            let menu = CreatePopupMenu();
+            let mut add_submenu = |text, glyph, fill: &dyn Fn(HMENU, &mut MenuIcons)| {
+                let submenu = CreatePopupMenu();
+                fill(submenu, &mut menu_icons);
+                let position = GetMenuItemCount(menu) as u32;
+                AppendMenuW(menu, MF_POPUP, submenu as usize, text);
+                if !in_old_style {
+                    menu_icons.add_unmarked(menu, position, MenuPicture::Glyph(glyph), true);
+                }
+            };
+            add_submenu(w!("&View"), w!("\u{E8A9}"), &|menu, menu_icons| {
+                self.add_views(menu, menu_icons, VIEWS)
+            });
+            add_submenu(w!("S&ort by"), w!("\u{E8CB}"), &|menu, _| {
+                self.add_sorting(menu, SORTING)
+            });
+            add_submenu(w!("Grou&p by"), w!("\u{F168}"), &|menu, _| {
+                self.add_grouping(menu, SORTING)
+            });
+            if in_old_style {
+                AppendMenuW(menu, MF_STRING, REFRESH as usize, w!("R&efresh"));
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, PASTE as usize, w!("&Paste"));
+            }
+            if let Some(text) = undo {
+                if in_old_style {
+                    AppendMenuW(menu, MF_STRING, UNDO as usize, text);
+                } else {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    let picture = MenuPicture::Glyph(w!("\u{E7A7}"));
+                    menu_icons.append(menu, UNDO, text, picture, true);
+                }
+            }
+            let count = GetMenuItemCount(menu);
+            extensions.add_to(menu, "", &mut || {});
+            if GetMenuItemCount(menu) > count {
+                InsertMenuW(menu, count as u32, MF_BYPOSITION | MF_SEPARATOR, 0, null());
+            }
+            if !in_old_style {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                let text = w!("Sho&w more options");
+                let picture = MenuPicture::Glyph(w!("\u{E712}"));
+                menu_icons.append(menu, MORE, text, picture, true);
+            }
+            let command = if in_old_style {
+                let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+                TrackPopupMenu(menu, flags, place.x, place.y, 0, self.main, null())
+            } else {
+                let style = self.menu_style();
+                menu_row::track(menu, MENU_ROW, vec![], style, place, self.main, by_keyboard)
+            };
+            extensions.run(command);
+            DestroyMenu(menu);
+            command
+        };
+        let above = |first: usize| usize::try_from(command).ok()?.checked_sub(first);
+        match command {
+            MORE => self.network_page_menu(place, true, false),
+            UNDO => self.undo(),
+            REFRESH => self.reload(),
+            _ => {
+                if let Some(picked) = above(SORTING).filter(|&picked| picked <= GROUP_DESCENDING) {
+                    self.pick_sorting(picked);
+                } else if let Some(view) = above(VIEWS).and_then(|n| View::from_number(n as u64)) {
+                    self.set_view(view);
                 }
             }
         }
@@ -3439,7 +4197,8 @@ impl App {
         if self.gathered() {
             return None;
         }
-        NewMenu::new(&self.target_path(Target::CurrentFolder)?, on_new_item).map(Rc::new)
+        let folder = self.target_path(Target::CurrentFolder)?;
+        fs_model::holds_files(&folder).then(|| NewMenu::new(&folder, on_new_item).map(Rc::new))?
     }
 
     /// Ctrl+Shift+N: makes a folder in the one being shown.
@@ -3688,6 +4447,30 @@ impl App {
         }
     }
 
+    /// Adds the views to a menu, with a dot by the one in use. `first` is added to their numbers.
+    unsafe fn add_views(&self, menu: HMENU, menu_icons: &mut MenuIcons, first: usize) {
+        let shown = self.shown_view();
+        // The Home page has only two, as in Explorer.
+        let home = [View::Tiles, View::Content];
+        let views = View::ALL.into_iter();
+        let views = views.filter(|view| !self.at_home() || home.contains(view));
+        unsafe {
+            for (view, position) in views.zip(0..) {
+                let text = wide(view.title());
+                AppendMenuW(menu, MF_STRING, first + view as usize, text.as_ptr());
+                let mark = if view == shown { Mark::Dot } else { Mark::None };
+                menu_icons.add(menu, position, &icons::for_view(view), mark);
+            }
+            CheckMenuRadioItem(
+                menu,
+                (first + View::ALL[0] as usize) as u32,
+                (first + View::ALL.len()) as u32,
+                (first + shown as usize) as u32,
+                MF_BYCOMMAND,
+            );
+        }
+    }
+
     /// The View button's menu: Explorer's views, with a dot by the one in use, and what parts
     /// of the window to show, with a tick by those that are.
     fn view_menu(&self) {
@@ -3699,27 +4482,10 @@ impl App {
             unsafe { SetFocus(self.list) };
         }
         let options = self.options.get();
-        let shown = self.shown_view();
         let mut menu_icons = MenuIcons::new(self.icon_size());
         let picked = unsafe {
             let menu = CreatePopupMenu();
-            // The Home page has only two, as in Explorer.
-            let home = [View::Tiles, View::Content];
-            let views = View::ALL.into_iter();
-            let views = views.filter(|view| !self.at_home() || home.contains(view));
-            for (view, position) in views.zip(0..) {
-                let text = wide(view.title());
-                AppendMenuW(menu, MF_STRING, view as usize, text.as_ptr());
-                let mark = if view == shown { Mark::Dot } else { Mark::None };
-                menu_icons.add(menu, position, &icons::for_view(view), mark);
-            }
-            CheckMenuRadioItem(
-                menu,
-                View::ALL[0] as u32,
-                View::ALL.len() as u32,
-                shown as u32,
-                MF_BYCOMMAND,
-            );
+            self.add_views(menu, &mut menu_icons, 0);
             let show = CreatePopupMenu();
             let ticked = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
             let tick = |on| if on { Mark::Tick } else { Mark::None };
@@ -3791,7 +4557,9 @@ impl App {
             let (text, picture) = pin_text(choice);
             (PIN, text, glyph(picture), true)
         });
-        let copy_path = selected.map(|_| {
+        // Nor has Explorer it for a computer or a device in Network.
+        let has_path = selected.filter(|&target| !self.has_only_shell_menu(target));
+        let copy_path = has_path.map(|_| {
             let text = w!("Copy p&ath\tCtrl+Shift+C");
             (COPY_PATH, text, drawn(&icons::COPY_PATH), true)
         });
@@ -3833,7 +4601,9 @@ impl App {
                 PROPERTIES,
                 w!("&Properties\tAlt+Enter"),
                 glyph(w!("\u{E90F}")),
-                (selected.is_some() || !self.at_home()) && !self.is_linux(target),
+                (selected.is_some() || !self.at_home())
+                    && !self.is_linux(target)
+                    && !self.is_server(target),
             )],
             vec![
                 (OPTIONS, w!("&Options"), glyph(w!("\u{E713}")), true),
@@ -3926,7 +4696,10 @@ impl App {
         let search = self.place().search;
         match search {
             Some(query) => self.start_search(query),
-            None => self.refresh(),
+            None => {
+                self.refreshing.set(self.page_kind.get() == Page::Network);
+                self.refresh()
+            }
         }
     }
 
@@ -3957,9 +4730,13 @@ impl App {
         }
     }
 
-    /// Re-reads a tree item's subfolders, keeping it open if it was. For "This PC" and Linux,
-    /// looks for drives and distributions that came or went.
+    /// Re-reads a tree item's subfolders, keeping it open if it was. For "This PC", Linux and
+    /// Network, looks for drives, distributions and computers that came or went.
     fn reload_branch(&self, item: HTREEITEM) {
+        if item != 0 && item == self.network() {
+            self.look_for_neighbours();
+            return;
+        }
         if item == self.this_pc() || item == self.linux() {
             self.sync_drives();
             self.sync_linux();
@@ -4004,11 +4781,14 @@ impl App {
     // ---- Contents pane ----
 
     fn kind_for(&self, entry: &Entry) -> u32 {
-        let key = if fs_model::is_drive_root(&entry.name) {
-            // Noted by `sync_drives`.
+        let page = self.page_kind.get();
+        let key = if fs_model::is_drive_root(&entry.name) || page == Page::Network {
+            // Noted by `sync_drives` or `note_neighbour`.
             entry.name.clone()
         } else if self.showing_linux() {
             "\\linux".to_owned()
+        } else if page == Page::Server {
+            if entry.is_dir { "\\share" } else { "\\printer" }.to_owned()
         } else if entry.is_dir {
             "\\folder".to_owned()
         } else {
@@ -4028,10 +4808,19 @@ impl App {
             attributes,
             SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME,
         );
-        if key == "\\linux" {
-            info.iIcon = self.distribution_icon();
-        }
         let mut type_name = from_wide(&info.szTypeName);
+        match key.as_str() {
+            "\\linux" => info.iIcon = self.distribution_icon(),
+            "\\share" => {
+                info.iIcon = stock_icon(SIID_SERVERSHARE).unwrap_or(self.folder_icon);
+                "Share".clone_into(&mut type_name);
+            }
+            "\\printer" => {
+                info.iIcon = stock_icon(SIID_PRINTERNET).unwrap_or(info.iIcon);
+                "Printer".clone_into(&mut type_name);
+            }
+            _ => {}
+        }
         if type_name.is_empty() {
             type_name = if key.is_empty() {
                 "File".into()
@@ -4047,7 +4836,7 @@ impl App {
             system_icon: info.iIcon,
             type_name,
             own_icons,
-            extension: if entry.is_dir || key.is_empty() {
+            extension: if entry.is_dir || key.is_empty() || key.starts_with('\\') {
                 ExtensionShown::Always
             } else {
                 extension_shown(&key)
@@ -4078,6 +4867,15 @@ impl App {
         if fs_model::is_linux_root(path) {
             return Ok(linux_entries());
         }
+        if fs_model::is_network_root(path) {
+            return Ok(match folders_only {
+                true => self.computers(),
+                false => self.neighbour_entries(),
+            });
+        }
+        if let Some([server]) = fs_model::network_path(path).as_deref() {
+            return self.server_entries(server, folders_only);
+        }
         fs_model::read_folder(
             path,
             folders_only,
@@ -4105,7 +4903,15 @@ impl App {
             self.clear_filters();
             unsafe { SetWindowTextW(self.search_box, w!("")) };
         }
-        let result = self.read_folder(&path, false);
+        let mut result = self.read_folder(&path, false);
+        if let Err(err) = &result
+            && let Some(error) = err.raw_os_error()
+            && fs_model::wants_sign_in(&path, error)
+            && let Some(names) = fs_model::network_path(&path)
+            && network::sign_in(self.main, &names).is_ok()
+        {
+            result = self.read_folder(&path, false);
+        }
         let mut error = String::new();
         let entries = match result {
             Ok(entries) => entries,
@@ -4120,8 +4926,11 @@ impl App {
         let page = match home {
             true => Page::Home,
             false if path.as_os_str().is_empty() => Page::Drives,
+            false if fs_model::is_network_root(&path) => Page::Network,
+            false if fs_model::is_server(&path) => Page::Server,
             false => Page::Folder,
         };
+        let notice = self.notice_text();
         let turned = page != self.page_kind.get();
         if turned || !same_folder {
             // While they are still the folder's.
@@ -4141,6 +4950,15 @@ impl App {
         if page == Page::Drives {
             self.read_drives();
         }
+        if page == Page::Network {
+            self.set_neighbour_details();
+        } else {
+            // It comes back the next time.
+            self.notice_closed.set(false);
+        }
+        if self.notice_text() != notice {
+            self.layout();
+        }
         self.show_entries(entries, same_folder);
         *self.address_error.borrow_mut() = error;
         self.set_crumbs();
@@ -4149,6 +4967,9 @@ impl App {
         if home && !self.opening.get() {
             // What is shown now may be out of date.
             self.read_quick_links();
+        }
+        if page == Page::Network && !self.is_looking() {
+            self.look_for_neighbours();
         }
     }
 
@@ -4274,12 +5095,14 @@ impl App {
     }
 
     /// Adds the folders of an item, those after it and those in them, if their branches have been
-    /// read. This PC isn't a folder, and asking about Linux could start it.
+    /// read. This PC isn't a folder, asking about Linux could start it, and other computers may take
+    /// long to answer.
     fn add_read_branches(&self, mut item: HTREEITEM, folders: &mut Vec<PathBuf>) {
         while item != 0 {
             let child = tree_next(self.tree, TVGN_CHILD, item);
             // One that is open without anything in it has lost its last folder.
-            if item != self.linux() && (child != 0 || tree_is_open(self.tree, item)) {
+            let is_elsewhere = item == self.linux() || item == self.network();
+            if !is_elsewhere && (child != 0 || tree_is_open(self.tree, item)) {
                 let path = self.item_path(item);
                 if !path.as_os_str().is_empty() {
                     folders.push(path);
@@ -4359,7 +5182,7 @@ impl App {
     /// can while Explorer shows the folder.)
     fn watch_folder(&self, folder: &Path) {
         self.stop_watching();
-        if fs_model::is_home(folder) || fs_model::is_linux_root(folder) {
+        if fs_model::is_home(folder) || fs_model::holds_only_roots(folder) {
             return;
         }
         let this_pc = folder.as_os_str().is_empty();
@@ -4442,7 +5265,7 @@ impl App {
     /// holding it): update in a moment. More changes before then don't put it off, so a
     /// long copy shows its progress.
     fn folder_event(&self, contents: bool) {
-        if self.showing_this_pc() {
+        if self.showing_this_pc() || fs_model::holds_only_roots(&self.current.borrow()) {
             // It isn't a folder that can be read again (see `read_drives`). This was about the
             // one shown before.
             return;
@@ -4670,8 +5493,9 @@ impl App {
     /// Shows a new reading of the folder being shown, keeping the selected items, the
     /// focused one and the scroll position. Does nothing if nothing changed.
     fn replace_entries(&self, entries: Vec<Entry>) {
-        // Which groups the drives are in depends on more than their entries.
-        if *self.entries.borrow() == entries && !self.showing_drives() {
+        // Which groups the drives and what is in Network are in depends on more than their entries.
+        let more = matches!(self.page_kind.get(), Page::Drives | Page::Network);
+        if *self.entries.borrow() == entries && !more {
             return;
         }
         let next = |from: isize, flags: u32| {
@@ -4784,7 +5608,9 @@ impl App {
             .filter(|e| e.is_dir)
             .map(|e| (e.name.as_str(), e))
             .collect();
-        tree_set_has_children(self.tree, item, !missing.is_empty());
+        // As in Explorer, Network can always be opened, to look for some.
+        let has_branch = !missing.is_empty() || fs_model::is_network_root(folder);
+        tree_set_has_children(self.tree, item, has_branch);
         let mut child = tree_next(self.tree, TVGN_CHILD, item);
         if child == 0 && !tree_is_open(self.tree, item) {
             // Not opened yet: `fill_branch` reads it when it is. (One that is open without
@@ -5256,7 +6082,7 @@ impl App {
         match tree_item(self.tree, item).1 {
             HOME_LINK => Some(Target::Home),
             LINE_LINK | TREE_LINE => None,
-            THIS_PC_ROOT | LINUX_ROOT => Some(Target::Tree(item)),
+            THIS_PC_ROOT | NETWORK_ROOT | LINUX_ROOT => Some(Target::Tree(item)),
             param if param <= CLOUD_LINK => Some(Target::Cloud((CLOUD_LINK - param) as usize)),
             index => Some(Target::Quick(index as usize)),
         }
@@ -5353,6 +6179,16 @@ impl App {
 
     /// What the menu for a target can do with Quick access or, for files, with the favourites.
     fn pin_choice(&self, target: Target) -> Option<(Pins, PinChoice)> {
+        if let Target::Item(_) = target
+            && self.showing_network()
+            && !self
+                .selected_list_items()
+                .iter()
+                .all(|&(_, is_folder)| is_folder)
+        {
+            // Not a device or a printer.
+            return None;
+        }
         if let Target::Item(_) = target
             && self.has_favourites
             && !self.archived_selected()
@@ -5481,6 +6317,9 @@ impl App {
         self.show_entries(Vec::new(), false);
         let look = self.looks[page as usize].get();
         let old = self.page_kind.replace(page);
+        if page != Page::Network {
+            self.device_menu.take();
+        }
         self.looks[old as usize].set(Look {
             view: self.view.replace(look.view),
             sort: self.sort.replace(look.sort),
@@ -6286,8 +7125,8 @@ impl App {
         }
         // Removing the selected folder from the tree would select, and show, another one.
         self.quiet_select.set(true);
-        for root in [self.this_pc(), self.linux()] {
-            // Without Linux that is 0, whose first child would be This PC.
+        for root in [self.this_pc(), self.network(), self.linux()] {
+            // Without Linux or Network that is 0, whose first child would be This PC.
             let mut item = match root {
                 0 => 0,
                 root => tree_next(self.tree, TVGN_CHILD, root),
@@ -6363,7 +7202,7 @@ impl App {
 
     /// Saves the columns' widths if the user has changed them.
     fn save_column_widths(&self) {
-        if self.view.get() != View::Details || self.at_home() {
+        if self.view.get() != View::Details || self.has_fixed_columns() {
             return;
         }
         let mut options = self.options.get();
@@ -6389,7 +7228,7 @@ impl App {
 
     /// A column heading was dragged: takes over the order the list now shows, and saves it.
     fn columns_dragged(&self) {
-        if self.at_home() {
+        if self.has_fixed_columns() {
             set_column_order(self.list, self.columns());
             return;
         }
@@ -6485,7 +7324,7 @@ impl App {
         const CHOOSE: usize = 99;
         const FIT: usize = 100;
         const FIT_ALL: usize = 101;
-        if self.at_home() {
+        if self.has_fixed_columns() {
             return;
         }
         let columns = self.columns();
@@ -6566,10 +7405,12 @@ impl App {
         } else {
             display_name(&current)
         };
+        let at_network = fs_model::is_network_root(&current);
         let title = match &*self.search.borrow() {
             Some(Search { query, .. }) => format!("{} - Search Results in {name}", query.text),
             None if self.options.get().explorer.full_path
                 && !home
+                && !at_network
                 && !current.as_os_str().is_empty() =>
             {
                 current.display().to_string()
@@ -6579,7 +7420,10 @@ impl App {
         let title = format!("{title} - RS File Explorer");
         unsafe { SetWindowTextW(self.main, wide(&title).as_ptr()) };
         // The search box says what it would search, until something is typed.
-        let hint = wide(&format!("Search {}", if home { "This PC" } else { &name }));
+        let hint = wide(&format!(
+            "Search {}",
+            if home || at_network { "This PC" } else { &name }
+        ));
         send(self.search_box, EM_SETCUEBANNER, 0, hint.as_ptr() as isize);
     }
 
@@ -6605,7 +7449,7 @@ impl App {
                     else {
                         break;
                     };
-                    size = if entry.is_dir {
+                    size = if entry.is_dir || self.showing_network() {
                         None
                     } else {
                         size.map(|s| s + entry.size)
@@ -6633,6 +7477,9 @@ impl App {
         let state = match &*self.search.borrow() {
             Some(search) if search.running.is_some() => "Searching\u{2026} ",
             Some(search) if search.cut_short => "First ",
+            None if self.page_kind.get() == Page::Network && self.is_looking() => {
+                "Searching\u{2026} "
+            }
             _ => "",
         };
         let total = format!("{PAD}{state}{total}");
@@ -6778,10 +7625,7 @@ impl App {
             } else {
                 ""
             };
-            let title = match column {
-                Column::Folder if home => "File location",
-                _ => column.title(),
-            };
+            let title = self.title_of(column);
             let mut text = wide(&format!("{title}{tick}"));
             item.mask |= HDI_TEXT;
             item.pszText = text.as_mut_ptr();
@@ -7034,12 +7878,12 @@ impl App {
             self.pictures.clear();
             self.show_view();
         });
-        if self.showing_drives() {
-            options::save_drive_view(view);
-        } else if self.look.get().is_some() {
-            self.look_changed();
-        } else {
-            options::save_view(view);
+        match self.page_kind.get() {
+            Page::Drives => options::save_drive_view(view),
+            // Only for this window.
+            Page::Network | Page::Server => {}
+            _ if self.look.get().is_some() => self.look_changed(),
+            _ => options::save_view(view),
         }
     }
 
@@ -7468,7 +8312,8 @@ impl App {
             let kinds = self.kinds.borrow();
             kinds[entry.kind as usize].type_name.clone()
         };
-        let size = (!entry.is_dir).then(|| fs_model::format_size(entry.size));
+        let size =
+            (!entry.is_dir && !self.showing_network()).then(|| fs_model::format_size(entry.size));
         let drives = self.drives.borrow();
         let drive = Drive::of(entry, &drives).filter(|_| self.showing_drives());
         let space = drive.and_then(|drive| drive.space);
@@ -7508,7 +8353,7 @@ impl App {
                 lines.push(String::new());
             } else if self.searching() {
                 lines.push(entry.folder().to_owned());
-            } else if !entry.is_dir {
+            } else if !entry.is_dir && !self.showing_network() {
                 lines.push(format!("Type: {type_name}"));
             }
             let mut end = Vec::new();
@@ -7530,7 +8375,8 @@ impl App {
             }
         } else if let Some(space) = space {
             lines.extend([String::new(), space.text()]);
-        } else {
+        } else if !self.showing_network() {
+            // In Explorer, what is in Network only has its name.
             lines.push(type_name);
             lines.extend(size);
         }
@@ -7750,7 +8596,7 @@ impl App {
         let folder = self.current.borrow();
         let faded = self.is_faded(entry);
         // Asking for a Linux distribution's would start it.
-        if !fs_model::is_linux_root(&folder)
+        if !fs_model::holds_only_roots(&folder)
             && self.pictures.draw(dc, &square, entry, &folder, faded)
         {
             return;
@@ -7896,6 +8742,11 @@ impl App {
         } else if is_dir {
             let path = self.current.borrow().join(&name);
             self.go_to(&path);
+        } else if fs_model::device_path(&name).is_some() {
+            match self.web_page(&name) {
+                Some(page) => self.open_place(wide(&page).as_ptr()),
+                None => self.run_on_device(Target::Item(index), None, ""),
+            }
         } else {
             let path = self.current.borrow().join(&name);
             self.open_file(&path);
@@ -7960,19 +8811,74 @@ impl App {
         }
     }
 
-    /// Properties of an item inside a ZIP file or the like, which only the shell knows.
-    fn show_archived_properties(&self, path: &Path) {
-        let path = wide_path(path);
+    /// What `id_list_of` finds something by the soonest: for a device in Network its item ID list, and
+    /// otherwise its path.
+    fn with_id_list(&self, path: &Path) -> PathBuf {
+        let neighbours = self.neighbours.borrow();
+        let is_it = |found: &&Neighbour| {
+            fs_model::device_path(&found.path).is_some_and(|device| Path::new(device) == path)
+        };
+        match neighbours.iter().find(is_it) {
+            Some(found) => PathBuf::from(format!("{}{}", fs_model::ID_LIST, found.id_list)),
+            None => path.to_owned(),
+        }
+    }
+
+    /// The address of the web page of a device in Network, by the name of its entry.
+    fn web_page(&self, name: &str) -> Option<String> {
+        let neighbours = self.neighbours.borrow();
+        let device = neighbours.iter().find(|found| found.path == name)?;
+        device.web_page().map(str::to_owned)
+    }
+
+    /// Has Windows do one of the things that a device in Network has, or the usual one if `verb` is
+    /// empty. A process of its own does it, as Windows can take many seconds to ask the device what
+    /// there is. `prepared` is that process if it has been started.
+    fn run_on_device(&self, target: Target, prepared: Option<Prepared>, verb: &str) {
+        let prepared = prepared.or_else(|| self.prepare_more_options(target, false, false));
+        if let Some(prepared) = prepared {
+            prepared.run(verb);
+            self.set_waiting(true);
+        }
+    }
+
+    /// Shows that something is about to open, with the mouse, until another program's window is in
+    /// front or it has taken too long. Windows can ask a device for ten seconds before it shows its
+    /// properties.
+    fn set_waiting(&self, waiting: bool) {
+        if waiting == self.waiting.replace(waiting) {
+            return;
+        }
         unsafe {
-            let mut pidl = null_mut();
-            if SHParseDisplayName(path.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) < 0 {
+            if waiting {
+                SetTimer(self.main, TIMER_WAITING, LONGEST_WAITING, None);
+            } else {
+                KillTimer(self.main, TIMER_WAITING);
+            }
+            if waiting {
+                SetCursor(LoadCursorW(null_mut(), IDC_APPSTARTING));
+            }
+            // Has Windows ask what the mouse is to look like, as it does when it moves.
+            let mut mouse = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut mouse) != 0 {
+                SetCursorPos(mouse.x, mouse.y);
+            }
+        }
+    }
+
+    /// Does one of the things that an item has, or the usual one if `verb` is null, if only the
+    /// shell knows the item: one inside a ZIP file or the like.
+    fn run_shell_item(&self, path: &Path, verb: PCWSTR) {
+        unsafe {
+            let pidl = id_list_of(path);
+            if pidl.is_null() {
                 return;
             }
             let mut run: SHELLEXECUTEINFOW = std::mem::zeroed();
             run.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
             run.fMask = SEE_MASK_INVOKEIDLIST;
             run.hwnd = self.main;
-            run.lpVerb = w!("properties");
+            run.lpVerb = verb;
             run.lpIDList = pidl.cast();
             run.nShow = SW_SHOWNORMAL;
             ShellExecuteExW(&mut run);
@@ -8001,24 +8907,28 @@ impl App {
 
     // ---- Right-click menu and Properties ----
 
-    /// The path of a target. "This PC" has none, and Linux none that files can be in.
+    /// The path of a target. "This PC" has none, and Linux and Network none that files can be in.
     fn target_path(&self, target: Target) -> Option<PathBuf> {
         let path = match target {
             Target::Tree(item) => self.item_path(item),
             Target::Item(index) => {
                 let name = self.entries.borrow().get(index as usize)?.name.clone();
-                self.current.borrow().join(name)
+                match fs_model::device_path(&name) {
+                    Some(device) => PathBuf::from(device),
+                    None => self.current.borrow().join(name),
+                }
             }
             Target::Quick(index) => self.quick_links.borrow().get(index)?.path.clone(),
             Target::Cloud(index) => self.clouds.borrow().get(index)?.path.clone(),
             Target::CurrentFolder => self.current.borrow().clone(),
             Target::Home => return None,
         };
-        // "This PC", Linux and Home have none.
-        let holds_files = !path.as_os_str().is_empty()
+        // "This PC", Linux, Network and Home have none.
+        let is_place = !path.as_os_str().is_empty()
             && !fs_model::is_linux_root(&path)
+            && !fs_model::is_network_root(&path)
             && !fs_model::is_home(&path);
-        holds_files.then_some(path)
+        is_place.then_some(path)
     }
 
     /// The item the keyboard is on in the focused pane, for the menu key and Alt+Enter.
@@ -8148,6 +9058,61 @@ impl App {
         }
     }
 
+    /// Whether a target is Network itself.
+    fn is_network(&self, target: Target) -> bool {
+        match target {
+            Target::Tree(item) => item != 0 && item == self.network(),
+            Target::CurrentFolder => fs_model::is_network_root(&self.current.borrow()),
+            _ => false,
+        }
+    }
+
+    /// Whether a target is a computer in Network.
+    fn is_server(&self, target: Target) -> bool {
+        let path = self.target_path(target);
+        path.is_some_and(|path| fs_model::is_server(&path))
+    }
+
+    /// The path of the one folder shared by another computer that a target is, if it is one.
+    fn share_of(&self, target: Target) -> Option<String> {
+        if let Target::Item(_) = target
+            && send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 1
+        {
+            return None;
+        }
+        let path = self.folder_of(target)?;
+        let is_share = fs_model::is_share(&path);
+        is_share.then(|| path.to_string_lossy().into_owned())
+    }
+
+    /// Whether a target is the selected items and there is a device in Network or a shared printer
+    /// among them, not only computers and folders.
+    fn only_shell_knows(&self, target: Target) -> bool {
+        matches!(target, Target::Item(_))
+            && self.showing_network()
+            && !self
+                .selected_list_items()
+                .iter()
+                .all(|&(_, is_folder)| is_folder)
+    }
+
+    /// Whether an item has no menu but Windows' own, without Show more options, as in Explorer: what
+    /// is on the page of Network, computers too, and shared printers. In the navigation pane computers
+    /// have the app's.
+    fn has_only_shell_menu(&self, target: Target) -> bool {
+        self.only_shell_knows(target)
+            || matches!(target, Target::Item(_)) && self.page_kind.get() == Page::Network
+    }
+
+    /// Whether the selected items are all folders that the computer being shown shares.
+    fn shares_selected(&self) -> bool {
+        if self.page_kind.get() != Page::Server {
+            return false;
+        }
+        let items = self.selected_list_items();
+        !items.is_empty() && items.iter().all(|&(_, is_folder)| is_folder)
+    }
+
     /// "Open in new window": starts another copy of the app showing the folder or drive, "This
     /// PC", Linux or Home.
     fn open_in_new_window(&self, target: Target) {
@@ -8155,6 +9120,7 @@ impl App {
             Some(folder) => fs_model::command_line_arg(&folder.to_string_lossy()),
             None if self.is_this_pc(target) => fs_model::THIS_PC.to_owned(),
             None if self.is_linux(target) => fs_model::command_line_arg(linux::root()),
+            None if self.is_network(target) => fs_model::NETWORK.to_owned(),
             None if matches!(target, Target::Home) => fs_model::HOME.to_owned(),
             None => return,
         };
@@ -8232,7 +9198,13 @@ impl App {
             Target::Tree(item) => {
                 // Neither a root nor right under one, except under a cloud.
                 let parent = tree_next(self.tree, TVGN_PARENT, item);
+                // What a computer shares isn't its to delete either.
+                let is_shared = || {
+                    let names = fs_model::network_path(&self.item_path(item));
+                    names.is_some_and(|names| names.len() <= 2)
+                };
                 parent != 0
+                    && !is_shared()
                     && (!self.is_under_line(item) || tree_next(self.tree, TVGN_PARENT, parent) != 0)
             }
             // Not while the files on the Home page are closed, and can't be seen.
@@ -8246,9 +9218,16 @@ impl App {
         }
     }
 
-    /// Whether a target can be copied: also OneDrive and the Quick access links.
+    /// Whether a target can be copied: also OneDrive, the Quick access links and what other
+    /// computers share.
     fn can_copy(&self, target: Target) -> bool {
-        self.can_rename(target) || matches!(target, Target::Quick(_) | Target::Cloud(_))
+        self.can_rename(target)
+            || match target {
+                Target::Quick(_) | Target::Cloud(_) => !self.is_server(target),
+                Target::Tree(_) => self.share_of(target).is_some(),
+                Target::Item(_) => self.shares_selected(),
+                _ => false,
+            }
     }
 
     /// Whether a target can be renamed: what can be deleted, and drives.
@@ -8263,7 +9242,10 @@ impl App {
 
     /// Whether Windows can share a target: only files, as in Explorer.
     fn can_share(&self, target: Target) -> bool {
-        if !matches!(target, Target::Item(_)) || self.archived_selected() {
+        if !matches!(target, Target::Item(_))
+            || self.archived_selected()
+            || self.only_shell_knows(target)
+        {
             return false;
         }
         let items = self.selected_list_items();
@@ -8294,7 +9276,11 @@ impl App {
                 break;
             }
             if let Some(entry) = entries.get(index as usize) {
-                items.push((current.join(&entry.name), entry.is_dir));
+                let path = match fs_model::device_path(&entry.name) {
+                    Some(device) => PathBuf::from(device),
+                    None => current.join(&entry.name),
+                };
+                items.push((path, entry.is_dir));
             }
         }
         items
@@ -8793,7 +9779,7 @@ impl App {
     /// The folder a paste goes into: a drive or folder in the tree, a folder in the list,
     /// or the folder being shown.
     fn paste_destination(&self, target: Target) -> Option<PathBuf> {
-        match target {
+        let folder = match target {
             Target::Item(index) => {
                 let entries = self.entries.borrow();
                 let entry = entries.get(index as usize).filter(|e| e.is_real_folder())?;
@@ -8801,7 +9787,8 @@ impl App {
             }
             Target::CurrentFolder if self.searching() => None,
             _ => self.folder_of(target),
-        }
+        };
+        folder.filter(|folder| fs_model::holds_files(folder))
     }
 
     /// Pastes files from the clipboard (copied or cut here or in Explorer) into `folder`.
@@ -9221,13 +10208,39 @@ impl App {
             };
             return;
         }
+        if self.is_network(target) {
+            self.open_sharing_center();
+            return;
+        }
+        if self.is_server(target) {
+            // Nor has Explorer any for a computer.
+            return;
+        }
         if let Some(path) = self.target_path(target) {
+            if path.to_string_lossy().starts_with("::") {
+                self.run_on_device(target, None, "properties");
+                return;
+            }
             if matches!(target, Target::Item(index) if self.is_in_archive(index)) {
-                self.show_archived_properties(&path);
+                self.run_shell_item(&path, w!("properties"));
                 return;
             }
             let path = wide_path(&path);
             unsafe { SHObjectProperties(self.main, SHOP_FILEPATH as u32, path.as_ptr(), null()) };
+        }
+    }
+
+    /// How the right-click menu looks.
+    fn menu_style(&self) -> menu_row::Style {
+        let fonts = self.fonts.get();
+        menu_row::Style {
+            scale: self.scale.get(),
+            icon_font: fonts.icon,
+            icon_size: self.icon_size(),
+            item_height: self.menu_picture_height(),
+            icon_color: MenuIcons::colors().0,
+            text_font: fonts.text,
+            text_height: fonts.text_h,
         }
     }
 
@@ -9265,7 +10278,11 @@ impl App {
         };
         let is_home = matches!(target, Target::Home);
         let is_linux = self.is_linux(target);
-        let is_root = is_home || is_linux || self.is_this_pc(target);
+        let is_network = self.is_network(target);
+        let is_this_pc = self.is_this_pc(target);
+        let is_root = is_home || is_linux || is_network || is_this_pc;
+        let is_server = self.is_server(target);
+        let share = self.share_of(target);
         if self.target_path(target).is_none() && !is_root {
             return;
         }
@@ -9289,6 +10306,16 @@ impl App {
             unsafe { ClientToScreen(control, &mut pt) };
         }
 
+        // As in Explorer, Shift with a right-click goes straight to all the options, but
+        // Shift+F10 opens this menu, as the menu key does.
+        let shift_clicked = !from_keyboard && unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+        if matches!(target, Target::CurrentFolder)
+            && matches!(self.page_kind.get(), Page::Network | Page::Server)
+        {
+            self.network_page_menu(pt, shift_clicked, from_keyboard);
+            return;
+        }
+
         // In the tree, show which item the menu is for without moving the selection.
         if tree_row != 0 {
             let highlight = TVGN_DROPHILITE as usize;
@@ -9301,12 +10328,15 @@ impl App {
         };
         let pane_folder = self.pane_folder(target, control);
         *self.new_in.borrow_mut() = pane_folder.clone();
-        // As in Explorer, Shift with a right-click goes straight to all the options, but
-        // Shift+F10 opens this menu, as the menu key does.
-        let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
-        if shift && !from_keyboard && !is_home && !is_linux {
+        if shift_clicked && !is_home && !is_linux {
             self.show_more_options(target, pane_folder.is_some(), pt, None);
             end_highlight();
+            return;
+        }
+        if self.has_only_shell_menu(target) {
+            let prepared = self.prepare_more_options(target, false, false);
+            self.show_more_options(target, false, pt, prepared);
+            self.get_device_menu_ready();
             return;
         }
         let extensions = self.extensions_for(target);
@@ -9400,9 +10430,20 @@ impl App {
                     let text = w!("Op&en in new window");
                     menu_icons.append(menu, MENU_NEW_WINDOW, text, glyph(w!("\u{E8A7}")), true);
                 }
+                if share.is_some() || is_network || is_this_pc {
+                    let text = w!("&Map network drive...");
+                    let picture = glyph(w!("\u{E8CE}"));
+                    menu_icons.append(menu, MENU_MAP_DRIVE, text, picture, true);
+                }
+                if is_network || is_this_pc {
+                    let text = w!("Dis&connect network drive...");
+                    let picture = glyph(w!("\u{E8CD}"));
+                    menu_icons.append(menu, MENU_DISCONNECT_DRIVE, text, picture, true);
+                }
                 for (command, found) in (MENU_DRIVE..).zip(&drive_commands) {
                     let picture = match found.verb.as_str() {
                         "eject" => w!("\u{F847}"),
+                        "disconnectNetworkDrive" => w!("\u{E8CD}"),
                         "format" => w!("\u{EDA2}"), // a drive
                         _ => w!("\u{E72E}"),        // BitLocker's: a lock
                     };
@@ -9413,7 +10454,8 @@ impl App {
                     let (text, picture) = pin_text(choice);
                     menu_icons.append(menu, MENU_PIN, text, glyph(picture), true);
                 }
-                if self.can_copy(target) && drive.is_none() {
+                let in_server = self.showing_network() && matches!(target, Target::Item(_));
+                if self.can_copy(target) && drive.is_none() && share.is_none() && !in_server {
                     let picture = glyph(w!("\u{F012}"));
                     if classic_menu::has_other_archives() {
                         let kinds = CreatePopupMenu();
@@ -9468,7 +10510,7 @@ impl App {
             if !on_background {
                 add_new(&mut menu_icons);
             }
-            if !is_home {
+            if !is_home && !is_server {
                 let text = w!("P&roperties\tAlt+Enter");
                 let picture = glyph(w!("\u{E90F}"));
                 menu_icons.append(menu, MENU_PROPERTIES, text, picture, !is_linux);
@@ -9493,7 +10535,7 @@ impl App {
             }
             new_group();
             let mut add_terminal = || {
-                if is_folder {
+                if is_folder && !is_server {
                     let text = w!("Open in &Terminal");
                     menu_icons.append(menu, MENU_TERMINAL, text, glyph(w!("\u{E756}")), true);
                     if let Some(pixels) = &terminal_icon {
@@ -9503,7 +10545,7 @@ impl App {
                 }
             };
             match &extensions {
-                Some(extensions) if !is_home && !is_linux => {
+                Some(extensions) if !is_root || is_this_pc => {
                     extensions.add_to(menu, "Terminal", &mut add_terminal);
                 }
                 _ => add_terminal(),
@@ -9518,16 +10560,7 @@ impl App {
                 // No group came after it.
                 DeleteMenu(menu, last as u32, MF_BYPOSITION);
             }
-            let fonts = self.fonts.get();
-            let style = menu_row::Style {
-                scale: self.scale.get(),
-                icon_font: fonts.icon,
-                icon_size: self.icon_size(),
-                item_height: self.menu_picture_height(),
-                icon_color: MenuIcons::colors().0,
-                text_font: fonts.text,
-                text_height: fonts.text_h,
-            };
+            let style = self.menu_style();
             let buttons = self.menu_buttons(target);
             if !is_home && !is_linux && more_options.is_none() {
                 more_options = self.prepare_more_options(target, pane_folder.is_some(), false);
@@ -9590,6 +10623,8 @@ impl App {
             }
             (MENU_ALWAYS_KEEP, _) => self.keep_on_device(cloud_items, Keep::Always),
             (MENU_FREE_UP, _) => self.keep_on_device(cloud_items, Keep::Online),
+            (MENU_MAP_DRIVE, _) => network::map_drive(self.main, share.as_deref()),
+            (MENU_DISCONNECT_DRIVE, _) => network::disconnect_drive(self.main),
             (MENU_NEW_WINDOW, _) => self.open_in_new_window(target),
             (MENU_TERMINAL, _) => self.open_in_terminal(target),
             (MENU_PROPERTIES, _) => self.show_properties(target),
@@ -9687,6 +10722,9 @@ impl App {
         match target {
             // They couldn't do anything with what is in a ZIP file.
             Target::Item(_) if self.archived_selected() => return None,
+            // Nor with a computer, a device or a printer.
+            Target::Item(_) if self.showing_network() && !self.shares_selected() => return None,
+            _ if self.is_server(target) => return None,
             Target::Item(_) => {
                 for (path, is_folder) in self.selected_list_items() {
                     let kind = kind(&path, is_folder);
@@ -9729,7 +10767,13 @@ impl App {
         let focus = unsafe { GetFocus() };
         self.classic_menu_open.set(true);
         let (message, made) = (WM_CLASSIC_MENU, WM_CLASSIC_MADE);
-        let command = classic_menu::track(self.main, message, made, prepared, place);
+        let done = classic_menu::track(self.main, message, made, prepared, place);
+        if self.page_kind.get() == Page::Network && done.ready.is_some() {
+            *self.device_menu.borrow_mut() = done.ready;
+        }
+        if done.is_running && self.only_shell_knows(target) {
+            self.set_waiting(true);
+        }
         self.classic_menu_open.set(false);
         unsafe {
             // Being activated again put it on the tree. If a program's window is in front, that
@@ -9740,7 +10784,7 @@ impl App {
                 SendMessageW(self.main, WM_NCACTIVATE, 0, 0);
             }
         }
-        match command {
+        match done.command {
             Some(ShellCommand::Open) if self.branch_command(target).is_some() => {
                 self.toggle_branch(target)
             }
@@ -9775,14 +10819,19 @@ impl App {
     ) -> Option<Prepared> {
         // The empty space of This PC has the menu of This PC itself, as it does here.
         let is_this_pc = self.is_this_pc(target);
+        let is_network = self.is_network(target);
         let paths = match target {
             _ if is_this_pc => vec![PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")],
-            _ => self.menu_paths(target),
+            _ if is_network => vec![PathBuf::from(network::SHELL_FOLDER)],
+            _ => {
+                let paths = self.menu_paths(target);
+                paths.iter().map(|path| self.with_id_list(path)).collect()
+            }
         };
         if paths.is_empty() {
             return None;
         }
-        let background = matches!(target, Target::CurrentFolder) && !is_this_pc;
+        let background = matches!(target, Target::CurrentFolder) && !is_this_pc && !is_network;
         let instead_of_open = self.branch_command(target);
         let packaged = (self.extended_items(target))
             .map_or(Vec::new(), |(_, kinds)| Extensions::classes(&kinds));
@@ -9793,6 +10842,8 @@ impl App {
             packaged,
             in_pane,
             instead_of_open,
+            unpins: self.is_server(target)
+                && matches!(self.pin_choice(target), Some((_, PinChoice::Unpin(_)))),
             app_can: ShellCommands {
                 // Windows' own Open for what is in a ZIP file only works in Explorer.
                 open: instead_of_open.is_some()
@@ -9804,12 +10855,20 @@ impl App {
                 copy: self.can_copy(target),
                 paste: self.paste_destination(target).is_some(),
                 paste_shortcut: self.paste_destination(target).is_some() && self.has_copied_files(),
-                link: !background && !is_this_pc && !self.archived_selected(),
+                // From its path the shell takes long to find a device again, but this menu has it.
+                link: !background
+                    && !is_this_pc
+                    && !is_network
+                    && !self.archived_selected()
+                    && !self.only_shell_knows(target),
                 share: self.can_share(target),
             },
             paths,
         };
-        classic_menu::prepare(self.main, &request)
+        let ready = (self.has_only_shell_menu(target))
+            .then(|| self.device_menu.take())
+            .flatten();
+        classic_menu::prepare(self.main, &request, ready)
     }
 
     /// The buttons at the top or bottom of the right-click menu, in Explorer's order. As there, Paste
@@ -10054,7 +11113,11 @@ impl App {
         };
         let several = send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) > 1;
         // The apps couldn't open what is in a ZIP file.
-        if several || self.folder_of(target).is_some() || self.archived_selected() {
+        if several
+            || self.folder_of(target).is_some()
+            || self.archived_selected()
+            || self.showing_network()
+        {
             return None;
         }
         OpenWith::new(self.target_path(target)?, self.px(16.0))
@@ -10065,15 +11128,27 @@ impl App {
     /// A drag started on the tree or list: drags the selected items (or the tree's folder)
     /// with the shell's own data object, so they can be dropped here or in other apps.
     fn begin_drag(&self, target: Target) {
-        let paths = self.paths_for_clipboard(target);
+        let mut paths = self.paths_for_clipboard(target);
+        let mut allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        if self.has_only_shell_menu(target) || self.is_server(target) {
+            // Computers, devices and printers.
+            paths = self.menu_paths(target);
+            paths = paths.iter().map(|path| self.with_id_list(path)).collect();
+            allowed = DROPEFFECT_LINK;
+        } else if !paths.is_empty() && paths.iter().all(|path| fs_model::is_share(path)) {
+            allowed = DROPEFFECT_COPY | DROPEFFECT_LINK;
+        }
         if paths.is_empty() {
             return;
         }
         let Some(data) = dnd::data_object_for(&paths) else {
             return;
         };
-        dnd::drag(self.main, data.0, &paths);
+        dnd::drag(self.main, data.0, &paths, allowed);
         drop(data);
+        if allowed & DROPEFFECT_MOVE == 0 {
+            return;
+        }
         // A drop on another app (Explorer, say) may move or delete the items, maybe in the
         // background: look now and again in a moment.
         *self.dragged_out.borrow_mut() = paths;
@@ -10234,6 +11309,60 @@ impl App {
         }
     }
 
+    /// Whether folders that are dropped at `point` are pinned to Quick access, as in Explorer: on
+    /// Home, or between the links. Returns what to highlight then.
+    fn pin_place(&self, pane: HWND, point: POINT) -> Option<(HWND, isize)> {
+        if pane != self.tree || !self.options.get().quick_access {
+            return None;
+        }
+        let item = self.tree_item_at(self.tree, point);
+        match self.target_of(item)? {
+            Target::Home => Some((self.tree, item)),
+            Target::Quick(_) => {
+                let mut client = point;
+                unsafe { ScreenToClient(self.tree, &mut client) };
+                let row = tree_item_rect(self.tree, item, false)?;
+                fs_model::is_between_rows(client.y - row.top, row.bottom - row.top)
+                    .then_some((null_mut(), -1))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether what is being dragged can be pinned: folders and computers, not all of them pinned
+    /// already.
+    fn can_pin_dropped(&self) -> bool {
+        let links = self.quick_links.borrow();
+        let is_pinned = |path: &PathBuf| {
+            let mut pinned = links.iter().filter(|link| link.pinned);
+            pinned.any(|link| recycle::same_path(&link.path, path))
+        };
+        let files = self.drop_files.borrow();
+        if files.iter().all(is_pinned) {
+            return false;
+        }
+        if self.drop_folders.get().is_none() {
+            // Not sooner, as this can take a moment for many items.
+            let only_folders = unsafe { dnd::has_only_folders(self.drop_data.get()) };
+            self.drop_folders.set(Some(only_folders));
+        }
+        self.drop_folders.get() == Some(true)
+    }
+
+    /// Shows where a pinned folder will be: Windows adds it after the others.
+    fn set_pin_mark(&self, show: bool) {
+        if self.pin_mark.replace(show) == show {
+            return;
+        }
+        let pinned = (self.quick_links.borrow().iter()).rposition(|link| link.pinned);
+        let last = pinned.map_or(0, |index| self.root(index as isize));
+        self.drop_image.show(false);
+        let item = if show { last } else { 0 };
+        send(self.tree, TVM_SETINSERTMARK, 1, item);
+        unsafe { UpdateWindow(self.tree) };
+        self.drop_image.show(true);
+    }
+
     /// Where the dragged files would go at `point`, and whether they'd be copied or moved.
     fn drop_plan(
         &self,
@@ -10242,6 +11371,13 @@ impl App {
         point: POINT,
         allowed: DROPEFFECT,
     ) -> (Option<PathBuf>, DropAction, (HWND, isize)) {
+        if let Some(highlight) = self.pin_place(pane, point) {
+            let can = allowed & DROPEFFECT_LINK != 0 && self.can_pin_dropped();
+            return match can {
+                true => (None, DropAction::Pin, highlight),
+                false => (None, DropAction::None, (null_mut(), -1)),
+            };
+        }
         let (folder, highlight) = self.drop_folder_at(pane, point);
         let keys = fs_model::DropKeys {
             ctrl: keys & dnd::MK_CONTROL != 0,
@@ -10296,8 +11432,11 @@ impl App {
         unsafe {
             let menu = CreatePopupMenu();
             for (id, (action, text, can)) in (1..).zip(items) {
-                let enabled = can && allowed & drop_effect(action) != 0;
-                let state = if enabled { MF_ENABLED } else { MF_GRAYED };
+                // As for a computer, which can only have a shortcut.
+                if allowed & drop_effect(action) == 0 {
+                    continue;
+                }
+                let state = if can { MF_ENABLED } else { MF_GRAYED };
                 AppendMenuW(menu, MF_STRING | state, id, text);
                 if action == usual {
                     SetMenuDefaultItem(menu, id as u32, 0);
@@ -10327,10 +11466,11 @@ impl App {
             DropAction::Copy => (dnd::DROPIMAGE_COPY, "Copy to %1"),
             DropAction::Move => (dnd::DROPIMAGE_MOVE, "Move to %1"),
             DropAction::Link => (dnd::DROPIMAGE_LINK, "Create link in %1"),
+            DropAction::Pin => (dnd::DROPIMAGE_LINK, "Pin to Quick access"),
             DropAction::None => (dnd::DROPIMAGE_NONE, ""),
         };
         if changed {
-            let insert = if action == DropAction::None {
+            let insert = if matches!(action, DropAction::None | DropAction::Pin) {
                 String::new()
             } else {
                 display_name(&key.1)
@@ -10357,7 +11497,8 @@ impl App {
                 point,
                 allowed,
             } => {
-                *self.drop_files.borrow_mut() = unsafe { dnd::dropped_files(data) };
+                *self.drop_files.borrow_mut() = unsafe { dnd::dropped_items(data) };
+                self.drop_folders.set(None);
                 self.drop_hover.set((0, None));
                 self.drop_data.set(data);
                 self.drop_right.set(keys & dnd::MK_RBUTTON != 0);
@@ -10367,6 +11508,7 @@ impl App {
                 let effect = drop_effect(action);
                 self.set_drop_text(action, folder.as_deref());
                 self.drop_image.enter(pane, data, point, effect);
+                self.set_pin_mark(action == DropAction::Pin);
                 // Only once the helper has the picture: highlighting hides and re-shows the
                 // picture (IDropTargetHelper::Show), and doing that before DragEnter left it
                 // without its text when a drag came back into the window over a folder.
@@ -10381,6 +11523,7 @@ impl App {
                 let (folder, action, highlight) = self.drop_plan(pane, keys, point, allowed);
                 self.set_drop_text(action, folder.as_deref());
                 self.set_drop_highlight(highlight);
+                self.set_pin_mark(action == DropAction::Pin);
                 self.drag_assist(pane, point, self.drop_folder_at(pane, point).1);
                 let effect = drop_effect(action);
                 self.drop_image.over(point, effect);
@@ -10388,6 +11531,7 @@ impl App {
             }
             DropEvent::Leave => {
                 self.set_drop_highlight((null_mut(), -1));
+                self.set_pin_mark(false);
                 self.clear_drop_text();
                 self.drop_image.leave();
                 self.drop_files.borrow_mut().clear();
@@ -10401,6 +11545,7 @@ impl App {
             } => {
                 let (folder, mut action, _) = self.drop_plan(pane, keys, point, allowed);
                 self.set_drop_highlight((null_mut(), -1));
+                self.set_pin_mark(false);
                 self.clear_drop_text();
                 self.drop_image.drop(data, point, drop_effect(action));
                 if self.drop_right.replace(false)
@@ -10424,6 +11569,10 @@ impl App {
                     }
                     (Some(folder), DropAction::Link) => {
                         self.create_shortcuts(&files, Some(&folder));
+                        DROPEFFECT_LINK
+                    }
+                    (_, DropAction::Pin) => {
+                        self.change_pins((Pins::Folders, PinChoice::Pin(files)));
                         DROPEFFECT_LINK
                     }
                     _ => DROPEFFECT_NONE,
@@ -10558,6 +11707,7 @@ impl App {
                             "Files you open will be listed here."
                         }
                     }
+                    None if self.showing_network() && !self.is_looking() => "This folder is empty.",
                     _ => return Some(0),
                 };
                 nm.dwFlags = EMF_CENTERED;
@@ -10682,6 +11832,15 @@ impl App {
                     }
                     _ => CDRF_DODEFAULT,
                 } as isize)
+            }
+            (ID_NOTICE | ID_NOTICE_CLOSE, NM_CUSTOMDRAW) => {
+                let draw = unsafe { &*(hdr as *const NMCUSTOMDRAW) };
+                if draw.dwDrawStage != CDDS_PREPAINT {
+                    // It isn't drawn at all if this is skipped before that.
+                    return Some(CDRF_DODEFAULT as isize);
+                }
+                self.paint_notice(draw);
+                Some(CDRF_SKIPDEFAULT as isize)
             }
             (_, TBN_DROPDOWN) => {
                 match unsafe { (*(hdr as *const NMTOOLBARW)).iItem } {
@@ -10956,6 +12115,16 @@ impl App {
                 // Several answer at about the same time.
                 unsafe { SetTimer(hwnd, TIMER_DRIVES_READ, 30, None) };
             }
+            WM_NETWORK_READ => unsafe {
+                // Several are found at about the same time.
+                SetTimer(hwnd, TIMER_NETWORK, 30, None);
+            },
+            WM_SHARING_CHANGED if wparam != 0 => {
+                self.sharing_error.set(wparam as u32);
+                unsafe { SetTimer(hwnd, TIMER_SHARING, 1, None) };
+            }
+            WM_TIMER if wparam == TIMER_LOOK_NETWORK => self.look_again_for_neighbours(),
+            WM_SHARING_CHANGED => self.look_for_neighbours(),
             WM_KEEP_FAILED => unsafe {
                 SetTimer(hwnd, TIMER_KEEP_FAILED, 50, None);
             },
@@ -10971,11 +12140,24 @@ impl App {
             WM_TIMER if wparam == TIMER_CLOUD_CHANGED => self.check_shown_folder(),
             // Back from another app, which may have saved a file. That doesn't change its folder,
             // so `check_shown_folder` can't tell.
+            // Windows gives the focus to the window itself when it is used again, and `WM_SETFOCUS` gives
+            // it back to the pane that had it.
+            WM_ACTIVATE => {
+                if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                    let focus = unsafe { GetFocus() };
+                    if [self.list, self.tiles, self.tree].contains(&focus) {
+                        self.was_focused.set(focus);
+                    }
+                }
+                return None;
+            }
             WM_ACTIVATEAPP if wparam != 0 => {
                 self.check_folders();
                 if self.showing_drives() {
                     self.read_drives();
                 }
+                // Network discovery may have been turned on or off.
+                self.look_again_for_neighbours();
                 if self.in_cloud.get() {
                     self.folder_event(true);
                 }
@@ -11039,7 +12221,9 @@ impl App {
             }
             WM_PAINT => self.paint(hwnd),
             WM_SETFOCUS => {
+                let was = self.was_focused.replace(null_mut());
                 let pane = match self.options.get().navigation_pane {
+                    _ if unsafe { IsWindowVisible(was) } != 0 => was,
                     true => self.tree,
                     false => self.list,
                 };
@@ -11052,6 +12236,11 @@ impl App {
                     self.end_address_edit();
                 }
                 return None;
+            }
+            WM_COMMAND if lparam as HWND == self.notice => self.notice_menu(),
+            WM_COMMAND if lparam as HWND == self.notice_close => {
+                self.notice_closed.set(true);
+                self.layout();
             }
             // The cross is there only when there is something to clear.
             WM_COMMAND
@@ -11074,6 +12263,16 @@ impl App {
             WM_CONTEXTMENU => {
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 self.context_menu(wparam as HWND, x, y);
+            }
+            WM_TIMER if wparam == TIMER_WAITING => self.set_waiting(false),
+            WM_ACTIVATEAPP => {
+                self.set_waiting(false);
+                return None;
+            }
+            // Also for the windows in this one, which ask it first.
+            WM_SETCURSOR if self.waiting.get() && (lparam & 0xFFFF) as u32 == HTCLIENT => {
+                unsafe { SetCursor(LoadCursorW(null_mut(), IDC_APPSTARTING)) };
+                return Some(1);
             }
             WM_SETCURSOR if wparam as HWND == hwnd && (lparam & 0xFFFF) as u32 == HTCLIENT => {
                 let mut pt = POINT { x: 0, y: 0 };
@@ -11622,13 +12821,15 @@ fn build_crumbs(path: &Path) -> Vec<Crumb> {
         }
         return crumbs;
     }
-    let mut so_far = PathBuf::new();
-    if !path.to_string_lossy().starts_with("\\\\") {
-        crumbs.push(Crumb {
-            label: "This PC".into(),
-            path: so_far.clone(),
-        });
+    if let Some(names) = fs_model::network_crumbs(path) {
+        let crumb = |(label, path)| Crumb { label, path };
+        return names.into_iter().map(crumb).collect();
     }
+    let mut so_far = PathBuf::new();
+    crumbs.push(Crumb {
+        label: "This PC".into(),
+        path: so_far.clone(),
+    });
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => so_far.push(prefix.as_os_str()),
@@ -11691,6 +12892,11 @@ fn expand_environment(text: &str) -> String {
 fn display_name(path: &Path) -> String {
     if let Some((_, names)) = fs_model::linux_path(path) {
         return names.into_iter().next_back().unwrap_or("Linux".into());
+    }
+    if fs_model::is_network_root(path) || fs_model::is_server(path) {
+        let crumbs = fs_model::network_crumbs(path);
+        let name = crumbs.and_then(|crumbs| crumbs.into_iter().next_back());
+        return name.map(|(name, _)| name).unwrap_or_default();
     }
     let info = shell_info(&wide_path(path), 0, SHGFI_DISPLAYNAME);
     let name = from_wide(&info.szDisplayName);
@@ -11920,8 +13126,11 @@ impl BusyCursor {
     }
 
     /// For reading a folder, if that is a Linux distribution's: Windows may first have to start
-    /// it, which takes a few seconds.
+    /// it, which takes a few seconds. Another computer can take as long to answer.
     fn for_folder(path: &Path) -> Option<BusyCursor> {
+        if fs_model::network_path(path).is_some() {
+            return Some(BusyCursor::new());
+        }
         let (_, names) = fs_model::linux_path(path)?;
         (!names.is_empty()).then(BusyCursor::new)
     }
@@ -11939,7 +13148,7 @@ fn drop_effect(action: DropAction) -> DROPEFFECT {
         DropAction::None => DROPEFFECT_NONE,
         DropAction::Copy => DROPEFFECT_COPY,
         DropAction::Move => DROPEFFECT_MOVE,
-        DropAction::Link => DROPEFFECT_LINK,
+        DropAction::Link | DropAction::Pin => DROPEFFECT_LINK,
     }
 }
 
@@ -12327,6 +13536,33 @@ fn size_buttons(toolbar: HWND, width: f32, scale: f32) {
     let button_w = (width * scale).round() as isize;
     let button_h = (BAR_HEIGHT * scale).round() as isize;
     send(toolbar, TB_SETBUTTONSIZE, 0, (button_h << 16) | button_w);
+}
+
+/// The numbers on Sort by and Group by (`App::pick_sorting`). A column to sort by has the one after its
+/// place in `Column::ALL`.
+const SORT_ASCENDING: usize = Column::ALL.len() + 1;
+const SORT_DESCENDING: usize = Column::ALL.len() + 2;
+const CHOOSE_DETAILS: usize = 99;
+/// For grouping, the columns come after this, by number.
+const GROUP: usize = 100;
+const GROUP_NONE: usize = GROUP + Column::ALL.len();
+const GROUP_ASCENDING: usize = GROUP_NONE + 1;
+const GROUP_DESCENDING: usize = GROUP_NONE + 2;
+
+/// Adds Ascending and Descending, with these numbers, to the end of a menu. They are grey if there
+/// is none in use.
+unsafe fn add_directions(menu: HMENU, numbers: (usize, usize), ascending: Option<bool>) {
+    let (up, down) = numbers;
+    unsafe {
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let grey = if ascending.is_none() { MF_GRAYED } else { 0 };
+        AppendMenuW(menu, MF_STRING | grey, up, w!("&Ascending"));
+        AppendMenuW(menu, MF_STRING | grey, down, w!("&Descending"));
+        if let Some(ascending) = ascending {
+            let used = if ascending { up } else { down };
+            CheckMenuRadioItem(menu, up as u32, down as u32, used as u32, MF_BYCOMMAND);
+        }
+    }
 }
 
 /// The words on the New, Sort, View, Search options and Close search buttons.
@@ -12886,6 +14122,10 @@ pub fn run() {
             ID_TREE,
             font,
         );
+        let button = BS_PUSHBUTTON as u32;
+        let notice = create_child(main, WC_BUTTONW, button, 0, ID_NOTICE, font);
+        let notice_close = create_child(main, WC_BUTTONW, button, 0, ID_NOTICE_CLOSE, font);
+        SetWindowTextW(notice_close, w!("Close"));
         let page_class = w!("RsFileExplorerPage");
         let class = WNDCLASSEXW {
             lpfnWndProc: Some(page_proc),
@@ -13010,6 +14250,9 @@ pub fn run() {
                 // Explorer's groups there: the computer's own drives, and those of a network.
                 (options::load_drive_view(), Some((Column::Type, true))),
                 (View::Details, None),
+                // As Explorer has Network, by category, and what a computer shares.
+                (View::Tiles, Some((Column::Type, true))),
+                (View::Tiles, None),
             ]
             .map(|(view, group_by)| {
                 Cell::new(Look {
@@ -13020,6 +14263,22 @@ pub fn run() {
             }),
             look: Cell::new(None),
             drives: RefCell::new(Vec::new()),
+            neighbours: RefCell::new(Vec::new()),
+            neighbours_seen: RefCell::new(Vec::new()),
+            visited: RefCell::new(Vec::new()),
+            looking: RefCell::new(None),
+            looking_again: Cell::new(false),
+            refreshing: Cell::new(false),
+            device_menu: RefCell::new(None),
+            device_menu_for: RefCell::new(Vec::new()),
+            was_focused: Cell::new(null_mut()),
+            waiting: Cell::new(false),
+            network_opening: Cell::new(false),
+            sharing: Cell::new(None),
+            notice,
+            notice_close,
+            notice_closed: Cell::new(false),
+            sharing_error: Cell::new(0),
             drive_readings: RefCell::new(Vec::new()),
             drives_read: RefCell::new(Vec::new()),
             quick_watch: Cell::new(quick::watch(main, WM_QUICK_CHANGED)),
@@ -13070,6 +14329,8 @@ pub fn run() {
             cut: RefCell::new(Vec::new()),
             drop_image: dnd::DropImage::new(),
             drop_right: Cell::new(false),
+            drop_folders: Cell::new(None),
+            pin_mark: Cell::new(false),
             drop_files: RefCell::new(Vec::new()),
             drop_data: Cell::new(null_mut()),
             drop_text: RefCell::new((DropAction::None, PathBuf::new())),
@@ -13139,7 +14400,8 @@ pub fn run() {
         };
         // A folder to open with, from "Open in new window" (or a shortcut or command line).
         let arg = std::env::args_os().nth(1).map(PathBuf::from);
-        let folder = (arg.as_ref()).filter(|path| path.is_dir() || fs_model::is_linux_root(path));
+        let folder =
+            (arg.as_ref()).filter(|path| path.is_dir() || fs_model::holds_only_roots(path));
         let asked = |place: &str| arg.as_ref().is_some_and(|arg| arg.as_os_str() == place);
         let this_pc = asked(fs_model::THIS_PC);
         let app = |act: &dyn Fn(&App)| APP.with(|cell| cell.get().map(act));
@@ -13187,6 +14449,8 @@ pub fn run() {
                         | TIMER_KEEP_FAILED
                         | TIMER_DRIVES_CHANGED
                         | TIMER_DRIVES_READ
+                        | TIMER_NETWORK
+                        | TIMER_SHARING
                         | TIMER_BRANCHES_CHANGED
                 )
             {
@@ -13197,6 +14461,8 @@ pub fn run() {
                     Some(app) if msg.wParam == TIMER_KEEP_FAILED => app.say_keep_failed(),
                     Some(app) if msg.wParam == TIMER_DRIVES_CHANGED => app.update_drives(),
                     Some(app) if msg.wParam == TIMER_DRIVES_READ => app.show_drives_read(),
+                    Some(app) if msg.wParam == TIMER_NETWORK => app.show_neighbours(),
+                    Some(app) if msg.wParam == TIMER_SHARING => app.say_sharing_failed(),
                     Some(app) if msg.wParam == TIMER_BRANCHES_CHANGED => app.update_branches(),
                     Some(app) => app.load_options(),
                     None => {}

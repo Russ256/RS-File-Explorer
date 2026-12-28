@@ -738,7 +738,7 @@ pub const WM_OPTIONS_PICKED: u32 = WM_APP + 15;
 pub const WM_CLEAR_HISTORY: u32 = WM_APP + 16;
 /// Sent to the same window to ask whether the folder it shows has a look that can be given to others,
 /// with `VIEWS_ASK`, and for Apply to Folders and Reset Folders, which don't wait for OK either.
-pub const WM_FOLDER_VIEWS: u32 = WM_APP + 24;
+pub const WM_FOLDER_VIEWS: u32 = WM_APP + 26;
 pub const VIEWS_ASK: usize = 0;
 pub const VIEWS_APPLY: usize = 1;
 pub const VIEWS_RESET: usize = 2;
