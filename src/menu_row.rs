@@ -24,6 +24,7 @@ use windows_sys::core::{GUID, HRESULT, PCWSTR, w};
 
 use crate::com::{self, from_wide_ptr, method, wide};
 use crate::fs_model;
+use crate::menu_keys;
 
 const IID_IACCPROPSERVICES: GUID = GUID::from_u128(0x6e26e776_04f0_495d_80e4_3330352e3169);
 
@@ -81,6 +82,8 @@ struct Row {
     /// Whether the row is the menu's selected item, and the button that is highlighted then.
     selected: Cell<bool>,
     hot: Cell<Option<usize>>,
+    /// Whether the keyboard put it there, which shows as a box around the button.
+    boxed: Cell<bool>,
     /// The button whose letter was typed, which picks it.
     typed: Cell<Option<usize>>,
     /// Whether screen readers are given a button's name for the row.
@@ -98,6 +101,7 @@ fn row() -> Option<Rc<Row>> {
 
 /// Opens a menu with these buttons above or under its items, and returns the command picked, or 0.
 /// `command` is a number for the row itself that nothing else on the menu has.
+/// `by_keyboard` is whether the menu was asked for with the keyboard (see `menu_keys`).
 pub fn track(
     menu: HMENU,
     command: i32,
@@ -105,9 +109,14 @@ pub fn track(
     style: Style,
     place: POINT,
     owner: HWND,
+    by_keyboard: bool,
 ) -> i32 {
     let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
-    let open = |flags| unsafe { TrackPopupMenu(menu, flags, place.x, place.y, 0, owner, null()) };
+    let (font, scale) = (style.text_font, style.scale);
+    let open = |flags| {
+        let open = || unsafe { TrackPopupMenu(menu, flags, place.x, place.y, 0, owner, null()) };
+        menu_keys::track(menu, by_keyboard, font, scale, owner, open)
+    };
     if buttons.is_empty() {
         return open(flags);
     }
@@ -127,6 +136,7 @@ pub fn track(
         window: Cell::new(null_mut()),
         selected: Cell::new(false),
         hot: Cell::new(None),
+        boxed: Cell::new(false),
         typed: Cell::new(None),
         announced: Cell::new(false),
     });
@@ -163,6 +173,7 @@ pub fn handle(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
             let selected =
                 (wparam & 0xFFFF) as i32 == row.command && flags & (MF_POPUP | MF_SEPARATOR) == 0;
             let was_selected = row.selected.replace(selected);
+            row.boxed.set(flags & MF_MOUSESELECT == 0);
             if !selected {
                 row.forget_announced();
             } else if flags & MF_MOUSESELECT != 0 {
@@ -174,16 +185,30 @@ pub fn handle(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
             row.paint();
             Some(0)
         }
-        WM_MENUCHAR => {
-            let typed = char::from_u32((wparam & 0xFFFF) as u32)?.to_ascii_lowercase();
-            let found = row
-                .buttons
-                .iter()
-                .position(|b| char::from(b.key) == typed)?;
-            row.typed.set(Some(found));
-            Some((MNC_EXECUTE << 16 | row.position) as LRESULT)
-        }
         _ => None,
+    }
+}
+
+/// Where the row is among the items of the open menu, if there is one.
+pub fn position() -> Option<u32> {
+    row().map(|row| row.position)
+}
+
+/// The letters of the buttons, and where they are on the screen.
+pub fn buttons() -> Vec<(char, RECT)> {
+    let Some(row) = row() else {
+        return Vec::new();
+    };
+    let place = row.place();
+    (row.buttons.iter().enumerate())
+        .map(|(index, button)| (char::from(button.key), row.button_rect(index, &place)))
+        .collect()
+}
+
+/// Has the row stand for one of its buttons when Windows picks it next.
+pub fn pick(button: usize) {
+    if let Some(row) = row() {
+        row.typed.set(Some(button));
     }
 }
 
@@ -316,6 +341,9 @@ impl Row {
             WM_MOUSEMOVE => {
                 // The menu notices by itself when the mouse leaves the row.
                 if unsafe { PtInRect(&self.place(), msg.pt) } != 0 {
+                    if self.boxed.replace(false) {
+                        self.paint();
+                    }
                     self.set_hot(self.button_at(msg.pt));
                 }
                 false
@@ -340,6 +368,7 @@ impl Row {
                     (None, VK_RIGHT) => 0,
                     (None, _) => count - 1,
                 };
+                self.boxed.set(true);
                 self.set_hot(Some(next));
                 self.announce();
                 true
@@ -509,7 +538,18 @@ impl Row {
                     top: rect.top + padding / 2,
                     bottom: rect.bottom - padding / 2,
                 };
-                if theme != 0 {
+                if theme != 0 && self.boxed.get() {
+                    let color = GetSysColor(COLOR_MENUTEXT);
+                    let pen = CreatePen(PS_INSIDEFRAME, self.px(2.0), color);
+                    let old_pen = SelectObject(dc, pen);
+                    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                    let round = self.px(8.0);
+                    let RECT { left, top, .. } = back;
+                    RoundRect(dc, left, top, back.right, back.bottom, round, round);
+                    SelectObject(dc, old_brush);
+                    SelectObject(dc, old_pen);
+                    DeleteObject(pen);
+                } else if theme != 0 {
                     DrawThemeBackground(theme, dc, MENU_POPUPITEM, MPI_HOT, &back, null());
                 } else {
                     FillRect(dc, &back, GetSysColorBrush(COLOR_HIGHLIGHT));

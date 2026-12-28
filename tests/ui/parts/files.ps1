@@ -306,7 +306,8 @@ Check 'the keyboard moves along them, and screen readers are told' { Find-MenuIt
 Send-Keys '{ENTER}'
 Check 'a button at the bottom works' { [System.Windows.Forms.Clipboard]::GetFileDropList() -contains $folder }
 Click-InTree $leaf -Right
-Send-Keys 't'
+# Its number tells it from Open in Terminal.
+Send-Keys 't1'
 Check 'a letter picks one at the bottom' {
     $effect = [System.Windows.Forms.Clipboard]::GetDataObject().GetData('Preferred DropEffect')
     $effect -and $effect.ReadByte() -eq 2
