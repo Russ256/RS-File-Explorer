@@ -162,9 +162,40 @@ try {
     Check 'Rename there names it in the app' { (Find-Item 'renamed.txt') -and (Test-Path "$folder\renamed.txt") }
     Undo-Last
     Check 'and can be undone' { Find-Item 'one.txt' }
-    Click-Item 'Alpha'
+    # How many dark pixels an item of the open menu has.
+    function Get-Dark([string] $name) {
+        $item = Find-MenuItem $name
+        $picture = New-Object System.Drawing.Bitmap ([int] $item.Width), ([int] $item.Height)
+        $canvas = [System.Drawing.Graphics]::FromImage($picture)
+        $canvas.CopyFromScreen($item.Left, $item.Top, 0, 0, $picture.Size)
+        $dark = 0
+        foreach ($x in 0..($picture.Width - 1)) {
+            foreach ($y in 0..($picture.Height - 1)) {
+                if ($picture.GetPixel($x, $y).GetBrightness() -lt 0.5) { $dark++ }
+            }
+        }
+        $canvas.Dispose()
+        $picture.Dispose()
+        $dark
+    }
+    Click-Item 'Alpha' -Right
+    Check 'a right-click opens the menu' { Find-MenuItem 'Show more options' }
+    $plain = Get-Dark 'Show more options'
+    Send-Keys '{ESC}'
     Send-Keys '+{F10}'
-    Check 'Shift+F10 opens all the options' { (Find-MenuItem 'Properties') -and -not (Get-MenuButtons) }
+    Check 'Shift+F10 opens the same menu, not all the options' {
+        (Find-MenuItem 'Show more options') -and (Get-MenuButtons)
+    }
+    Save-Screen '17-shift-f10'
+    $underlined = Get-Dark 'Show more options'
+    Write-Host "      $plain dark pixels after a right-click, $underlined after Shift+F10"
+    Check 'with the access keys underlined' { $underlined -gt $plain }
+    Send-Keys '{ESC}'
+    [Native]::keybd_event(0x10, 0, 0, [UIntPtr]::Zero)
+    try { Click-Item 'Alpha' -Right } finally { [Native]::keybd_event(0x10, 0, 2, [UIntPtr]::Zero) }
+    Check 'Shift with a right-click opens all the options' {
+        (Find-MenuItem 'Properties') -and -not (Get-MenuButtons)
+    }
     Check 'with those of app packages' {
         (Find-MenuItem 'Test command') -and (Find-MenuItem 'Test submenu') -and (Find-MenuItem 'Open in Terminal')
     }

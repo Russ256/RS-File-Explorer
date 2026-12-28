@@ -9078,8 +9078,10 @@ impl App {
         };
         let pane_folder = self.pane_folder(target, control);
         *self.new_in.borrow_mut() = pane_folder.clone();
-        // As in Explorer, Shift goes straight to all the options.
-        if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 && !is_home && !is_linux {
+        // As in Explorer, Shift with a right-click goes straight to all the options, but
+        // Shift+F10 opens this menu, as the menu key does.
+        let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+        if shift && !from_keyboard && !is_home && !is_linux {
             self.show_more_options(target, pane_folder.is_some(), pt, None);
             end_highlight();
             return;
@@ -9285,7 +9287,6 @@ impl App {
             }
             if !is_home && !is_linux {
                 new_group();
-                // Shift+F10 opens it too, but Explorer doesn't say so on the menu.
                 let text = w!("&Show more options");
                 menu_icons.append(menu, MENU_MORE, text, glyph(w!("\u{E712}")), true);
             }
