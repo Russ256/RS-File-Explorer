@@ -39,6 +39,8 @@ mod menu_keys;
 #[cfg(windows)]
 mod menu_row;
 #[cfg(windows)]
+mod network;
+#[cfg(windows)]
 mod new_menu;
 #[cfg(windows)]
 mod open_with;
@@ -72,6 +74,10 @@ fn main() {
         }
         [_, arg] if arg == quick::ARG => quick::run(),
         [_, arg] if arg == classic_menu::ARG => classic_menu::run(),
+        [_, arg] if arg == network::ARG => network::run(),
+        [_, arg, reach] if arg == network::ARG_TURN_ON => {
+            network::run_turn_on(&reach.to_string_lossy())
+        }
         _ => win::run(),
     }
 }

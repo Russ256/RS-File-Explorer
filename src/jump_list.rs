@@ -154,7 +154,12 @@ fn icon_place(folder: &Path) -> Option<([u16; MAX_PATH as usize], i32)> {
         }
         let mut info: SHSTOCKICONINFO = std::mem::zeroed();
         info.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
-        (SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICONLOCATION, &mut info) >= 0)
+        let kind = if fs_model::is_server(folder) {
+            SIID_SERVER
+        } else {
+            SIID_FOLDER
+        };
+        (SHGetStockIconInfo(kind, SHGSI_ICONLOCATION, &mut info) >= 0)
             .then_some((info.szPath, info.iIcon))
     }
 }

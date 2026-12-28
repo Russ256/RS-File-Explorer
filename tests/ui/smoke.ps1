@@ -8,7 +8,7 @@ param(
     [switch] $LogShots,
     # Which of the files in the parts folder to run, separated by commas. Each starts and ends with the
     # app showing the test folder, except home, which is last, so any of them can be left out.
-    [string] $Parts = 'files,shortcuts,replace,linux,cloud,menus,extensions,search,taskbar,settings,clicks,home'
+    [string] $Parts = 'files,shortcuts,replace,linux,cloud,menus,extensions,search,taskbar,settings,clicks,network,home'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,6 +33,11 @@ public static class Native {
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
 
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    // Whether the mouse shows that something is about to open. The app is asked, as Windows would when
+    // the mouse moves, as what Windows says of the cursor isn't always right on the test machine.
+    public static bool IsStarting(IntPtr main) {
+        return SendMessageW(main, 0x20 /* WM_SETCURSOR */, IntPtr.Zero, (IntPtr) 0x02000001 /* moved, HTCLIENT */) != IntPtr.Zero;
+    }
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
@@ -41,6 +46,7 @@ public static class Native {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out RECT rect);
     [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern int GetClassNameW(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -220,6 +226,13 @@ public static class Native {
             || SendMessageW(tree, 0x110F /* TVM_GETEDITCONTROL */, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero;
     }
 
+    // The app's title, whatever other window it has at the moment, such as a tooltip.
+    public static string Title(IntPtr main) {
+        StringBuilder text = new StringBuilder(500);
+        SendMessageW(main, 0x000D /* WM_GETTEXT */, (IntPtr)text.Capacity, text);
+        return text.ToString();
+    }
+
     // The text of a message box, or null if none with this title is open.
     public static string MessageText(string title) {
         IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", title);
@@ -283,6 +296,27 @@ public static class Native {
         return new int[] { rect.Left, rect.Top };
     }
 
+    // The bar above Network, with what it says, and the cross that closes it. None if it isn't there.
+    public static Part[] Notice(IntPtr main) {
+        List<Part> parts = new List<Part>();
+        IntPtr part = IntPtr.Zero;
+        while ((part = FindWindowExW(main, part, "Button", null)) != IntPtr.Zero) {
+            if (!IsWindowVisible(part)) continue;
+            StringBuilder text = new StringBuilder(500);
+            SendMessageW(part, 0x000D /* WM_GETTEXT */, (IntPtr)text.Capacity, text);
+            RECT rect;
+            GetWindowRect(part, out rect);
+            Part found = new Part();
+            found.Name = text.ToString();
+            found.Left = rect.Left;
+            found.Top = rect.Top;
+            found.Width = rect.Right - rect.Left;
+            found.Height = rect.Bottom - rect.Top;
+            parts.Add(found);
+        }
+        return parts.ToArray();
+    }
+
     static IntPtr List(IntPtr main) {
         return FindWindowExW(Page(main), IntPtr.Zero, "SysListView32", null);
     }
@@ -328,6 +362,11 @@ public static class Native {
     }
 
     // Makes the window this tall, and returns how tall it was.
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int how);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    // Shows the window again when Windows has minimized it, which it does a moment after it was told.
+    public static bool Restore(IntPtr main) { return IsIconic(main) && ShowWindow(main, 9 /* SW_RESTORE */); }
+
     public static int SetHeight(IntPtr main, int height) {
         RECT rect;
         GetWindowRect(main, out rect);
@@ -961,9 +1000,14 @@ function Click-InTree([string] $name, [switch] $Right) {
         Save-Screen 'missing-in-tree'
         throw "$name is not in the tree, only: $([Native]::TreeRows($app.MainWindowHandle).Name -join ', ')"
     }
-    [Native]::ShowRow($app.MainWindowHandle, $name)
-    Wait-Quiet
-    $row = Find-InTree $name
+    # The app scrolls the tree itself when something above the rows changes, which can be just now.
+    Wait-For {
+        [Native]::ShowRow($app.MainWindowHandle, $name)
+        Wait-Quiet
+        $script:row = Find-InTree $name
+        [Native]::InSight($app.MainWindowHandle, $script:row)
+    } 3 | Out-Null
+    $row = $script:row
     Click-At ($row.Left + $row.Width / 2) ($row.Top + $row.Height / 2) -Right:$Right
 }
 
@@ -1008,7 +1052,13 @@ function Wait-Search {
 # rest of what is selected. $keys are held when it is dropped, such as 0x12 for Alt.
 function Drag-Item([string] $name, [string] $onto, [string] $shot = '13-dragging', [switch] $InTree, [switch] $Right, [byte[]] $keys = @()) {
     if ($InTree) {
-        [Native]::ShowRow($app.MainWindowHandle, $onto)
+        # With some rows around it, as a drag near the edge scrolls the tree.
+        $names = @([Native]::TreeRows($app.MainWindowHandle).Name)
+        $place = [array]::IndexOf($names, $onto)
+        foreach ($beside in ($place - 3), ($place + 3), $place) {
+            $beside = [Math]::Max(0, [Math]::Min($names.Count - 1, $beside))
+            if ($names[$beside]) { [Native]::ShowRow($app.MainWindowHandle, $names[$beside]) }
+        }
         Wait-Quiet
     }
     $to = if ($InTree) { Find-InTree $onto } else { Find-Item $onto }

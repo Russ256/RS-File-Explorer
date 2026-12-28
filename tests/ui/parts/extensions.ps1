@@ -239,10 +239,31 @@ try {
         Check 'and Scan with Microsoft Defender' { Find-MenuItem 'Scan with Microsoft Defender...' }
     }
     Save-Screen '17-more-options-folder'
+    # While that is open, a right-click on something else is for that. The menu covers all of it but
+    # its icon.
+    $row = Find-Item 'one.txt'
+    Click-At ($row.Left + 12) ($row.Top + $row.Height / 2) -Right
+    Check 'a right-click on another item closes it and opens the menu of that one' {
+        (Find-MenuItem 'Open with') -and (Find-MenuItem 'Show more options')
+    }
+    Send-Keys '{ESC}'
+    Click-Item 'Alpha' -Right
+    Click-Menu 'Show more options'
+    Wait-For { (Find-MenuItem 'Open') -and -not (Find-MenuItem 'Show more options') } | Out-Null
     Click-Menu 'Open'
     Check 'Open there opens a folder in the window' { $app.Refresh(); $app.MainWindowTitle -like 'Alpha - *' }
     Send-Keys '%{LEFT}'
     Check 'back in the folder' { Find-Item 'one.txt' }
+    # On the page of a computer, as on that of Network.
+    Send-Keys '^l'
+    Send-Keys '\\localhost{ENTER}'
+    Check 'a computer opens for its menu' { [Native]::Title($app.MainWindowHandle) -like 'localhost -*' }
+    Click-At $x $y -Right
+    Check 'the empty space there has the commands of apps' { Find-MenuItem 'Test command' }
+    Save-Screen '17-computer-background'
+    Send-Keys '{ESC}'
+    Send-Keys '%{LEFT}'
+    Check 'back in the folder again' { Find-Item 'one.txt' }
     Click-At $x $y -Right
     Click-Menu 'Show more options'
     Wait-OldMenu

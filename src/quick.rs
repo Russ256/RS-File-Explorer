@@ -33,6 +33,7 @@ use crate::options::Privacy;
 use crate::recycle;
 use crate::registry;
 use crate::search;
+use crate::win;
 
 /// The pinned and often used folders. Can hold a pinned Desktop that Explorer doesn't show,
 /// so it is only used to look up, pin and unpin.
@@ -120,6 +121,15 @@ impl Item {
         }
     }
 
+    /// Its path, if it is on a disk or the network. Windows doesn't count a computer in Network as
+    /// such, and only has another kind of name for it.
+    fn path(&self) -> Option<String> {
+        self.text(SIGDN_FILESYSPATH).or_else(|| {
+            let name = self.text(SIGDN_DESKTOPABSOLUTEPARSING)?;
+            fs_model::server_from_shell(&name).map(str::to_owned)
+        })
+    }
+
     /// Whether it is a folder. A zip file is one to the shell, but not here.
     fn is_dir(&self) -> bool {
         unsafe {
@@ -205,6 +215,11 @@ impl Item {
 
 /// A folder's icon in the system image list, whose numbers are only good in this process.
 fn folder_icon(path: &Path) -> i32 {
+    if fs_model::is_server(path)
+        && let Some(icon) = win::stock_icon(SIID_SERVER)
+    {
+        return icon;
+    }
     let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
     // Asking a network folder for its own icon can hang while the computer it is on can't be
     // reached.
@@ -304,7 +319,7 @@ fn read() -> Lists {
     let mut lists = Lists::default();
     let mut often = Vec::new();
     for_each_item(HOME, |item| {
-        let Some(path) = item.text(SIGDN_FILESYSPATH) else {
+        let Some(path) = item.path() else {
             return true;
         };
         if item.is_dir() {
@@ -552,7 +567,7 @@ fn toggle_pin(owner: HWND, pins: Pins, pidl: *mut ITEMIDLIST) -> bool {
 }
 
 fn is_link_to(item: &Item, path: &Path) -> bool {
-    item.text(SIGDN_FILESYSPATH)
+    item.path()
         .is_some_and(|found| recycle::same_path(found.as_ref(), path))
 }
 
