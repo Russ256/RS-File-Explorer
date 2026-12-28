@@ -1018,6 +1018,12 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                 set_picture(page, PRIVACY_PICTURE, None);
                 1
             }
+            // None of a tab's buttons, unless it has the focus: Enter is for OK. Windows would take the
+            // first one.
+            DM_GETDEFID => {
+                SetWindowLongPtrW(page, DWLP_MSGRESULT as i32, 0);
+                1
+            }
             WM_DESTROY if !list.is_null() => {
                 set_picture(page, VIEWS_PICTURE, None);
                 1
@@ -1051,19 +1057,10 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                         PostMessageW(page, WM_TICKED, 0, 0);
                         false
                     }
-                    // Starts in the list, as Enter would press the first button.
+                    // Starts in the list, not on the first button, which Enter would press.
                     PSN_QUERYINITIALFOCUS if !list.is_null() => {
                         SetWindowLongPtrW(page, DWLP_MSGRESULT as i32, list as isize);
                         return 1;
-                    }
-                    // Otherwise a button that was used would still be pressed by Enter.
-                    NM_SETFOCUS if wparam == LIST as usize => {
-                        for button in [APPLY_TO_FOLDERS, RESET_FOLDERS] {
-                            let style = BS_PUSHBUTTON as usize;
-                            SendDlgItemMessageW(page, button, BM_SETSTYLE, style, 1);
-                        }
-                        SendMessageW(page, DM_SETDEFID, 0, 0);
-                        false
                     }
                     // The headings can't be closed,
                     TVN_ITEMEXPANDINGW => true,
