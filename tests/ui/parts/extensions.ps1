@@ -64,7 +64,7 @@ try {
     }
     Check 'which has no shortcut beside it, unlike Properties' {
         $texts = [Native]::MenuTexts()
-        ($texts -contains '&Show more options') -and ($texts -contains "P&roperties`tAlt+Enter")
+        ($texts -contains 'Sho&w more options') -and ($texts -contains "P&roperties`tAlt+Enter")
     }
     Check-MenuSpacing 'a file with an extension'
     Click-Menu 'Test command'
@@ -224,8 +224,8 @@ try {
     Send-Keys '{ESC}'
     [Native]::keybd_event(0x10, 0, 0, [UIntPtr]::Zero)
     try { Click-Item 'Alpha' -Right } finally { [Native]::keybd_event(0x10, 0, 2, [UIntPtr]::Zero) }
-    Check 'Shift with a right-click opens all the options' {
-        (Find-MenuItem 'Properties') -and -not (Get-MenuButtons)
+    Check 'Shift with a right-click on an item that is not selected opens all its options' {
+        (Find-MenuItem 'Open') -and (Find-MenuItem 'Delete') -and -not (Get-MenuButtons)
     }
     Check 'with those of app packages' {
         (Find-MenuItem 'Test command') -and (Find-MenuItem 'Test submenu') -and (Find-MenuItem 'Open in Terminal')

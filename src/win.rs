@@ -7847,6 +7847,23 @@ impl App {
         }
     }
 
+    /// Selects the item of the list at a point on the screen, if it isn't yet. The list has done
+    /// that itself for a right-click, but not for one with Shift held.
+    fn select_right_clicked(&self, point: POINT) {
+        let mut hit: LVHITTESTINFO = unsafe { std::mem::zeroed() };
+        hit.pt = point;
+        unsafe { ScreenToClient(self.list, &mut hit.pt) };
+        let index = send(self.list, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
+        if index < 0 || hit.flags & LVHT_ONITEM == 0 {
+            return;
+        }
+        let index = index as usize;
+        let selected = LVIS_SELECTED as isize;
+        if send(self.list, LVM_GETITEMSTATE, index, selected) & selected == 0 {
+            self.select_only(index);
+        }
+    }
+
     /// The list's focused item if it is selected, else the folder itself. A right-click
     /// selects the item under the mouse, and one on empty space clears the selection.
     fn list_target(&self) -> Target {
@@ -8490,10 +8507,7 @@ impl App {
         }
     }
 
-    /// Selects only the item with this name, if the list shows it, and scrolls to it. Returns
-    /// its index.
-    fn select_entry(&self, name: &str) -> Option<usize> {
-        let index = self.entries.borrow().iter().position(|e| e.name == name)?;
+    fn select_only(&self, index: usize) {
         let state = LVIS_SELECTED | LVIS_FOCUSED;
         for (index, state) in [(usize::MAX, 0), (index, state)] {
             let mut item: LVITEMW = unsafe { std::mem::zeroed() };
@@ -8502,6 +8516,13 @@ impl App {
             let item = &item as *const _ as isize;
             send(self.list, LVM_SETITEMSTATE, index, item);
         }
+    }
+
+    /// Selects only the item with this name, if the list shows it, and scrolls to it. Returns
+    /// its index.
+    fn select_entry(&self, name: &str) -> Option<usize> {
+        let index = self.entries.borrow().iter().position(|e| e.name == name)?;
+        self.select_only(index);
         if self.groups.is_hidden(index) {
             self.groups.toggle_for(index);
         }
@@ -9032,6 +9053,9 @@ impl App {
             };
             target
         } else if control == self.list {
+            if !from_keyboard {
+                self.select_right_clicked(POINT { x, y });
+            }
             self.list_target()
         } else if control == self.tiles {
             let Some(target) = self.selected_tile() else {
