@@ -214,6 +214,7 @@ Go-To $looks
 Send-Keys '^+5'
 Check 'the folder of another type has a list' { (Find-Item 'Three') -and (Get-View) -eq 3 }
 Go-To "$looks\One"
+Send-Keys '^+2'
 Click-Button 'Sort'
 Click-Menu 'Descending'
 Wait-Quiet
@@ -307,7 +308,9 @@ Go-To "$looks\Two"
 Check 'so does Reset Folders' { (Find-Item 'small.txt') -and (Get-View) -eq 1 }
 Pick-Options @($share)
 
-Go-To 'This PC'
+Go-To "$env:SystemDrive\"
+Send-Keys '%{UP}'
+Check 'This PC is shown' { $app.Refresh(); $app.MainWindowTitle -like 'This PC*' }
 Open-Options 'View'
 Check 'there is nothing to apply from This PC' {
     [Native]::OptionButton($applyButton)[2] -eq 0 -and [Native]::OptionButton($resetButton)[2] -eq 0
