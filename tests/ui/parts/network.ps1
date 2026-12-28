@@ -366,6 +366,15 @@ try {
     Save-Screen '34-network-empty-more'
     Click-Menu 'Refresh'
     Check 'Refresh stays in Network' { Test-Title 'Network -*' }
+    Click-At $x $y
+    Send-Keys '+{F10}'
+    Check 'Shift+F10 opens the first menu there too, with letters' {
+        (Find-MenuItem 'Show more options') -and [Native]::HasBadges()
+    }
+    Save-Screen '34-network-shift-f10'
+    Send-Keys 'w'
+    Check 'and a letter picks from it' { "$(Get-Names)" -match ' Refresh Paste' }
+    Send-Keys '{ESC}'
 
     # Its menu, and that of This PC.
     Click-InTree 'Network' -Right

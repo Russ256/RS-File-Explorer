@@ -557,6 +557,49 @@ public static class Native {
         return new int[] { with, without };
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetMenuStringW(IntPtr menu, int item, StringBuilder text, int size, int flags);
+
+    // The texts of the open menu's items as the app gave them, with any shortcut after a tab.
+    public static string[] MenuTexts() {
+        List<string> texts = new List<string>();
+        IntPtr window = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32768", null);
+        IntPtr menu = SendMessageW(window, 0x01E1 /* MN_GETHMENU */, IntPtr.Zero, IntPtr.Zero);
+        for (int i = 0; i < GetMenuItemCount(menu); i++) {
+            StringBuilder text = new StringBuilder(256);
+            GetMenuStringW(menu, i, text, text.Capacity, 0x400); // MF_BYPOSITION
+            texts.Add(text.ToString());
+        }
+        return texts.ToArray();
+    }
+
+    // The window with the letters that pick the items, on badges beside the open menu. It is cut
+    // to their shape.
+    [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr window, IntPtr region);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+    [DllImport("gdi32.dll")] static extern bool PtInRegion(IntPtr region, int x, int y);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr thing);
+
+    static IntPtr Badges() {
+        IntPtr window = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "RsFileExplorerMenuKeys", null);
+        return window != IntPtr.Zero && IsWindowVisible(window) ? window : IntPtr.Zero;
+    }
+
+    public static bool HasBadges() { return Badges() != IntPtr.Zero; }
+
+    // Whether there is a badge at a point on the screen.
+    public static bool BadgeAt(int x, int y) {
+        IntPtr window = Badges();
+        if (window == IntPtr.Zero) return false;
+        RECT place;
+        GetWindowRect(window, out place);
+        IntPtr region = CreateRectRgn(0, 0, 0, 0);
+        GetWindowRgn(window, region);
+        bool found = PtInRegion(region, x - place.Left, y - place.Top);
+        DeleteObject(region);
+        return found;
+    }
+
     // The middle of the Name heading of the list.
     public static int[] Heading(IntPtr main) {
         RECT rect;

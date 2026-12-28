@@ -62,6 +62,10 @@ try {
         $names = @([Native]::MenuItems().Name | Where-Object { $_ -and $_[0] -ne [char] 0xA0 })
         $names[-1] -eq 'Show more options'
     }
+    Check 'which has no shortcut beside it, unlike Properties' {
+        $texts = [Native]::MenuTexts()
+        ($texts -contains 'Sho&w more options') -and ($texts -contains "P&roperties`tAlt+Enter")
+    }
     Check-MenuSpacing 'a file with an extension'
     Click-Menu 'Test command'
     Check 'the command is run for the file' { (Get-Picked) -eq "Test command: $folder\one.txt" }
@@ -158,9 +162,71 @@ try {
     Check 'Rename there names it in the app' { (Find-Item 'renamed.txt') -and (Test-Path "$folder\renamed.txt") }
     Undo-Last
     Check 'and can be undone' { Find-Item 'one.txt' }
-    Click-Item 'Alpha'
+    Click-Item 'Alpha' -Right
+    Check 'the letters are not shown after a right-click' {
+        (Find-MenuItem 'Show more options') -and -not [Native]::HasBadges()
+    }
+    Send-Keys '{ESC}'
+    # Whether an item, or a button, has a badge with its letter where Explorer has it.
+    function Test-Badge([string] $name) {
+        $button = Get-MenuButtons | Where-Object Name -eq $name
+        if ($button) { return [Native]::BadgeAt($button.Left + $button.Width / 2, $button.Top - 8) }
+        $item = Find-MenuItem $name
+        [Native]::BadgeAt($item.Left + $item.Width + 5, $item.Top + $item.Height / 2)
+    }
     Send-Keys '+{F10}'
-    Check 'Shift+F10 opens all the options' { (Find-MenuItem 'Properties') -and -not (Get-MenuButtons) }
+    Check 'Shift+F10 opens the same menu, not all the options' {
+        (Find-MenuItem 'Show more options') -and [Native]::HasBadges()
+    }
+    Save-Screen '17-shift-f10'
+    foreach ($name in 'Open', 'Open in new window', 'Copy as path', 'Properties', 'Open in Terminal', 'Show more options') {
+        Check "$name has its letter beside it" { Test-Badge $name }
+    }
+    Check 'Compress to... has none, as in Explorer' { -not (Test-Badge 'Compress to...') }
+    Check 'the keyboard is on Cut, and screen readers are told' { Find-MenuItem 'Cut' }
+    Send-Keys '{RIGHT}'
+    Check 'the letters go away with the arrow keys' { -not [Native]::HasBadges() }
+    Check 'which move along the buttons' { Find-MenuItem 'Copy' }
+    Send-Keys '{ESC}'
+    [System.Windows.Forms.Clipboard]::Clear()
+    Send-Keys '+{F10}'
+    Send-Keys 't'
+    Check 'a letter that two items have leaves only their numbers' {
+        (Test-Badge 'Open in Terminal') -and -not (Test-Badge 'Properties')
+    }
+    Save-Screen '17-shift-f10-letter'
+    Send-Keys '1'
+    Check 'and the number picks one' { (Test-Cut) -and -not [Native]::MenuItems() }
+    Check 'the letters are gone with the menu' { -not [Native]::HasBadges() }
+    Send-Keys '{ESC}'
+    [System.Windows.Forms.Clipboard]::Clear()
+    Send-Keys '+{F10}'
+    Send-Keys 'a'
+    Check 'a letter picks an item' { [System.Windows.Forms.Clipboard]::GetText() -like '*\Alpha*' }
+    [System.Windows.Forms.Clipboard]::Clear()
+    Click-Item 'one.txt'
+    Send-Keys '+{F10}'
+    Save-Screen '17-shift-f10-file'
+    Send-Keys 'h'
+    Check 'a letter opens a submenu' { [Native]::MenuItems().Name -contains 'Choose another app' }
+    Check 'without the letters of the menu before it' { -not [Native]::HasBadges() }
+    Save-Screen '17-shift-f10-submenu'
+    Send-Keys '{ESC}'
+    Send-Keys '{ESC}'
+    Click-At $x $y
+    Send-Keys '+{F10}'
+    Check 'empty space has the letters too, without buttons' { Test-Badge 'New' }
+    Save-Screen '17-shift-f10-background'
+    Send-Keys '{ESC}'
+    Send-Keys '+{F10}'
+    Send-Keys 'w2'
+    Wait-OldMenu
+    Send-Keys '{ESC}'
+    [Native]::keybd_event(0x10, 0, 0, [UIntPtr]::Zero)
+    try { Click-Item 'Alpha' -Right } finally { [Native]::keybd_event(0x10, 0, 2, [UIntPtr]::Zero) }
+    Check 'Shift with a right-click on an item that is not selected opens all its options' {
+        (Find-MenuItem 'Open') -and (Find-MenuItem 'Delete') -and -not (Get-MenuButtons)
+    }
     Check 'with those of app packages' {
         (Find-MenuItem 'Test command') -and (Find-MenuItem 'Test submenu') -and (Find-MenuItem 'Open in Terminal')
     }

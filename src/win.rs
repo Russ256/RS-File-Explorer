@@ -67,6 +67,7 @@ use crate::grey_icons;
 use crate::groups::Groups;
 use crate::icons::{self, Icon, Mark};
 use crate::linux;
+use crate::menu_keys;
 use crate::menu_row;
 use crate::network::{self, Looking, Reach, WM_NETWORK_READ, WM_SHARING_CHANGED};
 use crate::new_menu::NewMenu;
@@ -3921,8 +3922,8 @@ impl App {
 
     /// The right-click menu of the empty space on the page of Network or of a computer there, which
     /// Explorer has these for. `in_old_style` is for Show more options, which Windows has nothing for:
-    /// in Explorer it comes from the window.
-    fn network_page_menu(&self, place: POINT, in_old_style: bool) {
+    /// in Explorer it comes from the window. `by_keyboard` is for `menu_keys`.
+    fn network_page_menu(&self, place: POINT, in_old_style: bool, by_keyboard: bool) {
         const MORE: i32 = 1;
         const UNDO: i32 = 2;
         const REFRESH: i32 = 3;
@@ -3978,19 +3979,24 @@ impl App {
             }
             if !in_old_style {
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                let text = w!("&Show more options\tShift+F10");
+                let text = w!("Sho&w more options");
                 let picture = MenuPicture::Glyph(w!("\u{E712}"));
                 menu_icons.append(menu, MORE, text, picture, true);
             }
-            let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
-            let command = TrackPopupMenu(menu, flags, place.x, place.y, 0, self.main, null());
+            let command = if in_old_style {
+                let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+                TrackPopupMenu(menu, flags, place.x, place.y, 0, self.main, null())
+            } else {
+                let style = self.menu_style();
+                menu_row::track(menu, MENU_ROW, vec![], style, place, self.main, by_keyboard)
+            };
             extensions.run(command);
             DestroyMenu(menu);
             command
         };
         let above = |first: usize| usize::try_from(command).ok()?.checked_sub(first);
         match command {
-            MORE => self.network_page_menu(place, true),
+            MORE => self.network_page_menu(place, true, false),
             UNDO => self.undo(),
             REFRESH => self.reload(),
             _ => {
@@ -8751,6 +8757,23 @@ impl App {
         }
     }
 
+    /// Selects the item of the list at a point on the screen, if it isn't yet. The list has done
+    /// that itself for a right-click, but not for one with Shift held.
+    fn select_right_clicked(&self, point: POINT) {
+        let mut hit: LVHITTESTINFO = unsafe { std::mem::zeroed() };
+        hit.pt = point;
+        unsafe { ScreenToClient(self.list, &mut hit.pt) };
+        let index = send(self.list, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
+        if index < 0 || hit.flags & LVHT_ONITEM == 0 {
+            return;
+        }
+        let index = index as usize;
+        let selected = LVIS_SELECTED as isize;
+        if send(self.list, LVM_GETITEMSTATE, index, selected) & selected == 0 {
+            self.select_only(index);
+        }
+    }
+
     /// The list's focused item if it is selected, else the folder itself. A right-click
     /// selects the item under the mouse, and one on empty space clears the selection.
     fn list_target(&self) -> Target {
@@ -9467,10 +9490,7 @@ impl App {
         }
     }
 
-    /// Selects only the item with this name, if the list shows it, and scrolls to it. Returns
-    /// its index.
-    fn select_entry(&self, name: &str) -> Option<usize> {
-        let index = self.entries.borrow().iter().position(|e| e.name == name)?;
+    fn select_only(&self, index: usize) {
         let state = LVIS_SELECTED | LVIS_FOCUSED;
         for (index, state) in [(usize::MAX, 0), (index, state)] {
             let mut item: LVITEMW = unsafe { std::mem::zeroed() };
@@ -9479,6 +9499,13 @@ impl App {
             let item = &item as *const _ as isize;
             send(self.list, LVM_SETITEMSTATE, index, item);
         }
+    }
+
+    /// Selects only the item with this name, if the list shows it, and scrolls to it. Returns
+    /// its index.
+    fn select_entry(&self, name: &str) -> Option<usize> {
+        let index = self.entries.borrow().iter().position(|e| e.name == name)?;
+        self.select_only(index);
         if self.groups.is_hidden(index) {
             self.groups.toggle_for(index);
         }
@@ -10002,6 +10029,20 @@ impl App {
         }
     }
 
+    /// How the right-click menu looks.
+    fn menu_style(&self) -> menu_row::Style {
+        let fonts = self.fonts.get();
+        menu_row::Style {
+            scale: self.scale.get(),
+            icon_font: fonts.icon,
+            icon_size: self.icon_size(),
+            item_height: self.menu_picture_height(),
+            icon_color: MenuIcons::colors().0,
+            text_font: fonts.text,
+            text_height: fonts.text_h,
+        }
+    }
+
     /// Handles WM_CONTEXTMENU from the tree or the list. `x`/`y` are screen coordinates,
     /// or -1 when the menu was asked for from the keyboard (menu key or Shift+F10).
     fn context_menu(&self, control: HWND, x: i32, y: i32) {
@@ -10022,6 +10063,9 @@ impl App {
             };
             target
         } else if control == self.list {
+            if !from_keyboard {
+                self.select_right_clicked(POINT { x, y });
+            }
             self.list_target()
         } else if control == self.tiles {
             let Some(target) = self.selected_tile() else {
@@ -10061,12 +10105,13 @@ impl App {
             unsafe { ClientToScreen(control, &mut pt) };
         }
 
+        // As in Explorer, Shift with a right-click goes straight to all the options, but
+        // Shift+F10 opens this menu, as the menu key does.
+        let shift_clicked = !from_keyboard && unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
         if matches!(target, Target::CurrentFolder)
             && matches!(self.page_kind.get(), Page::Network | Page::Server)
         {
-            // As in Explorer, Shift goes straight to all the options.
-            let in_old_style = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
-            self.network_page_menu(pt, in_old_style);
+            self.network_page_menu(pt, shift_clicked, from_keyboard);
             return;
         }
 
@@ -10082,8 +10127,7 @@ impl App {
         };
         let pane_folder = self.pane_folder(target, control);
         *self.new_in.borrow_mut() = pane_folder.clone();
-        // As in Explorer, Shift goes straight to all the options.
-        if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 && !is_home && !is_linux {
+        if shift_clicked && !is_home && !is_linux {
             self.show_more_options(target, pane_folder.is_some(), pt, None);
             end_highlight();
             return;
@@ -10173,7 +10217,7 @@ impl App {
                     }
                 }
                 if can_run_as_admin {
-                    let text = w!("Ru&n as administrator");
+                    let text = w!("Run as &administrator");
                     let shield = glyph(w!("\u{E7EF}"));
                     menu_icons.append(menu, MENU_RUN_AS_ADMIN, text, shield, true);
                 }
@@ -10182,7 +10226,7 @@ impl App {
                     menu_icons.append(menu, MENU_LOCATION, text, glyph(w!("\u{E8DA}")), true);
                 }
                 if is_root || is_folder {
-                    let text = w!("Open in new &window");
+                    let text = w!("Op&en in new window");
                     menu_icons.append(menu, MENU_NEW_WINDOW, text, glyph(w!("\u{E8A7}")), true);
                 }
                 if share.is_some() || is_network || is_this_pc {
@@ -10226,10 +10270,10 @@ impl App {
                             AppendMenuW(kinds, MF_STRING, command as usize, text);
                         }
                         let position = GetMenuItemCount(menu) as u32;
-                        AppendMenuW(menu, MF_POPUP, kinds as usize, w!("Compre&ss to..."));
+                        AppendMenuW(menu, MF_POPUP, kinds as usize, w!("Compress to..."));
                         menu_icons.add_unmarked(menu, position, picture, true);
                     } else {
-                        let text = w!("Compre&ss to ZIP file");
+                        let text = w!("Compress to ZIP file");
                         menu_icons.append(menu, MENU_ZIP, text, picture, true);
                     }
                 }
@@ -10291,7 +10335,7 @@ impl App {
             new_group();
             let mut add_terminal = || {
                 if is_folder && !is_server {
-                    let text = w!("Open in T&erminal");
+                    let text = w!("Open in &Terminal");
                     menu_icons.append(menu, MENU_TERMINAL, text, glyph(w!("\u{E756}")), true);
                     if let Some(pixels) = &terminal_icon {
                         let position = GetMenuItemCount(menu) - 1;
@@ -10307,7 +10351,7 @@ impl App {
             }
             if !is_home && !is_linux {
                 new_group();
-                let text = w!("&Show more options\tShift+F10");
+                let text = w!("Sho&w more options");
                 menu_icons.append(menu, MENU_MORE, text, glyph(w!("\u{E712}")), true);
             }
             let last = GetMenuItemCount(menu) - 1;
@@ -10315,21 +10359,13 @@ impl App {
                 // No group came after it.
                 DeleteMenu(menu, last as u32, MF_BYPOSITION);
             }
-            let fonts = self.fonts.get();
-            let style = menu_row::Style {
-                scale: self.scale.get(),
-                icon_font: fonts.icon,
-                icon_size: self.icon_size(),
-                item_height: self.menu_picture_height(),
-                icon_color: MenuIcons::colors().0,
-                text_font: fonts.text,
-                text_height: fonts.text_h,
-            };
+            let style = self.menu_style();
             let buttons = self.menu_buttons(target);
             if !is_home && !is_linux && more_options.is_none() {
                 more_options = self.prepare_more_options(target, pane_folder.is_some(), false);
             }
-            let command = menu_row::track(menu, MENU_ROW, buttons, style, pt, self.main);
+            let command =
+                menu_row::track(menu, MENU_ROW, buttons, style, pt, self.main, from_keyboard);
             if let Some(drive) = &drive {
                 if let Some(prepared) = more_options.take() {
                     let (prepared, found) = prepared.drive_commands(Duration::ZERO);
@@ -10659,7 +10695,8 @@ impl App {
     /// Handles a message from an open menu. Open with and New, which are Windows' own, fill
     /// their submenus when they open; the items of every menu are set equally far apart.
     fn menu_message(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-        let for_row = menu_row::handle(msg, wparam, lparam);
+        let for_row = menu_keys::handle(msg, wparam, lparam)
+            .or_else(|| menu_row::handle(msg, wparam, lparam));
         if for_row.is_some() || msg == WM_MENUSELECT {
             return for_row;
         }
@@ -11809,7 +11846,8 @@ impl App {
                 let place = unsafe { *(lparam as *const RECT) };
                 self.rescale((wparam & 0xFFFF) as f32 / 96.0, place);
             }
-            WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR | WM_MENUSELECT => {
+            WM_INITMENUPOPUP | WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR | WM_MENUSELECT
+            | WM_ENTERIDLE => {
                 return self.menu_message(msg, wparam, lparam);
             }
             WM_EXITMENULOOP => grey_icons::stop(),
@@ -13135,8 +13173,8 @@ fn pin_text((pins, choice): &(Pins, PinChoice)) -> (PCWSTR, PCWSTR) {
     match (pins, choice) {
         (Pins::Folders, PinChoice::Pin(_)) => (w!("Pin to &Quick access"), w!("\u{E718}")),
         (Pins::Folders, PinChoice::Unpin(_)) => (w!("Unpin from &Quick access"), w!("\u{E77A}")),
-        (Pins::Favourites, PinChoice::Pin(_)) => (w!("Add to Fa&vourites"), w!("\u{E734}")),
-        (Pins::Favourites, PinChoice::Unpin(_)) => (w!("Remove from Fa&vourites"), w!("\u{E8D9}")),
+        (Pins::Favourites, PinChoice::Pin(_)) => (w!("Add to &Favourites"), w!("\u{E734}")),
+        (Pins::Favourites, PinChoice::Unpin(_)) => (w!("Remove from &Favourites"), w!("\u{E8D9}")),
     }
 }
 

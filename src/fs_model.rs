@@ -2992,6 +2992,58 @@ pub fn menu_direction(y: i32, height: i32, top: i32, bottom: i32) -> (bool, bool
     }
 }
 
+// ---- The letters that pick the items of the right-click menu ----
+
+/// The letter that picks a menu item with this text, which is the one after an "&", in upper case.
+pub fn access_key(text: &str) -> Option<char> {
+    let mut letters = text.split('\t').next()?.chars();
+    while let Some(letter) = letters.next() {
+        // Two stand for the character itself.
+        if letter == '&'
+            && let Some(key) = letters.next().filter(|&key| key != '&')
+        {
+            return key.to_uppercase().next();
+        }
+    }
+    None
+}
+
+/// What the badges of items with these letters say. Those that share a letter are numbered.
+pub fn key_badges(keys: &[char]) -> Vec<String> {
+    let keys: Vec<char> = keys.iter().map(char::to_ascii_uppercase).collect();
+    (keys.iter().enumerate())
+        .map(|(index, key)| {
+            let same = |keys: &[char]| keys.iter().filter(|&other| other == key).count();
+            match same(&keys) {
+                1 => key.to_string(),
+                _ => format!("{key}{}", same(&keys[..=index])),
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq)]
+pub enum TypedKey {
+    /// Picks the item with this badge.
+    Picks(usize),
+    /// This is the start of more than one badge, whose number has to be typed.
+    Starts(String),
+    Nothing,
+}
+
+/// What typing a letter or number does, after `before`.
+pub fn typed_key(badges: &[String], before: &str, typed: char) -> TypedKey {
+    let typed: String = typed.to_uppercase().collect();
+    let together = format!("{before}{typed}");
+    if let Some(index) = badges.iter().position(|badge| *badge == together) {
+        TypedKey::Picks(index)
+    } else if badges.iter().any(|badge| badge.starts_with(&together)) {
+        TypedKey::Starts(together)
+    } else {
+        TypedKey::Nothing
+    }
+}
+
 // ---- Other programs' items on the right-click menu ----
 
 /// One of an app's commands for the right-click menu, as the app's manifest declares it.
@@ -5071,6 +5123,38 @@ mod tests {
         // A row icon has space around it.
         let row: Vec<u32> = (0..20 * 21).collect();
         assert_eq!(centre_square(&row, 20, 16)[0], 2 * 20 + 2);
+    }
+
+    #[test]
+    fn access_keys() {
+        assert_eq!(access_key("Sho&w more options"), Some('W'));
+        assert_eq!(access_key("P&roperties\tAlt+Enter"), Some('R'));
+        assert_eq!(access_key("Compress to..."), None);
+        assert_eq!(access_key("Cut && paste"), None);
+        assert_eq!(access_key("Cut && &paste"), Some('P'));
+        assert_eq!(access_key("Open\t&x"), None);
+        assert_eq!(access_key("&"), None);
+    }
+
+    #[test]
+    fn badges_with_the_same_letter_are_numbered() {
+        // Explorer's for a folder: Cut, Copy, Open, Open in Terminal and Show more options.
+        assert_eq!(
+            key_badges(&['t', 'c', 'O', 'T', 'W']),
+            ["T1", "C", "O", "T2", "W"]
+        );
+        assert!(key_badges(&[]).is_empty());
+    }
+
+    #[test]
+    fn typing_a_badge_picks_its_item() {
+        let badges = key_badges(&['t', 'c', 'T']);
+        assert_eq!(typed_key(&badges, "", 'c'), TypedKey::Picks(1));
+        assert_eq!(typed_key(&badges, "", 't'), TypedKey::Starts("T".into()));
+        assert_eq!(typed_key(&badges, "T", '2'), TypedKey::Picks(2));
+        assert_eq!(typed_key(&badges, "T", '3'), TypedKey::Nothing);
+        assert_eq!(typed_key(&badges, "", 'x'), TypedKey::Nothing);
+        assert_eq!(typed_key(&badges, "", '1'), TypedKey::Nothing);
     }
 
     #[test]
