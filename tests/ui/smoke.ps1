@@ -8,7 +8,7 @@ param(
     [switch] $LogShots,
     # Which of the files in the parts folder to run, separated by commas. Each starts and ends with the
     # app showing the test folder, except home, which is last, so any of them can be left out.
-    [string] $Parts = 'files,shortcuts,replace,linux,cloud,menus,extensions,search,taskbar,settings,clicks,network,home'
+    [string] $Parts = 'files,shortcuts,replace,linux,cloud,menus,extensions,search,taskbar,settings,folders,clicks,network,home'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -615,6 +615,11 @@ public static class Native {
     }
 
     // How wide a column of the list is, by its index in the control.
+    // 0 for icons, 1 for details, 2 for small icons and 3 for the list.
+    public static int View(IntPtr main) {
+        return (int)SendMessageW(List(main), 0x108F /* LVM_GETVIEW */, IntPtr.Zero, IntPtr.Zero);
+    }
+
     public static int ColumnWidth(IntPtr main, int index) {
         return (int)SendMessageW(List(main), 0x101D /* LVM_GETCOLUMNWIDTH */, (IntPtr)index, IntPtr.Zero);
     }

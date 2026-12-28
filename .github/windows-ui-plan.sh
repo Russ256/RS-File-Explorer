@@ -8,7 +8,7 @@ set -euo pipefail
 # about as long.
 all='[
   {"name": "files", "parts": "files,shortcuts,linux,cloud,menus,tree,replace"},
-  {"name": "search", "parts": "search,home,drives"},
+  {"name": "search", "parts": "search,home,drives,folders"},
   {"name": "settings", "parts": "extensions,taskbar,settings,clicks,network,share"}
 ]'
 

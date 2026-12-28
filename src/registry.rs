@@ -1,11 +1,11 @@
-//! Reading Windows' registry.
+//! Reading Windows' registry, and emptying keys of it.
 
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{
-    HKEY, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
-    RegOpenKeyExW,
+    HKEY, KEY_ALL_ACCESS, KEY_READ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegDeleteTreeW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
 use windows_sys::core::PCWSTR;
 
@@ -73,4 +73,31 @@ pub fn read_text(root: HKEY, key: &str, name: PCWSTR) -> Option<String> {
     let result =
         unsafe { RegGetValueW(root, key.as_ptr(), name, RRF_RT_REG_SZ, kind, to, &mut size) };
     (result == ERROR_SUCCESS).then(|| from_wide(&value))
+}
+
+pub fn read_bytes(root: HKEY, key: &str, name: PCWSTR) -> Option<Vec<u8>> {
+    let key = wide(key);
+    let kind = RRF_RT_REG_BINARY;
+    let mut size = 0;
+    unsafe {
+        let none = null_mut();
+        RegGetValueW(root, key.as_ptr(), name, kind, none, none.cast(), &mut size);
+        let mut value = vec![0u8; size as usize];
+        let to = value.as_mut_ptr().cast();
+        let result = RegGetValueW(root, key.as_ptr(), name, kind, none, to, &mut size);
+        value.truncate(size as usize);
+        (result == ERROR_SUCCESS && !value.is_empty()).then_some(value)
+    }
+}
+
+/// Deletes all that is in a key, if there is one. The key itself stays, for those that have it open.
+pub fn empty_key(root: HKEY, key: &str) {
+    let mut opened: HKEY = null_mut();
+    unsafe {
+        if RegOpenKeyExW(root, wide(key).as_ptr(), 0, KEY_ALL_ACCESS, &mut opened) == ERROR_SUCCESS
+        {
+            RegDeleteTreeW(opened, null());
+            RegCloseKey(opened);
+        }
+    }
 }

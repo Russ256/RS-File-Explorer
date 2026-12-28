@@ -14,7 +14,9 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, GetKeyState, VK_RETURN,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
@@ -25,6 +27,9 @@ const GENERAL: PCWSTR = 2 as PCWSTR;
 const VIEW_TAB: PCWSTR = 3 as PCWSTR;
 const SEARCH_TAB: PCWSTR = 4 as PCWSTR;
 const LIST: i32 = 100;
+const APPLY_TO_FOLDERS: i32 = 101;
+const RESET_FOLDERS: i32 = 102;
+const VIEWS_PICTURE: i32 = 103;
 const SAME_WINDOW: i32 = 110;
 const OWN_WINDOW: i32 = 111;
 const SINGLE_CLICK: i32 = 120;
@@ -48,6 +53,7 @@ const FILE_CONTENTS_BOX: i32 = 133;
 /// The pictures beside the choices of window and of click, and the icons of shell32.dll that
 /// Explorer has there: one window or several, and a hand or an arrow.
 const WINDOW_PICTURE: i32 = 112;
+const VIEWS_ICON: PCWSTR = 20 as PCWSTR;
 const CLICK_PICTURE: i32 = 124;
 const ONE_WINDOW_ICON: PCWSTR = 184 as PCWSTR;
 const WINDOWS_ICON: PCWSTR = 185 as PCWSTR;
@@ -66,17 +72,17 @@ const SINGLE_CLICK_BIT: isize = 15;
 /// The tick boxes on the Search tab. They are Windows' own settings and not in `Options`, so
 /// their bits come after those of `Options::ticks`.
 const SEARCH_BOXES: [(isize, i32, WindowsSetting); 4] = [
-    (20, NO_INDEX_BOX, NO_INDEX),
-    (21, SYSTEM_FILES_BOX, SYSTEM_FILES),
-    (22, ARCHIVES_BOX, ARCHIVES),
-    (23, FILE_CONTENTS_BOX, FILE_CONTENTS),
+    (21, NO_INDEX_BOX, NO_INDEX),
+    (22, SYSTEM_FILES_BOX, SYSTEM_FILES),
+    (23, ARCHIVES_BOX, ARCHIVES),
+    (24, FILE_CONTENTS_BOX, FILE_CONTENTS),
 ];
 /// Where a dialog has room for a number of ours, which windows-sys doesn't say.
 pub const DWLP_USER: i32 = 2 * size_of::<isize>() as i32;
 
 /// The list on the View tab, laid out like Advanced settings in Explorer's Folder Options, whose
 /// words the shared ones have. Each has its place in `Options::ticks`, or None for a heading.
-const LISTED: [(Option<isize>, PCWSTR); 17] = [
+const LISTED: [(Option<isize>, PCWSTR); 18] = [
     (None, w!("Files and folders")),
     (
         Some(SHARE_BIT),
@@ -100,6 +106,7 @@ const LISTED: [(Option<isize>, PCWSTR); 17] = [
     (None, w!("Navigation pane")),
     (Some(9), w!("Always show availability status")),
     (None, w!("Only in this app")),
+    (Some(20), w!("Remember each folder's view settings")),
     (
         Some(10),
         w!("Show a calendar in the filters of date columns"),
@@ -127,6 +134,7 @@ const DRIVE_VIEW: PCWSTR = w!("DriveView");
 const DRIVE_COLUMNS: PCWSTR = w!("DriveColumns");
 const DRIVE_WIDTHS: PCWSTR = w!("DriveColumnWidths");
 const HOME_CONTENT: PCWSTR = w!("HomeContent");
+const FOLDER_VIEWS: PCWSTR = w!("FolderViews");
 const SEARCH: PCWSTR = w!("SearchOptions");
 const SPLITTER: PCWSTR = w!("SplitterPosition");
 
@@ -166,8 +174,11 @@ pub struct Options {
     /// Show the pane on the left, with the Quick access links and the tree. On unless turned
     /// off, which is done from the View menu.
     pub navigation_pane: bool,
+    /// Show each folder as it was shown last (see `folder_views.rs`), and not all of them in the
+    /// same way. On unless turned off.
+    pub folder_views: bool,
     /// The columns of the contents pane, picked from the menu on its headings and
-    /// reordered by dragging them.
+    /// reordered by dragging them. With `folder_views`, only of folders without their own.
     pub columns: Columns,
     /// How wide the columns are.
     pub widths: Widths,
@@ -206,6 +217,7 @@ impl Options {
                 frequent: number(SHOW_FREQUENT).is_none_or(|value| value != 0),
             },
             navigation_pane: number(NAVIGATION_PANE).is_none_or(|value| value != 0),
+            folder_views: number(FOLDER_VIEWS).is_none_or(|value| value != 0),
             columns: number(COLUMNS).map_or(Columns::default(), Columns::from_bits),
             widths: read(WIDTHS, RRF_RT_REG_BINARY).map_or(Widths::default(), Widths::from_bytes),
             drive_columns: number(DRIVE_COLUMNS)
@@ -229,6 +241,7 @@ impl Options {
         let show_recent = u32::from(self.privacy.recent).to_le_bytes();
         let show_frequent = u32::from(self.privacy.frequent).to_le_bytes();
         let navigation_pane = u32::from(self.navigation_pane).to_le_bytes();
+        let folder_views = u32::from(self.folder_views).to_le_bytes();
         // The settings first, so that a window that sees `SHARE` off finds them.
         let saved = (self.share || self.explorer.save_own())
             && write(SHARE, REG_DWORD, &share)
@@ -242,6 +255,7 @@ impl Options {
             && write(SHOW_RECENT, REG_DWORD, &show_recent)
             && write(SHOW_FREQUENT, REG_DWORD, &show_frequent)
             && write(NAVIGATION_PANE, REG_DWORD, &navigation_pane)
+            && write(FOLDER_VIEWS, REG_DWORD, &folder_views)
             && write(COLUMNS, REG_QWORD, &self.columns.bits().to_le_bytes())
             // An older version of the app can't read more than it had columns.
             && write(WIDTHS, REG_BINARY, &self.widths.to_bytes()[..Widths::FOLDER_BYTES])
@@ -279,7 +293,7 @@ impl Options {
     }
 
     /// What can be picked in the dialog, in the order that `LISTED` counts in.
-    fn ticks(&mut self) -> [&mut bool; 20] {
+    fn ticks(&mut self) -> [&mut bool; 21] {
         let [a, b, c, d, e, f, g, h, i, j] = self.explorer.all();
         let own = [
             &mut self.calendar,
@@ -292,9 +306,12 @@ impl Options {
             &mut self.start_at_home,
             &mut self.privacy.recent,
             &mut self.privacy.frequent,
+            &mut self.folder_views,
         ];
-        let [k, l, m, n, o, p, q, r, s, t] = own;
-        [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t]
+        let [k, l, m, n, o, p, q, r, s, t, u] = own;
+        [
+            a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u,
+        ]
     }
 }
 
@@ -476,7 +493,8 @@ pub fn watch_explorer(window: HWND) {
     });
 }
 
-/// The view last picked in any window, which new windows start with. It isn't one of the
+/// The view last picked in any window, which new windows start with, or with
+/// `Options::folder_views`, folders without a view of their own. It isn't one of the
 /// `Options`, so that windows side by side can each have their own.
 pub fn load_view() -> View {
     read(VIEW, RRF_RT_REG_DWORD)
@@ -720,6 +738,12 @@ pub fn save_searching(bits: isize, on_tab: isize) -> Option<bool> {
 pub const WM_OPTIONS_PICKED: u32 = WM_APP + 15;
 /// Sent to the same window when Clear is clicked, which doesn't wait for OK, as in Explorer.
 pub const WM_CLEAR_HISTORY: u32 = WM_APP + 16;
+/// Sent to the same window to ask whether the folder it shows has a look that can be given to others,
+/// with `VIEWS_ASK`, and for Apply to Folders and Reset Folders, which don't wait for OK either.
+pub const WM_FOLDER_VIEWS: u32 = WM_APP + 26;
+pub const VIEWS_ASK: usize = 0;
+pub const VIEWS_APPLY: usize = 1;
+pub const VIEWS_RESET: usize = 2;
 
 /// Shows the Folder Options dialog over `owner`, until it is closed.
 pub fn show_dialog(owner: HWND, mut options: Options) {
@@ -763,7 +787,8 @@ fn has(page: HWND, control: i32) -> bool {
 fn read_page(page: HWND) -> (isize, isize) {
     if has(page, LIST) {
         let list = unsafe { GetDlgItem(page, LIST) };
-        return (read_list(list), (1 << OWN_WINDOW_BIT) - 1);
+        let listed = LISTED.iter().filter_map(|&(bit, _)| bit);
+        return (read_list(list), listed.map(|bit| 1 << bit).sum());
     }
     let choices = CHOICES.iter().map(|&(bit, on, _)| (bit, on));
     let boxes = SEARCH_BOXES.iter().map(|&(bit, on, _)| (bit, on));
@@ -935,6 +960,12 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                     show_choices(page, bits);
                 } else if !list.is_null() {
                     fill_list(list, bits);
+                    set_picture(page, VIEWS_PICTURE, Some(VIEWS_ICON));
+                    let window = GetWindow(sheet, GW_OWNER);
+                    let can_use = SendMessageW(window, WM_FOLDER_VIEWS, VIEWS_ASK, 0) as i32;
+                    for button in [APPLY_TO_FOLDERS, RESET_FOLDERS] {
+                        EnableWindow(GetDlgItem(page, button), can_use);
+                    }
                 } else {
                     for (bit, button, _) in SEARCH_BOXES {
                         CheckDlgButton(page, button, (bits >> bit & 1) as u32);
@@ -943,9 +974,39 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                 SetWindowLongPtrW(page, DWLP_USER, read_page(page).0);
                 1
             }
+            // Windows has Enter press a button of the tab that had the focus before. It is for OK.
+            WM_COMMAND
+                if [CLEAR, APPLY_TO_FOLDERS, RESET_FOLDERS].contains(&(wparam as i32))
+                    && GetFocus() != lparam as HWND
+                    && GetKeyState(VK_RETURN.into()) < 0 =>
+            {
+                PostMessageW(sheet, PSM_PRESSBUTTON, PSBTN_OK as usize, 0);
+                1
+            }
             // The high half is what happened to the button: 0 for a click.
             WM_COMMAND if wparam == CLEAR as usize => {
                 SendMessageW(GetWindow(sheet, GW_OWNER), WM_CLEAR_HISTORY, 0, 0);
+                1
+            }
+            WM_COMMAND if [APPLY_TO_FOLDERS, RESET_FOLDERS].contains(&(wparam as i32)) => {
+                let (question, what) = match wparam as i32 {
+                    APPLY_TO_FOLDERS => (
+                        w!(
+                            "Do you want all folders of this type to match this folder's view settings?"
+                        ),
+                        VIEWS_APPLY,
+                    ),
+                    _ => (
+                        w!(
+                            "Do you want to reset all folders of this type to the default view settings?"
+                        ),
+                        VIEWS_RESET,
+                    ),
+                };
+                let look = MB_YESNO | MB_ICONINFORMATION;
+                if MessageBoxW(sheet, question, w!("Folder Views"), look) == IDYES {
+                    SendMessageW(GetWindow(sheet, GW_OWNER), WM_FOLDER_VIEWS, what, 0);
+                }
                 1
             }
             // Makes Apply available if there is something to apply.
@@ -966,6 +1027,10 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                 set_picture(page, WINDOW_PICTURE, None);
                 set_picture(page, CLICK_PICTURE, None);
                 set_picture(page, PRIVACY_PICTURE, None);
+                1
+            }
+            WM_DESTROY if !list.is_null() => {
+                set_picture(page, VIEWS_PICTURE, None);
                 1
             }
             WM_NOTIFY => {
@@ -995,6 +1060,20 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                     }
                     TVN_KEYDOWN => {
                         PostMessageW(page, WM_TICKED, 0, 0);
+                        false
+                    }
+                    // Starts in the list, not on the first button, which Enter would press.
+                    PSN_QUERYINITIALFOCUS if !list.is_null() => {
+                        SetWindowLongPtrW(page, DWLP_MSGRESULT as i32, list as isize);
+                        return 1;
+                    }
+                    // So a button used before shouldn't look as if Enter presses it.
+                    NM_SETFOCUS if wparam == LIST as usize => {
+                        for button in [APPLY_TO_FOLDERS, RESET_FOLDERS] {
+                            let button = GetDlgItem(page, button);
+                            PostMessageW(button, BM_SETSTYLE, BS_PUSHBUTTON as usize, 1);
+                        }
+                        PostMessageW(sheet, DM_SETDEFID, IDOK as usize, 0);
                         false
                     }
                     // The headings can't be closed,

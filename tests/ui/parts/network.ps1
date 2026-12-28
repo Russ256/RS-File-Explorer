@@ -419,6 +419,8 @@ try {
         Check 'in the old style too' { Test-OldMenu }
         Save-Screen '34-device-menu'
         Click-Menu 'View device webpage'
+        # The browser can take long the first time.
+        Wait-For { $pretend.Visits -gt 0 } 30 | Out-Null
         Check 'and its page can be opened from that' { $pretend.Visits -gt 0 }
         Wait-For { [Native]::GetForegroundWindow() -ne $app.MainWindowHandle } | Out-Null
         Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

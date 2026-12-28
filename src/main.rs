@@ -24,6 +24,8 @@ mod drives;
 mod extensions;
 #[cfg(windows)]
 mod filter;
+#[cfg(windows)]
+mod folder_views;
 mod fs_model;
 #[cfg(windows)]
 mod grey_icons;
