@@ -79,6 +79,7 @@ use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, Pins, QuickLink};
 use crate::recycle;
 use crate::search;
+use crate::share;
 use crate::shortcuts;
 use crate::transfer;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
@@ -335,6 +336,7 @@ const MENU_TAR: i32 = 21;
 const MENU_COMPRESS_MORE: i32 = 22;
 /// Expand or Collapse, in the tree.
 const MENU_BRANCH: i32 = 23;
+const MENU_SHARE: i32 = 24;
 /// The first of a drive's commands, such as Format.
 const MENU_DRIVE: i32 = 100;
 /// The row of buttons, which gives the command of the one picked instead.
@@ -8204,6 +8206,16 @@ impl App {
             }
     }
 
+    /// Whether Windows can share a target: only files, as in Explorer.
+    fn can_share(&self, target: Target) -> bool {
+        if !matches!(target, Target::Item(_)) || self.archived_selected() {
+            return false;
+        }
+        let items = self.selected_list_items();
+        let folders: Vec<bool> = items.iter().map(|&(_, is_folder)| is_folder).collect();
+        fs_model::can_share(&folders)
+    }
+
     /// Paths of every selected item in the list.
     fn selected_list_paths(&self) -> Vec<PathBuf> {
         let items = self.selected_list_items();
@@ -9537,6 +9549,7 @@ impl App {
             (MENU_7Z, _) => self.send_on(target, Errand::CompressTo7z),
             (MENU_TAR, _) => self.send_on(target, Errand::CompressToTar),
             (MENU_COMPRESS_MORE, _) => self.send_on(target, Errand::CompressMore),
+            (MENU_SHARE, _) => self.share(target),
             _ => {}
         }
     }
@@ -9569,6 +9582,14 @@ impl App {
         let paths = self.menu_paths(target);
         if !paths.is_empty() {
             classic_menu::send_on(self.main, WM_CLASSIC_MADE, errand, &paths);
+        }
+    }
+
+    /// Shows Windows' window for sharing files.
+    fn share(&self, target: Target) {
+        if !share::show(self.main, &self.menu_paths(target)) {
+            let text = w!("Windows can't share this.");
+            unsafe { MessageBoxW(self.main, text, w!("Share"), MB_OK | MB_ICONERROR) };
         }
     }
 
@@ -9683,6 +9704,7 @@ impl App {
                 self.create_shortcuts(&self.menu_paths(target), None)
             }
             Some(ShellCommand::Rename) => self.start_rename(target),
+            Some(ShellCommand::Share) => self.share(target),
             Some(ShellCommand::Delete) => self.delete(target),
             Some(ShellCommand::Undo) => self.undo(),
             None => {}
@@ -9728,6 +9750,7 @@ impl App {
                 paste: self.paste_destination(target).is_some(),
                 paste_shortcut: self.paste_destination(target).is_some() && self.has_copied_files(),
                 link: !background && !is_this_pc && !self.archived_selected(),
+                share: self.can_share(target),
             },
             paths,
         };
@@ -9760,6 +9783,9 @@ impl App {
         }
         if can_rename {
             buttons.push(button(MENU_RENAME, w!("\u{E8AC}"), w!("Rename"), b'm'));
+        }
+        if self.can_share(target) {
+            buttons.push(button(MENU_SHARE, w!("\u{E72D}"), w!("Share"), b's'));
         }
         if can_change {
             buttons.push(button(MENU_DELETE, w!("\u{E74D}"), w!("Delete"), b'd'));
