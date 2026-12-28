@@ -1,0 +1,10 @@
+# The C runtime. Without this, the program needs the Visual C++ files, which not all PCs have. With
+# `crt-static` alone, it has a copy of the whole runtime in it, although Windows 10 and later have
+# most of it themselves (ucrtbase.dll): the two others have that part used, which makes the program
+# about 80 KB smaller. Microsoft calls this the hybrid CRT.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/NODEFAULTLIB:libucrt.lib",
+    "-C", "link-arg=/DEFAULTLIB:ucrt.lib",
+]

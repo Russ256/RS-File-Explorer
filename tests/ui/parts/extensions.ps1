@@ -156,6 +156,13 @@ try {
     Click-Item 'one.txt' -Right
     Click-Menu 'Show more options'
     Wait-OldMenu
+    # Windows gives the app the key if it doesn't let the menu's process be in front.
+    [Native]::PostKey($app.MainWindowHandle, 0x1B)
+    Check 'Escape closes the menu also if the app gets the key' { -not (Get-Names) }
+    Check 'and the app goes on' { Find-Item 'one.txt' }
+    Click-Item 'one.txt' -Right
+    Click-Menu 'Show more options'
+    Wait-OldMenu
     Click-Menu 'Rename'
     Wait-Naming
     Send-Keys 'renamed{ENTER}'

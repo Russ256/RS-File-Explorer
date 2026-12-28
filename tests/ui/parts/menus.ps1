@@ -122,6 +122,35 @@ Check 'a long name out of sight does not count' { (Get-Widths)[0] -lt 200 }
 Write-Host "      widths: $(Get-Widths)"
 Check 'and the heading is not cut off' { (Get-Widths)[0] -gt 50 }
 Save-Screen '16-column-fitted-to-short-names'
+# The list stays where it is.
+function Get-Place { [Native]::ListPlace($app.MainWindowHandle) }
+Click-Item '1.txt'
+Send-Keys '{PGDN}{PGDN}{PGDN}'
+$top, $focused, $selected, $count = Get-Place
+Write-Host "      at ${top}: item $focused of $count"
+Check 'the list is scrolled down' { $top -gt 5 -and $selected -eq 1 -and $count -eq 100 }
+Send-Keys '{F5}'
+Check 'F5 leaves the list and the selection where they were' {
+    "$(Get-Place)" -eq "$top $focused $selected $count"
+}
+Send-Keys '{DELETE}'
+Check 'and so does deleting an item, with the next one in its place' {
+    "$(Get-Place)" -eq "$top $focused 0 99"
+}
+Write-Host "      now $(Get-Place)"
+Save-Screen '16-place-after-delete'
+Send-Keys '^z'
+Check 'and undoing that' { $now = Get-Place; $now[0] -eq $top -and $now[2] -eq 0 -and $now[3] -eq 100 }
+Write-Host "      now $(Get-Place)"
+Set-Content "$folder\pasted.txt" 'x'
+Set-Clipboard -Path "$folder\pasted.txt"
+Send-Keys '^v'
+Check 'and pasting' {
+    $now = Get-Place
+    (Test-Path "$many\pasted.txt") -and $now[0] -eq $top -and $now[2] -eq 0 -and $now[3] -eq 101
+}
+Write-Host "      now $(Get-Place)"
+Remove-Item "$folder\pasted.txt"
 Send-Keys '%{LEFT}'
 Check 'back in the folder' { Find-Item 'Many' }
 Remove-Item -Recurse $many
