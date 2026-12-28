@@ -854,6 +854,10 @@ struct App {
     drop_image: dnd::DropImage,
     /// Whether the drag is with the right mouse button, which ends in a menu.
     drop_right: Cell<bool>,
+    /// Whether what is dragged are all folders, once that was needed.
+    drop_folders: Cell<Option<bool>>,
+    /// See `set_pin_mark`.
+    pin_mark: Cell<bool>,
     drop_files: RefCell<Vec<PathBuf>>,
     /// The data being dragged over us (valid from DragEnter to DragLeave or Drop), and the
     /// "Move to ..." text last put under its picture.
@@ -8847,7 +8851,7 @@ impl App {
             return None;
         }
         let path = self.folder_of(target)?;
-        let is_share = fs_model::network_path(&path)?.len() == 2;
+        let is_share = fs_model::is_share(&path);
         is_share.then(|| path.to_string_lossy().into_owned())
     }
 
@@ -10853,15 +10857,27 @@ impl App {
     /// A drag started on the tree or list: drags the selected items (or the tree's folder)
     /// with the shell's own data object, so they can be dropped here or in other apps.
     fn begin_drag(&self, target: Target) {
-        let paths = self.paths_for_clipboard(target);
+        let mut paths = self.paths_for_clipboard(target);
+        let mut allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        if self.has_only_shell_menu(target) || self.is_server(target) {
+            // Computers, devices and printers.
+            paths = self.menu_paths(target);
+            paths = paths.iter().map(|path| self.with_id_list(path)).collect();
+            allowed = DROPEFFECT_LINK;
+        } else if !paths.is_empty() && paths.iter().all(|path| fs_model::is_share(path)) {
+            allowed = DROPEFFECT_COPY | DROPEFFECT_LINK;
+        }
         if paths.is_empty() {
             return;
         }
         let Some(data) = dnd::data_object_for(&paths) else {
             return;
         };
-        dnd::drag(self.main, data.0, &paths);
+        dnd::drag(self.main, data.0, &paths, allowed);
         drop(data);
+        if allowed & DROPEFFECT_MOVE == 0 {
+            return;
+        }
         // A drop on another app (Explorer, say) may move or delete the items, maybe in the
         // background: look now and again in a moment.
         *self.dragged_out.borrow_mut() = paths;
@@ -11022,6 +11038,60 @@ impl App {
         }
     }
 
+    /// Whether folders that are dropped at `point` are pinned to Quick access, as in Explorer: on
+    /// Home, or between the links. Returns what to highlight then.
+    fn pin_place(&self, pane: HWND, point: POINT) -> Option<(HWND, isize)> {
+        if pane != self.tree || !self.options.get().quick_access {
+            return None;
+        }
+        let item = self.tree_item_at(self.tree, point);
+        match self.target_of(item)? {
+            Target::Home => Some((self.tree, item)),
+            Target::Quick(_) => {
+                let mut client = point;
+                unsafe { ScreenToClient(self.tree, &mut client) };
+                let row = tree_item_rect(self.tree, item, false)?;
+                fs_model::is_between_rows(client.y - row.top, row.bottom - row.top)
+                    .then_some((null_mut(), -1))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether what is being dragged can be pinned: folders and computers, not all of them pinned
+    /// already.
+    fn can_pin_dropped(&self) -> bool {
+        let links = self.quick_links.borrow();
+        let is_pinned = |path: &PathBuf| {
+            let mut pinned = links.iter().filter(|link| link.pinned);
+            pinned.any(|link| recycle::same_path(&link.path, path))
+        };
+        let files = self.drop_files.borrow();
+        if files.iter().all(is_pinned) {
+            return false;
+        }
+        if self.drop_folders.get().is_none() {
+            // Not sooner, as this can take a moment for many items.
+            let only_folders = unsafe { dnd::has_only_folders(self.drop_data.get()) };
+            self.drop_folders.set(Some(only_folders));
+        }
+        self.drop_folders.get() == Some(true)
+    }
+
+    /// Shows where a pinned folder will be: Windows adds it after the others.
+    fn set_pin_mark(&self, show: bool) {
+        if self.pin_mark.replace(show) == show {
+            return;
+        }
+        let pinned = (self.quick_links.borrow().iter()).rposition(|link| link.pinned);
+        let last = pinned.map_or(0, |index| self.root(index as isize));
+        self.drop_image.show(false);
+        let item = if show { last } else { 0 };
+        send(self.tree, TVM_SETINSERTMARK, 1, item);
+        unsafe { UpdateWindow(self.tree) };
+        self.drop_image.show(true);
+    }
+
     /// Where the dragged files would go at `point`, and whether they'd be copied or moved.
     fn drop_plan(
         &self,
@@ -11030,6 +11100,13 @@ impl App {
         point: POINT,
         allowed: DROPEFFECT,
     ) -> (Option<PathBuf>, DropAction, (HWND, isize)) {
+        if let Some(highlight) = self.pin_place(pane, point) {
+            let can = allowed & DROPEFFECT_LINK != 0 && self.can_pin_dropped();
+            return match can {
+                true => (None, DropAction::Pin, highlight),
+                false => (None, DropAction::None, (null_mut(), -1)),
+            };
+        }
         let (folder, highlight) = self.drop_folder_at(pane, point);
         let keys = fs_model::DropKeys {
             ctrl: keys & dnd::MK_CONTROL != 0,
@@ -11084,8 +11161,11 @@ impl App {
         unsafe {
             let menu = CreatePopupMenu();
             for (id, (action, text, can)) in (1..).zip(items) {
-                let enabled = can && allowed & drop_effect(action) != 0;
-                let state = if enabled { MF_ENABLED } else { MF_GRAYED };
+                // As for a computer, which can only have a shortcut.
+                if allowed & drop_effect(action) == 0 {
+                    continue;
+                }
+                let state = if can { MF_ENABLED } else { MF_GRAYED };
                 AppendMenuW(menu, MF_STRING | state, id, text);
                 if action == usual {
                     SetMenuDefaultItem(menu, id as u32, 0);
@@ -11115,10 +11195,11 @@ impl App {
             DropAction::Copy => (dnd::DROPIMAGE_COPY, "Copy to %1"),
             DropAction::Move => (dnd::DROPIMAGE_MOVE, "Move to %1"),
             DropAction::Link => (dnd::DROPIMAGE_LINK, "Create link in %1"),
+            DropAction::Pin => (dnd::DROPIMAGE_LINK, "Pin to Quick access"),
             DropAction::None => (dnd::DROPIMAGE_NONE, ""),
         };
         if changed {
-            let insert = if action == DropAction::None {
+            let insert = if matches!(action, DropAction::None | DropAction::Pin) {
                 String::new()
             } else {
                 display_name(&key.1)
@@ -11145,7 +11226,8 @@ impl App {
                 point,
                 allowed,
             } => {
-                *self.drop_files.borrow_mut() = unsafe { dnd::dropped_files(data) };
+                *self.drop_files.borrow_mut() = unsafe { dnd::dropped_items(data) };
+                self.drop_folders.set(None);
                 self.drop_hover.set((0, None));
                 self.drop_data.set(data);
                 self.drop_right.set(keys & dnd::MK_RBUTTON != 0);
@@ -11155,6 +11237,7 @@ impl App {
                 let effect = drop_effect(action);
                 self.set_drop_text(action, folder.as_deref());
                 self.drop_image.enter(pane, data, point, effect);
+                self.set_pin_mark(action == DropAction::Pin);
                 // Only once the helper has the picture: highlighting hides and re-shows the
                 // picture (IDropTargetHelper::Show), and doing that before DragEnter left it
                 // without its text when a drag came back into the window over a folder.
@@ -11169,6 +11252,7 @@ impl App {
                 let (folder, action, highlight) = self.drop_plan(pane, keys, point, allowed);
                 self.set_drop_text(action, folder.as_deref());
                 self.set_drop_highlight(highlight);
+                self.set_pin_mark(action == DropAction::Pin);
                 self.drag_assist(pane, point, self.drop_folder_at(pane, point).1);
                 let effect = drop_effect(action);
                 self.drop_image.over(point, effect);
@@ -11176,6 +11260,7 @@ impl App {
             }
             DropEvent::Leave => {
                 self.set_drop_highlight((null_mut(), -1));
+                self.set_pin_mark(false);
                 self.clear_drop_text();
                 self.drop_image.leave();
                 self.drop_files.borrow_mut().clear();
@@ -11189,6 +11274,7 @@ impl App {
             } => {
                 let (folder, mut action, _) = self.drop_plan(pane, keys, point, allowed);
                 self.set_drop_highlight((null_mut(), -1));
+                self.set_pin_mark(false);
                 self.clear_drop_text();
                 self.drop_image.drop(data, point, drop_effect(action));
                 if self.drop_right.replace(false)
@@ -11212,6 +11298,10 @@ impl App {
                     }
                     (Some(folder), DropAction::Link) => {
                         self.create_shortcuts(&files, Some(&folder));
+                        DROPEFFECT_LINK
+                    }
+                    (_, DropAction::Pin) => {
+                        self.change_pins((Pins::Folders, PinChoice::Pin(files)));
                         DROPEFFECT_LINK
                     }
                     _ => DROPEFFECT_NONE,
@@ -12785,7 +12875,7 @@ fn drop_effect(action: DropAction) -> DROPEFFECT {
         DropAction::None => DROPEFFECT_NONE,
         DropAction::Copy => DROPEFFECT_COPY,
         DropAction::Move => DROPEFFECT_MOVE,
-        DropAction::Link => DROPEFFECT_LINK,
+        DropAction::Link | DropAction::Pin => DROPEFFECT_LINK,
     }
 }
 
@@ -13964,6 +14054,8 @@ pub fn run() {
             cut: RefCell::new(Vec::new()),
             drop_image: dnd::DropImage::new(),
             drop_right: Cell::new(false),
+            drop_folders: Cell::new(None),
+            pin_mark: Cell::new(false),
             drop_files: RefCell::new(Vec::new()),
             drop_data: Cell::new(null_mut()),
             drop_text: RefCell::new((DropAction::None, PathBuf::new())),

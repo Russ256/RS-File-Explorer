@@ -50,6 +50,30 @@ function Test-MoreProperties([string] $name) {
     Check 'and the keys are for the list again after that' { [Native]::Keyboard($app.MainWindowHandle) -like 'focus: SysListView32*' }
 }
 
+# Drags something from Network to a folder and to the desktop, which both get a shortcut.
+function Test-DragLinks([string] $name, [string] $link, [switch] $CanCopy) {
+    $onDesktop = Join-Path ([Environment]::GetFolderPath('Desktop')) $link
+    Drag-Item $name (Split-Path $folder -Leaf) "34-dragging-$($name -replace '\W+', '-')" -InTree
+    Check "$name dropped on a folder makes a shortcut" { Test-Path -LiteralPath "$folder\$link" }
+    Undo-Last
+    Check 'which can be undone' { -not (Test-Path -LiteralPath "$folder\$link") }
+    if (-not $CanCopy) {
+        Drag-Item $name (Split-Path $folder -Leaf) '34-dragging-with-ctrl' -InTree -keys 0x11
+        Check "but $name can't be copied" { -not (Test-Path -LiteralPath "$folder\$link") }
+    }
+    # The desktop, under the window.
+    (New-Object -ComObject Shell.Application).MinimizeAll()
+    Wait-For { [Native]::Restore($app.MainWindowHandle) } | Out-Null
+    Focus-App
+    $height = [Native]::SetHeight($app.MainWindowHandle, 420)
+    Wait-Quiet
+    Drag-ItemTo $name 860 640 '34-dragging-to-desktop'
+    Check "$name dropped on the desktop makes a shortcut there" { Test-Path -LiteralPath $onDesktop }
+    Remove-Item -LiteralPath $onDesktop -ErrorAction SilentlyContinue
+    [Native]::SetHeight($app.MainWindowHandle, $height) | Out-Null
+    Focus-App
+}
+
 # The buttons of Windows' question about public networks.
 function Find-Answer([string] $name) {
     $front = [Native]::GetForegroundWindow()
@@ -193,6 +217,18 @@ try {
         Save-Screen '32-pinned-computer'
         Click-Menu 'Unpin from Quick access'
         Check 'which takes it away again' { -not (Get-PinnedComputers) -and -not (Test-ComputerLink $computer) }
+        Test-DragLinks $computer "$computer - Shortcut.lnk"
+        Drag-Item $computer (Split-Path $folder -Leaf) '34-dragging-right' -InTree -Right
+        Check 'the right button offers nothing but a shortcut' { "$(Get-Names)" -eq 'Create shortcuts here Cancel' }
+        Send-Keys '{ESC}'
+        Drag-Item $computer 'Home' '34-dragging-to-home' -InTree
+        Check 'a computer dropped on Home is pinned' {
+            (Get-PinnedComputers) -contains "\\$computer" -and (Test-ComputerLink $computer)
+        }
+        Click-Item $computer -Right
+        Click-Menu 'Unpin from Quick access'
+        Check 'and can be unpinned' { -not (Get-PinnedComputers) }
+        Click-InTree 'Network'
         Click-InTree $computer -Right
         Check "but the app's in the navigation pane" {
             (Find-MenuItem 'Open in new window') -and (Find-MenuItem 'Show more options') -and
@@ -229,6 +265,8 @@ try {
     Send-Keys '{ESC}'
     Click-Item $sharedName
     Test-MoreProperties $sharedName
+    Test-DragLinks $sharedName "$sharedName ($computer) - Shortcut.lnk" -CanCopy
+    Click-Item $sharedName
     Send-Keys '{DELETE}'
     Send-Keys '{F2}'
     Check 'nor renamed' { -not [Native]::Naming($app.MainWindowHandle) -and (Test-Path "$folder\one.txt") }
@@ -395,6 +433,9 @@ try {
         Check 'and the mouse is as usual again' { -not [Native]::IsStarting() }
         [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
         Focus-App
+        Test-DragLinks 'Pretend router' 'Pretend router - Shortcut.lnk'
+        Drag-Item 'Pretend router' 'Home' '34-dragging-device-to-home' -InTree
+        Check "but a device can't be pinned" { -not [Native]::MessageText('Quick access') }
         # As in Explorer, Windows offers the desktop, as Network can't have one.
         $deviceLink = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Pretend router*.lnk'
         Click-Item 'Pretend router' -Right
@@ -466,6 +507,7 @@ try {
     Check 'a shared printer can be connected to' { Find-MenuItem 'Connect...' }
     Save-Screen '34-printer-menu'
     Send-Keys '{ESC}'
+    Test-DragLinks $sharedPrinter "$sharedPrinter ($computer) - Shortcut.lnk"
 
     # A shared folder with a drive letter.
     net use Y: "\\$computer\$sharedName" /persistent:no | Out-Null

@@ -365,6 +365,11 @@ public static class Native {
     }
 
     // Makes the window this tall, and returns how tall it was.
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int how);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    // Shows the window again when Windows has minimized it, which it does a moment after it was told.
+    public static bool Restore(IntPtr main) { return IsIconic(main) && ShowWindow(main, 9 /* SW_RESTORE */); }
+
     public static int SetHeight(IntPtr main, int height) {
         RECT rect;
         GetWindowRect(main, out rect);

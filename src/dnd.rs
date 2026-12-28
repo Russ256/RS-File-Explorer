@@ -26,11 +26,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::{GUID, HRESULT};
 
-use crate::com::{Com, IID_IUNKNOWN, get, method, release, same_guid, wide_path};
+use crate::com::{Com, IID_IUNKNOWN, get, get_text, id_list_of, method, release, same_guid};
+use crate::fs_model;
+use crate::quick::{SFGAO_FOLDER, SFGAO_STREAM};
 
 pub const IID_IDROPTARGET: GUID = GUID::from_u128(0x00000122_0000_0000_c000_000000000046);
 pub const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
 const CLSID_DRAGDROPHELPER: GUID = GUID::from_u128(0x4657278a_411b_11d2_839a_00c04fd918d0);
+const IID_ISHELLITEMARRAY: GUID = GUID::from_u128(0xb63ea76d_1f85_456f_a19c_48159efa858b);
 const IID_IDROPTARGETHELPER: GUID = GUID::from_u128(0x4657278b_411b_11d2_839a_00c04fd918d0);
 const IID_IDRAGSOURCEHELPER2: GUID = GUID::from_u128(0x83e07d0d_0c5f_4163_bf1a_60b274051e40);
 /// IDragSourceHelper2::SetFlags: show the drop target's "Move to ..." text on the image.
@@ -73,8 +76,73 @@ pub unsafe fn hdrop_paths(drop: HDROP) -> Vec<PathBuf> {
     paths
 }
 
-/// The files and folders in a dragged data object; empty if it carries none (e.g. text).
-pub unsafe fn dropped_files(data: *mut c_void) -> Vec<PathBuf> {
+/// The items in a dragged data object, as an IShellItemArray.
+unsafe fn dropped_array(data: *mut c_void) -> Option<Com> {
+    get(|out| unsafe { SHCreateShellItemArrayFromDataObject(data, &IID_ISHELLITEMARRAY, out) }).ok()
+}
+
+/// What is in a dragged data object: the paths of files, folders and computers, and for what only
+/// the shell knows its item ID list (`fs_model::ID_LIST`). Empty if it carries none (e.g. text).
+pub unsafe fn dropped_items(data: *mut c_void) -> Vec<PathBuf> {
+    let files = unsafe { dropped_files(data) };
+    if !files.is_empty() || data.is_null() {
+        return files;
+    }
+    let mut found = Vec::new();
+    unsafe {
+        let Some(items) = dropped_array(data) else {
+            return found;
+        };
+        // IShellItemArray::GetCount and GetItemAt
+        type Count = unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT;
+        type ItemAt = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT;
+        let (count_of, item_at): (Count, ItemAt) = (method(items.0, 7), method(items.0, 8));
+        let mut count = 0;
+        count_of(items.0, &mut count);
+        for index in 0..count {
+            let Ok(item) = get(|out| item_at(items.0, index, out)) else {
+                return Vec::new();
+            };
+            let mut id_list: *mut ITEMIDLIST = null_mut();
+            if SHGetIDListFromObject(item.0, &mut id_list) < 0 {
+                return Vec::new();
+            }
+            let name =
+                get_text(|text| SHGetNameFromIDList(id_list, SIGDN_DESKTOPABSOLUTEPARSING, text));
+            let server = name.as_deref().and_then(fs_model::server_from_shell);
+            found.push(match server {
+                Some(server) => PathBuf::from(server),
+                None => {
+                    let size = ILGetSize(id_list) as usize;
+                    let bytes = std::slice::from_raw_parts(id_list.cast(), size);
+                    PathBuf::from(format!("{}{}", fs_model::ID_LIST, fs_model::hex(bytes)))
+                }
+            });
+            ILFree(id_list);
+        }
+    }
+    found
+}
+
+/// Whether what is in a dragged data object are all folders, or computers. An archive is a file.
+pub unsafe fn has_only_folders(data: *mut c_void) -> bool {
+    // IShellItemArray::GetAttributes
+    type Attributes = unsafe extern "system" fn(*mut c_void, i32, u32, *mut u32) -> HRESULT;
+    unsafe {
+        let Some(items) = dropped_array(data) else {
+            return false;
+        };
+        let attributes: Attributes = method(items.0, 6);
+        let has = |how, wanted: u32| {
+            let mut found = 0;
+            attributes(items.0, how, wanted, &mut found) >= 0 && found & wanted != 0
+        };
+        has(SIATTRIBFLAGS_AND, SFGAO_FOLDER) && !has(SIATTRIBFLAGS_OR, SFGAO_STREAM)
+    }
+}
+
+/// The files and folders in a dragged data object; empty if it carries none.
+unsafe fn dropped_files(data: *mut c_void) -> Vec<PathBuf> {
     if data.is_null() {
         return Vec::new();
     }
@@ -121,9 +189,7 @@ pub fn bind(items: &Com, handler: &GUID, kind: &GUID) -> Option<Com> {
 pub fn shell_items(paths: &[PathBuf]) -> Option<Com> {
     let mut pidls: Vec<*const ITEMIDLIST> = Vec::new();
     for path in paths {
-        let mut pidl: *mut ITEMIDLIST = null_mut();
-        let name = wide_path(path);
-        unsafe { SHParseDisplayName(name.as_ptr(), null_mut(), &mut pidl, 0, null_mut()) };
+        let pidl = id_list_of(path);
         if pidl.is_null() {
             break;
         }
@@ -141,22 +207,17 @@ pub fn shell_items(paths: &[PathBuf]) -> Option<Com> {
     items?.ok()
 }
 
-/// Runs a drag of `data`, which is for the items at `paths`, until the mouse is released, showing
+/// Runs a drag of `data`, which is for the items at `paths` and can have the effects that are
+/// `allowed`, until the mouse is released, showing
 /// the same picture as Explorer: the items' large icons or thumbnails with a count, and under
 /// them the drop target's "Move to ..." or "Copy to ...". Returns the effect the drop target
 /// reported.
-pub fn drag(owner: HWND, data: *mut c_void, paths: &[PathBuf]) -> u32 {
+pub fn drag(owner: HWND, data: *mut c_void, paths: &[PathBuf], allowed: DROPEFFECT) -> u32 {
     let mut effect = DROPEFFECT_NONE;
     let _stand_in = StandIn::start(owner, data, paths);
     unsafe {
         make_picture(data);
-        SHDoDragDrop(
-            owner,
-            data,
-            null_mut(),
-            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
-            &mut effect,
-        );
+        SHDoDragDrop(owner, data, null_mut(), allowed, &mut effect);
     }
     effect
 }

@@ -2015,6 +2015,8 @@ pub enum DropAction {
     Move,
     /// Make shortcuts to the items.
     Link,
+    /// Pin the folders to Quick access.
+    Pin,
 }
 
 /// The keys held during a drag.
@@ -2033,6 +2035,17 @@ pub struct DropChoices {
     pub link: bool,
 }
 
+/// Whether something that is dragged isn't a file or folder: a computer, or what only the shell knows.
+pub fn has_no_files(path: &Path) -> bool {
+    is_server(path) || path.to_string_lossy().starts_with(ID_LIST)
+}
+
+/// Whether a drop at `place` in a row of the navigation pane, from its top, is between the rows, and
+/// not on the item. Of each row the outer quarters are, as in Explorer.
+pub fn is_between_rows(place: i32, height: i32) -> bool {
+    place < height / 4 || place >= height - height / 4
+}
+
 /// Those choices for a drop of `sources` on `folder`.
 pub fn drop_choices(sources: &[PathBuf], folder: &Path) -> DropChoices {
     let can = |ctrl, shift, action| {
@@ -2048,12 +2061,23 @@ pub fn drop_choices(sources: &[PathBuf], folder: &Path) -> DropChoices {
 
 /// Explorer's rules for a drop of `sources` on `folder`: a move within one drive and a copy
 /// between drives; holding Ctrl copies, Shift moves, and both, or Alt, makes shortcuts. Nothing can
-/// be copied or moved into itself or one of its own subfolders, and moving items to the folder they are already in does nothing.
+/// be copied or moved into itself or one of its own subfolders, and moving items to the folder they
+/// are already in does nothing. Folders shared by another computer get a shortcut unless Ctrl is
+/// held, and what isn't a file or folder, such as a computer, can have nothing else.
 pub fn drop_action(sources: &[PathBuf], folder: &Path, keys: DropKeys) -> DropAction {
     let DropKeys { ctrl, shift, alt } = keys;
     let folder = normalise(folder);
     if sources.is_empty() || !holds_files(Path::new(&folder)) {
         return DropAction::None;
+    }
+    if sources.iter().any(|source| has_no_files(source)) {
+        return match ctrl == shift || alt {
+            true => DropAction::Link,
+            false => DropAction::None,
+        };
+    }
+    if !ctrl && !shift && sources.iter().all(|source| is_share(source)) {
+        return DropAction::Link;
     }
     let sources: Vec<String> = sources.iter().map(|s| normalise(s)).collect();
     let inside = |path: &str, ancestor: &str| {
@@ -2461,6 +2485,11 @@ pub fn network_path(path: &Path) -> Option<Vec<String>> {
 /// shares.
 pub fn is_server(path: &Path) -> bool {
     network_path(path).is_some_and(|names| names.len() == 1)
+}
+
+/// Whether a path is that of a folder that a computer shares.
+pub fn is_share(path: &Path) -> bool {
+    network_path(path).is_some_and(|names| names.len() == 2)
 }
 
 /// The path of a computer in Network, from what the shell calls it if that isn't a path on a disk:
@@ -4555,9 +4584,40 @@ mod tests {
             Copy
         );
         assert_eq!(drop_action(&share, &p("C:\\Temp"), false, false), Copy);
+        // What a computer shares gets a shortcut, unless a copy is asked for.
+        let shared = [p("\\\\server\\share")];
+        assert_eq!(drop_action(&shared, &p("C:\\Temp"), false, false), Link);
+        assert_eq!(drop_action(&shared, &p("C:\\Temp"), true, false), Copy);
         // Nothing to drop, or nowhere to drop it.
         assert_eq!(drop_action(&[], &p("C:\\Temp"), false, false), None);
         assert_eq!(drop_action(&files, &p(""), false, false), None);
+    }
+
+    #[test]
+    fn computers_and_devices_can_only_have_shortcuts() {
+        let p = |s: &str| PathBuf::from(s);
+        let device = PathBuf::from(format!("{ID_LIST}14001f50"));
+        for source in [p("\\\\NAS"), device] {
+            let on = |folder, ctrl, shift| {
+                let alt = false;
+                let keys = DropKeys { ctrl, shift, alt };
+                drop_action(std::slice::from_ref(&source), &p(folder), keys)
+            };
+            assert_eq!(on("C:\\Temp", false, false), DropAction::Link);
+            assert_eq!(on("C:\\Temp", true, true), DropAction::Link);
+            assert_eq!(on("C:\\Temp", true, false), DropAction::None);
+            assert_eq!(on("C:\\Temp", false, true), DropAction::None);
+            assert_eq!(on("\\\\NAS\\Films", false, false), DropAction::Link);
+            assert_eq!(on(NETWORK, false, false), DropAction::None);
+            assert_eq!(on("\\\\other", false, false), DropAction::None);
+            assert_eq!(on("", false, false), DropAction::None);
+        }
+    }
+
+    #[test]
+    fn drops_between_rows_are_told_from_those_on_one() {
+        let between = [0, 7, 8, 16, 23, 24, 31].map(|place| is_between_rows(place, 32));
+        assert_eq!(between, [true, true, false, false, false, true, true]);
     }
 
     #[test]
