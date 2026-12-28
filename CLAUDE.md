@@ -29,7 +29,7 @@ cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-`.github/workflows/ci.yml` runs the formatting check, the unit tests and Clippy (for the Windows target, with warnings as errors) on pull requests and `main`; run the same before pushing. `claude-review.yml` has Claude review pull requests, and `claude.yml` answers `@claude` in comments (`.github/claude-checkout-test.sh` tests which pull requests it may check out). `.github/workflows/release.yml` is run by hand to publish a release (see `CONTRIBUTING.md`); it stamps the version typed in, so `Cargo.toml`'s isn't raised for a release.
+`.github/workflows/ci.yml` runs the formatting check, the unit tests (on Linux and on Windows, as a release does) and Clippy (for the Windows target, with warnings as errors) on pull requests and `main`; run the same before pushing. `claude-review.yml` has Claude review pull requests, and `claude.yml` answers `@claude` in comments (`.github/claude-checkout-test.sh` tests which pull requests it may check out). `.github/workflows/release.yml` is run by hand to publish a release (see `CONTRIBUTING.md`); it stamps the version typed in, so `Cargo.toml`'s isn't raised for a release.
 
 ### UI tests
 

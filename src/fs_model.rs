@@ -4555,32 +4555,34 @@ mod tests {
 
     #[test]
     fn undo_leaves_alone_what_was_there_before() {
+        // Joined, as the app does it: a "/" isn't the "\" that Windows puts before another name.
+        let there = |name: &str| Path::new("D").join(name);
         let after = |taken, is_dir, landed: Option<&str>, cut| {
             let item = Transfer {
                 from: "X/a".into(),
                 is_dir,
-                to: "D/a".into(),
+                to: there("a"),
                 taken,
                 landed: landed.map(str::to_owned),
             };
             item.can_undo(cut)
         };
-        let at = |path: &str| Some(PathBuf::from(path));
+        let at = |name: &str| Some(there(name));
         for cut in [false, true] {
             // Nothing was there.
-            assert_eq!(after(false, false, Some("a"), cut), at("D/a"));
-            assert_eq!(after(false, true, Some("a"), cut), at("D/a"));
+            assert_eq!(after(false, false, Some("a"), cut), at("a"));
+            assert_eq!(after(false, true, Some("a"), cut), at("a"));
             // Skipped or cancelled.
             assert_eq!(after(true, false, None, cut), None);
             assert_eq!(after(false, false, None, cut), None);
             // Both files kept.
-            assert_eq!(after(true, false, Some("a (2)"), cut), at("D/a (2)"));
+            assert_eq!(after(true, false, Some("a (2)"), cut), at("a (2)"));
             // Added to a folder that was there.
             assert_eq!(after(true, true, Some("A"), cut), None);
         }
         // Replaced.
         assert_eq!(after(true, false, Some("A"), false), None);
-        assert_eq!(after(true, false, Some("a"), true), at("D/a"));
+        assert_eq!(after(true, false, Some("a"), true), at("a"));
     }
 
     #[test]
