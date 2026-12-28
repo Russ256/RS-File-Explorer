@@ -178,6 +178,9 @@ try {
         $picture.Dispose()
         $dark
     }
+    $effects = [Native]::Effects($true)
+    $fade = [Native]::MenuFade($false)
+    $underlines = [Native]::MenuUnderlines($false)
     Click-Item 'Alpha' -Right
     Check 'a right-click opens the menu' { Find-MenuItem 'Show more options' }
     $plain = Get-Dark 'Show more options'
@@ -191,6 +194,9 @@ try {
     Write-Host "      $plain dark pixels after a right-click, $underlined after Shift+F10"
     Check 'with the access keys underlined' { $underlined -gt $plain }
     Send-Keys '{ESC}'
+    [Native]::MenuUnderlines($underlines) | Out-Null
+    [Native]::MenuFade($fade) | Out-Null
+    [Native]::Effects($effects) | Out-Null
     [Native]::keybd_event(0x10, 0, 0, [UIntPtr]::Zero)
     try { Click-Item 'Alpha' -Right } finally { [Native]::keybd_event(0x10, 0, 2, [UIntPtr]::Zero) }
     Check 'Shift with a right-click opens all the options' {
