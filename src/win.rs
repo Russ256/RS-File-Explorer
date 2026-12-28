@@ -58,9 +58,10 @@ use crate::dnd::{self, DropEvent};
 use crate::drives::{self, WM_DRIVE_READ};
 use crate::extensions::Extensions;
 use crate::filter::{self, WM_FILTER_DAYS, WM_FILTER_DONE, WM_FILTER_TICKED};
+use crate::folder_views;
 use crate::fs_model::{
-    self, CloudStatus, Column, ColumnSizes, Columns, Drive, DropAction, Entry, Filters, Group,
-    GroupColumns, GroupRun, Grouping, History, MenuItemKind, PinChoice, QuickChange,
+    self, CloudStatus, Column, ColumnSizes, Columns, Drive, DropAction, Entry, Filters, FolderLook,
+    Group, GroupColumns, GroupRun, Grouping, History, MenuItemKind, PinChoice, QuickChange,
     SEARCH_FILTERS, ShellCommand, ShellCommands, Space, Transfer, View, Widths,
 };
 use crate::grey_icons;
@@ -706,6 +707,9 @@ struct App {
     page_kind: Cell<Page>,
     /// How the other kinds of place looked when they were left, by `Page`.
     looks: [Cell<Look>; 3],
+    /// With `Options::folder_views`, how the folder being shown looks, which is what is saved for
+    /// it. Its columns and widths are then used, and not those of `Options`.
+    look: Cell<Option<FolderLook>>,
     /// What is known of the drives in This PC.
     drives: RefCell<Vec<Drive>>,
     drive_readings: RefCell<Vec<DriveReading>>,
@@ -1552,8 +1556,8 @@ impl App {
         } else if self.showing_drives() {
             options.drive_columns
         } else {
-            options
-                .columns
+            let own = self.look.get().map(|look| look.columns);
+            own.unwrap_or(options.columns)
                 .for_page(self.searching(), self.in_cloud.get())
         }
     }
@@ -1563,7 +1567,8 @@ impl App {
         if self.showing_drives() {
             options.drive_widths
         } else {
-            options.widths
+            let own = self.look.get().map(|look| look.widths);
+            own.unwrap_or(options.widths)
         }
     }
 
@@ -1597,6 +1602,9 @@ impl App {
         };
         if self.showing_drives() {
             (options.drive_columns, options.drive_widths) = (columns, widths);
+        } else if self.look.get().is_some() {
+            self.change_columns(columns, widths);
+            return;
         } else {
             (options.columns, options.widths) = (columns, widths);
         }
@@ -1608,10 +1616,104 @@ impl App {
         let mut options = self.options.get();
         if self.showing_drives() {
             options.drive_columns = columns;
+        } else if let Some(look) = self.look.get() {
+            self.change_columns(columns, look.widths);
+            return;
         } else {
             options.columns = columns;
         }
         self.change_options(options);
+    }
+
+    /// Gives the folder being shown, which has columns of its own, other ones, and saves that.
+    fn change_columns(&self, columns: Columns, widths: Widths) {
+        let Some(look) = self.look.get() else {
+            return;
+        };
+        let (old, old_widths) = (self.columns(), look.widths);
+        self.set_look(FolderLook {
+            columns,
+            widths,
+            ..look
+        });
+        if self.view.get() == View::Details {
+            self.update_columns(old, old_widths);
+        } else {
+            self.columns_changed();
+        }
+    }
+
+    /// Notes how the folder being shown looks now, and saves that. What is changed while its search
+    /// results are shown is only for those.
+    fn set_look(&self, look: FolderLook) {
+        let Some(old) = self.look.replace(Some(look)) else {
+            return;
+        };
+        let folder = self.current.borrow().clone();
+        // Neither the drives, which a search can be of, nor the Linux distributions are in a folder.
+        let is_folder = !folder.as_os_str().is_empty() && !fs_model::is_linux_root(&folder);
+        if look != old && is_folder && !self.searching() {
+            folder_views::save(&folder, self.options.get().share, look, old);
+        }
+    }
+
+    /// The view, sorting or grouping was changed: saves it if each folder has its own.
+    fn look_changed(&self) {
+        if let Some(look) = self.look.get() {
+            self.set_look(FolderLook {
+                view: self.view.get(),
+                sort: self.sort.get(),
+                group_by: self.group_by.get(),
+                ..look
+            });
+        }
+    }
+
+    /// Has the contents pane show things as the folder in `current` was last shown, if each has a
+    /// look of its own. The caller then fills it. `readable` is false for a folder that couldn't be
+    /// read, for which asking Windows could take long.
+    fn take_look(&self, readable: bool) {
+        let options = self.options.get();
+        let (old, old_widths) = (self.columns(), self.widths_of(options));
+        let look = (options.folder_views && self.page_kind.get() == Page::Folder).then(|| {
+            let usual = FolderLook {
+                view: options::load_view(),
+                sort: (Column::Name, true),
+                group_by: None,
+                columns: options.columns,
+                widths: options.widths,
+            };
+            let folder = self.current.borrow().clone();
+            let none = folder.as_os_str().is_empty() || fs_model::is_linux_root(&folder);
+            match none || !readable {
+                true => usual,
+                false => folder_views::load(&folder, options.share, usual),
+            }
+        });
+        self.look.set(look);
+        if let Some(look) = look {
+            let grouped = look.group_by.is_some() != self.group_by.get().is_some();
+            if look.view != self.view.get() || look.view == View::List && grouped {
+                // Emptied in the old view, as in `set_page`.
+                self.scroll_to_top();
+                self.show_entries(Vec::new(), false);
+                self.view.set(look.view);
+                self.sort.set(look.sort);
+                self.group_by.set(look.group_by);
+                self.show_view();
+                return;
+            }
+            self.sort.set(look.sort);
+            self.group_by.set(look.group_by);
+        }
+        if self.at_home() || self.view.get() != View::Details {
+            return;
+        }
+        if (old, old_widths) != (self.columns(), self.widths_of(options)) {
+            self.update_columns(old, old_widths);
+        } else {
+            self.update_headings();
+        }
     }
 
     /// Whether the search box has a cross at its end: while there is a search, or something in
@@ -1756,6 +1858,7 @@ impl App {
             // What is found in them are files and folders.
             self.save_column_widths();
             self.set_page(Page::Folder);
+            self.take_look(false);
         }
         unsafe { SetWindowTextW(self.search_box, wide(&query.text).as_ptr()) };
         let folder = self.current.borrow().clone();
@@ -3936,6 +4039,7 @@ impl App {
         let _busy = BusyCursor::for_folder(&path);
         // Watch before reading, so a change made in between isn't missed.
         self.watch_folder(&path);
+        let searched = self.searching();
         self.end_search();
         // The filters are for one folder, as in Explorer, but stay when it is refreshed.
         if !recycle::same_path(&self.current.borrow(), &path) {
@@ -3960,7 +4064,7 @@ impl App {
             false => Page::Folder,
         };
         let turned = page != self.page_kind.get();
-        if turned {
+        if turned || !same_folder {
             // While they are still the folder's.
             self.save_column_widths();
         }
@@ -3968,6 +4072,9 @@ impl App {
         *self.current.borrow_mut() = path;
         if turned {
             self.set_page(page);
+        }
+        if turned || searched || !same_folder {
+            self.take_look(error.is_empty());
         }
         if page == Page::Drives {
             self.read_drives();
@@ -6029,6 +6136,16 @@ impl App {
                 self.columns_changed();
             }
         }
+        let own_look = |options: Options| (options.folder_views, options.share);
+        if own_look(old) != own_look(options)
+            && self.page_kind.get() == Page::Folder
+            && !self.searching()
+            && (old.folder_views || options.folder_views)
+        {
+            self.take_look(true);
+            let folder = self.current.borrow().clone();
+            self.show_folder(folder);
+        }
         if old.quick_access != options.quick_access {
             self.update_quick_access();
         }
@@ -6188,13 +6305,18 @@ impl App {
             return;
         }
         let mut options = self.options.get();
-        let widths = match self.showing_drives() {
-            true => &mut options.drive_widths,
-            false => &mut options.widths,
+        let mut look = self.look.get();
+        let widths = match (self.showing_drives(), &mut look) {
+            (true, _) => &mut options.drive_widths,
+            (false, Some(look)) => &mut look.widths,
+            (false, None) => &mut options.widths,
         };
         for (index, column) in self.columns().by_index().enumerate() {
             let width = send(self.list, LVM_GETCOLUMNWIDTH, index, 0) as i32;
             widths.set_pixels(column, width, self.scale.get());
+        }
+        if let Some(look) = look {
+            self.set_look(look);
         }
         // The list already has these widths, so there is nothing to apply. Not worth a
         // message if they can't be saved.
@@ -6527,6 +6649,7 @@ impl App {
 
     fn sort_by(&self, by: Column, ascending: bool) {
         if self.sort.replace((by, ascending)) != (by, ascending) {
+            self.look_changed();
             self.order_changed();
         }
     }
@@ -6535,6 +6658,7 @@ impl App {
     fn set_group_by(&self, group_by: Option<(Column, bool)>) {
         let old = self.group_by.replace(group_by);
         if old != group_by {
+            self.look_changed();
             if self.view.get() == View::List && old.is_some() != group_by.is_some() {
                 self.show_view();
             }
@@ -6826,7 +6950,8 @@ impl App {
 
     // ---- Views ----
 
-    /// Changes how the contents pane shows its items, and remembers it for new windows.
+    /// Changes how the contents pane shows its items, and remembers it for the folder or for new
+    /// windows.
     fn set_view(&self, view: View) {
         if view == self.shown_view() {
             return;
@@ -6849,6 +6974,8 @@ impl App {
         });
         if self.showing_drives() {
             options::save_drive_view(view);
+        } else if self.look.get().is_some() {
+            self.look_changed();
         } else {
             options::save_view(view);
         }
@@ -12775,6 +12902,7 @@ pub fn run() {
                     group_by,
                 })
             }),
+            look: Cell::new(None),
             drives: RefCell::new(Vec::new()),
             drive_readings: RefCell::new(Vec::new()),
             drives_read: RefCell::new(Vec::new()),

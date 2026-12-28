@@ -36,7 +36,7 @@ It needs 64-bit Windows. The program isn't signed, so Windows may warn you the f
 - **Search:** Windows' own search, with filters for date, kind and size. It can look inside files
   and ZIP files too.
 - **See things your way:** eight views, thumbnails, sorting, grouping, column filters and a choice
-  of columns.
+  of columns, remembered for each folder.
 - **Use OneDrive and Linux:** your OneDrive folders show their sync status, and your Linux (WSL)
   files are in the tree.
 
@@ -44,7 +44,7 @@ It needs 64-bit Windows. The program isn't signed, so Windows may warn you the f
 
 - **Some things are shared with File Explorer.** Quick access, favourites and recent files are
   Windows' own lists, so a change here shows there too. So do some settings, such as showing hidden
-  files. To keep most of those separate, open **⋯ > Options > View** and untick **Share these settings
+  files, and the view, columns and sorting of each folder. To keep most of those separate, open **⋯ > Options > View** and untick **Share these settings
   with File Explorer**. The search settings are always shared.
 - **Can't find a program's command?** Pick **Show more options** at the bottom of the right-click
   menu, or hold Shift while right-clicking.

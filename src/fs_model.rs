@@ -652,6 +652,220 @@ impl Widths {
     }
 }
 
+/// How the contents pane shows a folder. Each folder has one of its own (see `folder_views.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderLook {
+    pub view: View,
+    pub sort: (Column, bool),
+    pub group_by: Option<(Column, bool)>,
+    pub columns: Columns,
+    pub widths: Widths,
+}
+
+/// The numbers and the class that Explorer keeps for a view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedView {
+    pub mode: u32,
+    pub logical_mode: u32,
+    pub icon_size: u32,
+    pub class: &'static str,
+}
+
+impl View {
+    pub fn to_saved(self) -> SavedView {
+        const ICONS: &str = "{0057D0E0-3573-11CF-AE69-08002B2E1262}";
+        let (mode, logical_mode, icon_size, class) = match self {
+            View::ExtraLargeIcons => (1, 3, 256, ICONS),
+            View::LargeIcons => (1, 3, 96, ICONS),
+            View::MediumIcons => (1, 3, 48, ICONS),
+            View::SmallIcons => (2, 3, 16, "{089000C0-3573-11CF-AE69-08002B2E1262}"),
+            View::List => (3, 4, 16, "{0E1FA5E0-3573-11CF-AE69-08002B2E1262}"),
+            View::Details => (4, 1, 16, "{137E7700-3573-11CF-AE69-08002B2E1262}"),
+            View::Tiles => (6, 2, 48, "{65F125E5-7BE1-4810-BA9D-D271C8432CE3}"),
+            View::Content => (8, 5, 32, "{30C2C434-0889-4C8D-985D-A9F71830B0A9}"),
+        };
+        SavedView {
+            mode,
+            logical_mode,
+            icon_size,
+            class,
+        }
+    }
+
+    /// The view closest to what Explorer saved, where icons can have any size: Ctrl and the mouse
+    /// wheel change it in small steps.
+    pub fn from_saved(mode: u32, icon_size: Option<u32>) -> Option<View> {
+        Some(match (mode, icon_size.unwrap_or(48)) {
+            (1, 176..) => View::ExtraLargeIcons,
+            (1, 72..) => View::LargeIcons,
+            (1, 33..) => View::MediumIcons,
+            (1 | 2, _) => View::SmallIcons,
+            (3, _) => View::List,
+            (4, _) => View::Details,
+            (6, _) => View::Tiles,
+            (8, _) => View::Content,
+            _ => return None,
+        })
+    }
+}
+
+/// What tells one of Windows' properties from the others, as it is in the registry: a GUID and a
+/// number.
+type PropertyKey = [u8; 20];
+
+/// How a GUID is written, such as "{B725F130-47EF-101A-A5F1-02608C9EEBAC}", to its bytes.
+fn guid_bytes(text: &str) -> Option<[u8; 16]> {
+    let digits = text.strip_prefix('{')?.strip_suffix('}')?.replace('-', "");
+    let number = u128::from_str_radix(&digits, 16).ok()?;
+    let mut bytes = number.to_be_bytes();
+    // The first three parts are numbers, kept with the lowest byte first.
+    bytes[..4].reverse();
+    bytes[4..6].reverse();
+    bytes[6..8].reverse();
+    (digits.len() == 32).then_some(bytes)
+}
+
+impl Column {
+    /// The property that Explorer shows in the column. None for those that only the app's lists
+    /// of drives and results have.
+    pub fn property(self) -> Option<(&'static str, u32)> {
+        const STORAGE: &str = "{B725F130-47EF-101A-A5F1-02608C9EEBAC}";
+        Some(match self {
+            Column::Name => (STORAGE, 10),
+            Column::Modified => (STORAGE, 14),
+            Column::Type => (STORAGE, 4),
+            Column::Size => (STORAGE, 12),
+            Column::Created => (STORAGE, 15),
+            Column::Accessed => (STORAGE, 16),
+            Column::Attributes => (STORAGE, 13),
+            Column::Extension => ("{E4F10A3C-49E6-405D-8288-A23BD4EEAA6C}", 100),
+            Column::Status => ("{E77E90DF-6271-4F5B-834F-2DD1F245DDA4}", 2),
+            _ => return None,
+        })
+    }
+
+    fn property_key(self) -> Option<PropertyKey> {
+        let (guid, number) = self.property()?;
+        let mut key = [0; 20];
+        key[..16].copy_from_slice(&guid_bytes(guid)?);
+        key[16..].copy_from_slice(&number.to_le_bytes());
+        Some(key)
+    }
+
+    fn from_property_key(key: &[u8]) -> Option<Column> {
+        let same = |column: &Column| column.property_key().is_some_and(|own| own == key);
+        Column::ALL.into_iter().find(same)
+    }
+
+    /// The column that a folder is grouped by, from what Explorer saved.
+    pub fn from_property(guid: &str, number: u32) -> Option<Column> {
+        let same = |column: &Column| {
+            (column.property()).is_some_and(|(g, n)| n == number && g.eq_ignore_ascii_case(guid))
+        };
+        Column::ALL.into_iter().find(same).filter(|c| c.can_sort())
+    }
+}
+
+/// A number in what Explorer saved.
+fn saved_number(bytes: &[u8], at: usize) -> Option<u32> {
+    let bytes = bytes.get(at..at + 4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// What Explorer saves for a folder's sorting: how many columns it is sorted by, and of each the
+/// property and 1, or -1 if it is descending. The app sorts by the first.
+pub fn sort_to_saved((column, ascending): (Column, bool)) -> Option<Vec<u8>> {
+    let mut bytes = 1u32.to_le_bytes().to_vec();
+    bytes.extend(column.property_key()?);
+    let direction: i32 = if ascending { 1 } else { -1 };
+    bytes.extend(direction.to_le_bytes());
+    Some(bytes)
+}
+
+/// None if it makes no sense, or the app doesn't have the column.
+pub fn sort_from_saved(bytes: &[u8]) -> Option<(Column, bool)> {
+    if saved_number(bytes, 0)? == 0 {
+        return None;
+    }
+    let direction = saved_number(bytes, 24)? as i32;
+    let column = Column::from_property_key(&bytes[4..24])?;
+    column.can_sort().then_some((column, direction >= 0))
+}
+
+/// What Explorer's list of a folder's columns starts with: a mark, its version, how many columns
+/// there are and how long each is. Then follow the property and width of each.
+const COLUMNS_MARK: u32 = 0xFDDF_DFFD;
+const COLUMNS_VERSION: u32 = 0x10;
+const COLUMNS_START: usize = 24;
+const COLUMN_LENGTH: usize = 24;
+
+/// The columns in Explorer's list, each as it is saved. None if it isn't such a list.
+fn saved_columns(bytes: &[u8]) -> Option<&[[u8; COLUMN_LENGTH]]> {
+    let is_list = saved_number(bytes, 0)? == COLUMNS_MARK
+        && saved_number(bytes, 4)? == COLUMNS_VERSION
+        && saved_number(bytes, 20)? == COLUMN_LENGTH as u32;
+    let count = saved_number(bytes, 16)? as usize;
+    let columns = bytes.get(COLUMNS_START..)?.as_chunks().0;
+    is_list.then(|| columns.get(..count)).flatten()
+}
+
+/// The columns that Explorer saved for a folder, without those the app doesn't have. The columns
+/// that aren't there keep the width they have in `widths`.
+pub fn columns_from_saved(bytes: &[u8], mut widths: Widths) -> Option<(Columns, Widths)> {
+    let mut columns = Vec::new();
+    for saved in saved_columns(bytes)? {
+        let Some(column) = Column::from_property_key(&saved[..20]) else {
+            continue;
+        };
+        if !columns.contains(&column) {
+            columns.push(column);
+            let width = saved_number(saved, 20)?.min(u16::MAX.into());
+            widths.set_pixels(column, width as i32, 1.0);
+        }
+    }
+    if !columns.contains(&Column::Name) {
+        columns.insert(0, Column::Name);
+    }
+    Some((Columns::new(columns), widths))
+}
+
+/// The columns as Explorer saves them. Those in `old`, what was saved before, that the app doesn't
+/// have are kept, each after the column that it came after.
+pub fn columns_to_saved(old: &[u8], columns: Columns, widths: Widths) -> Vec<u8> {
+    let mut list: Vec<[u8; COLUMN_LENGTH]> = Vec::new();
+    for column in columns.left_to_right() {
+        if let Some(key) = column.property_key() {
+            let mut saved = [0; COLUMN_LENGTH];
+            saved[..20].copy_from_slice(&key);
+            saved[20..].copy_from_slice(&u32::from(widths.0[column as usize]).to_le_bytes());
+            list.push(saved);
+        }
+    }
+    let old = saved_columns(old).unwrap_or_default();
+    for (index, saved) in old.iter().enumerate() {
+        if Column::from_property_key(&saved[..20]).is_some() {
+            continue;
+        }
+        // The one before it may be gone, but then the one before that will do.
+        let place = old[..index].iter().rev().find_map(|before| {
+            let same = |now: &[u8; COLUMN_LENGTH]| now[..20] == before[..20];
+            Some(list.iter().position(same)? + 1)
+        });
+        list.insert(place.unwrap_or(0), *saved);
+    }
+    let start = [
+        COLUMNS_MARK,
+        COLUMNS_VERSION,
+        0,
+        0,
+        list.len() as u32,
+        COLUMN_LENGTH as u32,
+    ];
+    let mut bytes: Vec<u8> = start.into_iter().flat_map(u32::to_le_bytes).collect();
+    bytes.extend(list.as_flattened());
+    bytes
+}
+
 /// The letters Explorer shows for an item's Windows file attributes, e.g. "RHA".
 pub fn attribute_letters(attributes: u32) -> String {
     const LETTERS: [(u32, char); 14] = [
@@ -4883,5 +5097,117 @@ mod tests {
         choice.set_shown(1, false);
         assert_eq!(choice.columns(), search);
         assert_eq!(choice.rows().last(), Some(&(Attributes, false)));
+    }
+
+    /// Text like the registry's, "30F125B7" for example, with the start of each property written
+    /// short.
+    fn saved(text: &str) -> Vec<u8> {
+        let text = text.replace('*', "30F125B7EF471A10A5F102608C9EEBAC");
+        let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
+        let byte = |pair: &[u8]| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap();
+        digits.chunks(2).map(byte).collect()
+    }
+
+    /// What Explorer saved for the columns of a folder of pictures: Name, Date, Type, Size and Tags.
+    const PICTURE_COLUMNS: &str = "FDDFDFFD 10000000 00000000 00000000 05000000 18000000
+        *0A000000 A0000000 B474DBF787420341AFBAF1B13DCD75CF64000000 A0000000
+        *04000000 78000000 *0C000000 50000000 E0859FF2F94F6810AB9108002B27B3D905000000 58000000";
+
+    #[test]
+    fn views_are_saved_as_explorer_does() {
+        for view in View::ALL {
+            let saved = view.to_saved();
+            assert_eq!(
+                View::from_saved(saved.mode, Some(saved.icon_size)),
+                Some(view)
+            );
+            assert!(guid_bytes(saved.class).is_some());
+        }
+        // Sizes that the app doesn't have.
+        assert_eq!(View::from_saved(1, Some(128)), Some(View::LargeIcons));
+        assert_eq!(View::from_saved(1, Some(200)), Some(View::ExtraLargeIcons));
+        assert_eq!(View::from_saved(1, Some(16)), Some(View::SmallIcons));
+        assert_eq!(View::from_saved(1, None), Some(View::MediumIcons));
+        assert_eq!(View::from_saved(77, Some(16)), None);
+    }
+
+    #[test]
+    fn sorting_is_saved_as_explorer_does() {
+        // By size, the largest first, and then by name.
+        let bytes = saved("02000000 *0C000000 FFFFFFFF *0A000000 01000000");
+        assert_eq!(sort_from_saved(&bytes), Some((Column::Size, false)));
+        let bytes = saved("01000000 *0E000000 01000000");
+        assert_eq!(sort_from_saved(&bytes), Some((Column::Modified, true)));
+        assert_eq!(sort_to_saved((Column::Modified, true)), Some(bytes));
+        for column in Column::choices(false) {
+            let bytes = sort_to_saved((*column, false)).unwrap();
+            assert_eq!(sort_from_saved(&bytes), Some((*column, false)));
+        }
+        // By nothing, by something that the app doesn't have, and cut off.
+        assert_eq!(sort_from_saved(&saved("00000000")), None);
+        let tags = saved("01000000 E0859FF2F94F6810AB9108002B27B3D905000000 01000000");
+        assert_eq!(sort_from_saved(&tags), None);
+        assert_eq!(sort_from_saved(&saved("01000000 *0E")), None);
+        assert_eq!(sort_from_saved(&[]), None);
+        assert_eq!(sort_to_saved((Column::Folder, true)), None);
+    }
+
+    #[test]
+    fn groups_are_saved_as_explorer_does() {
+        let (guid, number) = Column::Type.property().unwrap();
+        assert_eq!(Column::from_property(guid, number), Some(Column::Type));
+        let lower = guid.to_ascii_lowercase();
+        assert_eq!(Column::from_property(&lower, number), Some(Column::Type));
+        let none = "{00000000-0000-0000-0000-000000000000}";
+        assert_eq!(Column::from_property(none, 0), None);
+        // Status can't be grouped by here.
+        let (guid, number) = Column::Status.property().unwrap();
+        assert_eq!(Column::from_property(guid, number), None);
+    }
+
+    #[test]
+    fn columns_are_saved_as_explorer_does() {
+        use Column::*;
+        let bytes = saved(PICTURE_COLUMNS);
+        let (columns, widths) = columns_from_saved(&bytes, Widths::default()).unwrap();
+        let shown: Vec<Column> = columns.left_to_right().collect();
+        assert_eq!(shown, [Name, Type, Size]);
+        assert_eq!(widths.pixels(Name, 1.0), 160);
+        assert_eq!(widths.pixels(Size, 1.25), 100);
+        assert_eq!(widths.pixels(Created, 1.0), 150);
+        // Date and Tags, which the app doesn't have, stay where they are.
+        assert_eq!(columns_to_saved(&bytes, columns, widths), bytes);
+        let fewer = columns.toggled(Type).toggled(Created);
+        let changed = columns_to_saved(&bytes, fewer, widths);
+        let expected = "FDDFDFFD 10000000 00000000 00000000 05000000 18000000
+            *0A000000 A0000000 B474DBF787420341AFBAF1B13DCD75CF64000000 A0000000
+            *0C000000 50000000 E0859FF2F94F6810AB9108002B27B3D905000000 58000000
+            *0F000000 96000000";
+        assert_eq!(changed, saved(expected));
+        // A folder without any saved gets a list of its own.
+        let new = columns_to_saved(&[], Columns::default(), Widths::default());
+        let (columns, widths) = columns_from_saved(&new, widths).unwrap();
+        assert_eq!(columns, Columns::default());
+        assert_eq!(widths.pixels(Name, 1.0), 320);
+    }
+
+    #[test]
+    fn saved_columns_that_make_no_sense_are_left_out() {
+        let bytes = saved(PICTURE_COLUMNS);
+        let read = |bytes: &[u8]| columns_from_saved(bytes, Widths::default());
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(&bytes[..bytes.len() - 1]), None);
+        // Another mark, and more columns than there are.
+        for at in [0, 16, 19] {
+            let mut wrong = bytes.clone();
+            wrong[at] = 0xAA;
+            assert_eq!(read(&wrong), None);
+        }
+        // Name is there even if it wasn't saved, and a column that was dragged shut keeps its width.
+        let bytes =
+            saved("FDDFDFFD 10000000 00000000 00000000 01000000 18000000 *0C000000 00000000");
+        let (columns, widths) = read(&bytes).unwrap();
+        assert!(columns.left_to_right().eq([Column::Name, Column::Size]));
+        assert_eq!(widths.pixels(Column::Size, 1.0), 100);
     }
 }
