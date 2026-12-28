@@ -972,6 +972,15 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                 SetWindowLongPtrW(page, DWLP_USER, read_page(page).0);
                 1
             }
+            // Windows has Enter press a button of the tab that had the focus before. It is for OK.
+            WM_COMMAND
+                if [CLEAR, APPLY_TO_FOLDERS, RESET_FOLDERS].contains(&(wparam as i32))
+                    && GetFocus() != lparam as HWND
+                    && GetKeyState(VK_RETURN.into()) < 0 =>
+            {
+                PostMessageW(sheet, PSM_PRESSBUTTON, PSBTN_OK as usize, 0);
+                1
+            }
             // The high half is what happened to the button: 0 for a click.
             WM_COMMAND if wparam == CLEAR as usize => {
                 SendMessageW(GetWindow(sheet, GW_OWNER), WM_CLEAR_HISTORY, 0, 0);
@@ -1018,12 +1027,6 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                 set_picture(page, PRIVACY_PICTURE, None);
                 1
             }
-            // None of a tab's buttons, unless it has the focus: Enter is for OK. Windows would take the
-            // first one.
-            DM_GETDEFID => {
-                SetWindowLongPtrW(page, DWLP_MSGRESULT as i32, 0);
-                1
-            }
             WM_DESTROY if !list.is_null() => {
                 set_picture(page, VIEWS_PICTURE, None);
                 1
@@ -1061,6 +1064,15 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                     PSN_QUERYINITIALFOCUS if !list.is_null() => {
                         SetWindowLongPtrW(page, DWLP_MSGRESULT as i32, list as isize);
                         return 1;
+                    }
+                    // Shows it as well.
+                    NM_SETFOCUS if wparam == LIST as usize => {
+                        for button in [APPLY_TO_FOLDERS, RESET_FOLDERS] {
+                            let button = GetDlgItem(page, button);
+                            PostMessageW(button, BM_SETSTYLE, BS_PUSHBUTTON as usize, 1);
+                        }
+                        PostMessageW(sheet, DM_SETDEFID, IDOK as usize, 0);
+                        false
                     }
                     // The headings can't be closed,
                     TVN_ITEMEXPANDINGW => true,
