@@ -32,8 +32,8 @@ It needs 64-bit Windows. The program isn't signed, so Windows may warn you the f
 
 - **Get around:** a Home page, Quick access, favourites, recent files, a folder tree and an address
   bar you can click or type in.
-- **Work with files:** copy, move, rename, delete, drag and drop, and make ZIP files, with undo and
-  redo.
+- **Work with files:** copy, move, rename, delete, share, drag and drop, and make shortcuts and ZIP
+  files, with undo and redo.
 - **Search:** Windows' own search, with filters for date, kind and size. It can look inside files
   and ZIP files too.
 - **See things your way:** eight views, thumbnails, sorting, grouping, column filters and a choice
@@ -46,12 +46,15 @@ It needs 64-bit Windows. The program isn't signed, so Windows may warn you the f
 ## Good to know
 
 - **Some things are shared with File Explorer.** Quick access, favourites and recent files are
-  Windows' own lists, so a change here shows there too. So do some settings, such as showing hidden
-  files, and the view, columns and sorting of each folder. To keep most of those separate, open **⋯ > Options > View** and untick **Share these settings
-  with File Explorer**. The search settings are always shared.
+  Windows' own lists, so a change here shows there too. The same goes for some settings, such as
+  showing hidden files, and for the view, columns and sorting of each folder. To keep the settings
+  and views separate, open **⋯ > Options > View** and untick **Share these settings with File
+  Explorer**. The lists and the search settings are always shared.
 - **Can't find a program's command?** Pick **Show more options** at the bottom of the right-click
   menu, or hold Shift while right-clicking.
-- **Linux files have no Recycle Bin.** Deleting them is permanent, and Windows asks first.
+- **Some things can't be undone.** Files in Linux or on another computer have no Recycle Bin, so
+  deleting them is permanent. So is replacing a file with another of the same name. Windows asks
+  first.
 
 ## Handy shortcuts
 
@@ -63,6 +66,7 @@ It needs 64-bit Windows. The program isn't signed, so Windows may warn you the f
 | Alt+Up | Go up a folder |
 | Ctrl+Shift+N | Make a new folder |
 | F2 | Rename |
+| Shift+F10 | Open the right-click menu |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+Shift+C | Copy the path |
 | Alt+Enter | Show properties |
