@@ -105,7 +105,8 @@ const COMMAND: &str = "command ";
 const LISTED: &str = "listed";
 /// What the app writes in place of where the menu is to open, to have one of them run.
 const RUN: &str = "run ";
-/// What the app writes first, and then a path, to have the process get ready for others like it.
+/// What the app writes first, and then how many paths and those, to have the process get ready for
+/// their menus.
 const GET_READY: &str = "ready";
 /// The lines that come before the paths in what the app writes for a menu.
 const LINES_BEFORE_PATHS: usize = 4;
@@ -286,10 +287,11 @@ pub struct Ready {
     output: BufReader<File>,
 }
 
-/// Starts a process that makes the menu of an item, for those of others like it to take less time.
-pub fn make_ready(path: &Path) -> Option<Ready> {
+/// Starts a process that makes the menus of some items, for them to take less time when they are
+/// wanted.
+pub fn make_ready(paths: &[PathBuf]) -> Option<Ready> {
     let (process, mut input, output) = search::start_process(&[ARG])?;
-    let text = format!("{GET_READY}\n{}", lines_of(&[path.to_owned()]));
+    let text = format!("{GET_READY}\n{}\n{}", paths.len(), lines_of(paths));
     input.write_all(text.as_bytes()).ok()?;
     Some(Ready {
         process,
@@ -581,16 +583,17 @@ fn show() -> Option<()> {
     let mut lines = input_lines();
     let first = lines.next()?;
     if first == GET_READY {
-        let path = PathBuf::from(lines.next()?);
+        let count = lines.next()?.parse().ok()?;
+        let paths: Vec<PathBuf> = lines.by_ref().take(count).map(PathBuf::from).collect();
         drop(lines);
         unsafe {
             let references = set_up();
-            let mut request = wait_for_request(Some(&path));
+            let mut request = wait_for_request(&paths);
             // Until something is picked, which ends the process once it is done.
             loop {
                 show_menu(&mut request.into_iter(), Some(references))?;
                 tell(CLOSED, "");
-                request = wait_for_request(None);
+                request = wait_for_request(&[]);
             }
         }
     }
@@ -826,10 +829,10 @@ fn input_lines() -> impl Iterator<Item = String> {
     std::io::stdin().lines().map_while(Result::ok)
 }
 
-/// Waits until the app says what the next menu is for, and returns what it wrote. The menu of `first`
-/// is made meanwhile, but not shown. As in `wait_for_wanted`, the process ends if the app closes the
+/// Waits until the app says what the next menu is for, and returns what it wrote. The menus
+/// of `first` are made meanwhile, but not shown. As in `wait_for_wanted`, the process ends if the app closes the
 /// input instead.
-unsafe fn wait_for_request(first: Option<&Path>) -> Vec<String> {
+unsafe fn wait_for_request(first: &[PathBuf]) -> Vec<String> {
     static REQUEST: Mutex<Vec<String>> = Mutex::new(Vec::new());
     unsafe {
         let waiting = GetCurrentThreadId();
@@ -845,16 +848,23 @@ unsafe fn wait_for_request(first: Option<&Path>) -> Vec<String> {
             *REQUEST.lock().unwrap_or_else(PoisonError::into_inner) = request;
             PostThreadMessageW(waiting, WM_NULL, 0, 0);
         });
-        let made = first.map(|path| make_menu(null_mut(), &[path.to_owned()], false, CMF_ITEMMENU));
-        // What it loaded has to stay loaded.
-        std::mem::forget(made);
+        let mut first = first.iter();
         loop {
             let request =
                 std::mem::take(&mut *REQUEST.lock().unwrap_or_else(PoisonError::into_inner));
             if !request.is_empty() {
                 return request;
             }
-            wait_handling_messages(250);
+            match first.next() {
+                // What it loaded has to stay loaded.
+                Some(path) => std::mem::forget(make_menu(
+                    null_mut(),
+                    std::slice::from_ref(path),
+                    false,
+                    CMF_ITEMMENU,
+                )),
+                None => wait_handling_messages(250),
+            }
         }
     }
 }

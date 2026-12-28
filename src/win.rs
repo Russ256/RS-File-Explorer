@@ -746,6 +746,8 @@ struct App {
     refreshing: Cell<bool>,
     /// A process to show the menu of a device with, while there are any on the page.
     device_menu: RefCell<Option<Ready>>,
+    /// The devices that it has made the menus of.
+    device_menu_for: RefCell<Vec<PathBuf>>,
     /// The pane that had the focus when another window was last used.
     was_focused: Cell<HWND>,
     /// See `set_waiting`.
@@ -2706,15 +2708,29 @@ impl App {
     /// Has a process get ready for the menu of a device in Network, if there are any and none is. It
     /// is also called after each menu, as picking something from that uses it up.
     fn get_device_menu_ready(&self) {
-        if self.page_kind.get() != Page::Network
-            || (self.device_menu.borrow().as_ref()).is_some_and(Ready::is_running)
-        {
+        if self.page_kind.get() != Page::Network {
             return;
         }
         let neighbours = self.neighbours.borrow();
-        let device = (neighbours.iter()).find_map(|found| fs_model::device_path(&found.path));
-        let ready =
-            device.map(|path| classic_menu::make_ready(&self.with_id_list(Path::new(path))));
+        // Windows takes as long for the first menu of each.
+        let devices: Vec<PathBuf> = (neighbours.iter())
+            .filter_map(|found| fs_model::device_path(&found.path))
+            .map(PathBuf::from)
+            .collect();
+        let is_running = (self.device_menu.borrow().as_ref()).is_some_and(Ready::is_running);
+        let ready_for = self.device_menu_for.borrow();
+        // While they are still being found, there would be a new process for each.
+        let is_enough = self.looking.borrow().is_some()
+            || devices.iter().all(|device| ready_for.contains(device));
+        if is_running && is_enough {
+            return;
+        }
+        drop(ready_for);
+        *self.device_menu_for.borrow_mut() = devices.clone();
+        let devices: Vec<PathBuf> = (devices.iter())
+            .map(|path| self.with_id_list(path))
+            .collect();
+        let ready = (!devices.is_empty()).then(|| classic_menu::make_ready(&devices));
         *self.device_menu.borrow_mut() = ready.flatten();
     }
 
@@ -8645,6 +8661,9 @@ impl App {
             } else {
                 KillTimer(self.main, TIMER_WAITING);
             }
+            if waiting {
+                SetCursor(LoadCursorW(null_mut(), IDC_APPSTARTING));
+            }
             // Has Windows ask what the mouse is to look like, as it does when it moves.
             let mut mouse = POINT { x: 0, y: 0 };
             if GetCursorPos(&mut mouse) != 0 {
@@ -13996,6 +14015,7 @@ pub fn run() {
             looking_again: Cell::new(false),
             refreshing: Cell::new(false),
             device_menu: RefCell::new(None),
+            device_menu_for: RefCell::new(Vec::new()),
             was_focused: Cell::new(null_mut()),
             waiting: Cell::new(false),
             network_opening: Cell::new(false),

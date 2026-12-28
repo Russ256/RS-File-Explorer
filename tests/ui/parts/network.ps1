@@ -391,9 +391,10 @@ try {
     # A device, which only Windows knows the commands of.
     $pretend.Start()
     if (Wait-For { Find-Item 'Pretend router' } 60) {
-        # Windows takes many seconds for the first one, which the app has a process do beforehand.
-        # That can't be seen.
-        Start-Sleep 12
+        Wait-For { Find-Item 'Pretend player' } 30 | Out-Null
+        # Windows takes many seconds for the first one of each, which the app has a process do
+        # beforehand. That can't be seen.
+        Start-Sleep 20
         Get-Process $app.ProcessName | Where-Object Id -ne $app.Id | ForEach-Object {
             Write-Host "      a process that has got ready: $([int] ($_.PrivateMemorySize64 / 1MB)) MB"
         }
@@ -459,8 +460,7 @@ try {
             }
             Write-Host "      $((Get-Names) -join ', ')"
             Save-Screen '34-player-menu'
-            # While that is open. The router was the first, so it has a menu of its own. The one that
-            # is open covers all of it but the edge.
+            # While that is open. It covers all of the router but the edge.
             $row = Find-Item 'Pretend router'
             Click-At ($row.Left + 12) ($row.Top + $row.Height / 2) -Right
             $time = [Diagnostics.Stopwatch]::StartNew()

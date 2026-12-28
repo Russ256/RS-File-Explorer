@@ -2577,7 +2577,7 @@ pub struct Neighbour {
 /// Windows sometimes misses one that is there, several times if it is asked again quickly, so without
 /// the user asking, as `asked` says, it has to be missed for a while.
 pub fn forget_missing(known: &mut Vec<Neighbour>, seen: &[String], asked: bool, now: Instant) {
-    const LONGEST_MISSED: Duration = Duration::from_secs(25);
+    const LONGEST_MISSED: Duration = Duration::from_secs(180);
     known.retain_mut(|neighbour| {
         if seen.contains(&neighbour.path) {
             neighbour.missed_since = None;
@@ -3813,15 +3813,15 @@ mod tests {
             (0, &[][..]),
             (1, &[]),
             (2, &[]),
-            (24, &[]),
-            (30, &seen),
-            (40, &[]),
-            (60, &[]),
+            (179, &[]),
+            (200, &seen),
+            (210, &[]),
+            (380, &[]),
         ] {
             forget_missing(&mut known, seen, false, at(time));
             assert_eq!(known.len(), 1, "after {time} seconds");
         }
-        forget_missing(&mut known, &[], false, at(65));
+        forget_missing(&mut known, &[], false, at(390));
         assert!(known.is_empty());
 
         known.push(Neighbour::default());
