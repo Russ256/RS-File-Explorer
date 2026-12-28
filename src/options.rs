@@ -1067,7 +1067,7 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                         SetWindowLongPtrW(page, DWLP_MSGRESULT as i32, list as isize);
                         return 1;
                     }
-                    // Shows it as well.
+                    // So a button used before shouldn't look as if Enter presses it.
                     NM_SETFOCUS if wparam == LIST as usize => {
                         for button in [APPLY_TO_FOLDERS, RESET_FOLDERS] {
                             let button = GetDlgItem(page, button);
