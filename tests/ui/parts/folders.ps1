@@ -179,6 +179,18 @@ Pick-Options @($remember)
 Go-To "$looks\One"
 Check 'each folder has its own again' { (Find-Item 'small.txt') -and (Get-View) -eq 0 }
 
+# A folder that can't be read for a while.
+Set-Content "$looks\One\later.txt" 'l'
+Go-To $looks
+icacls "$looks\One" /deny "${env:USERNAME}:(RD)" | Out-Null
+Go-To "$looks\One"
+Check 'a folder that cannot be read is empty' { -not (Find-Item 'small.txt') -and -not (Find-Item 'Two') }
+Send-Keys '^+5'
+Wait-Quiet
+icacls "$looks\One" /remove:d $env:USERNAME | Out-Null
+Send-Keys '{F5}'
+Check 'and has its own view once it can be' { (Find-Item 'later.txt') -and (Get-View) -eq 0 }
+
 Go-To $folder
 Check 'the test folder is shown after the folder views' { Find-Item 'one.txt' }
 Remove-Item -Recurse $looks

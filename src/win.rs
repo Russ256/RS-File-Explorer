@@ -1653,7 +1653,9 @@ impl App {
         let folder = self.current.borrow().clone();
         // Neither the drives, which a search can be of, nor the Linux distributions are in a folder.
         let is_folder = !folder.as_os_str().is_empty() && !fs_model::is_linux_root(&folder);
-        if look != old && is_folder && !self.searching() {
+        // What a folder that can't be read has saved isn't known, so it mustn't be replaced.
+        let known = self.address_error.borrow().is_empty();
+        if look != old && is_folder && known && !self.searching() {
             folder_views::save(&folder, self.options.get().share, look, old);
         }
     }
@@ -4074,7 +4076,9 @@ impl App {
         if turned {
             self.set_page(page);
         }
-        if turned || searched || !same_folder {
+        // It may be possible to read the folder now, and not the last time.
+        let unknown = !self.address_error.borrow().is_empty();
+        if turned || searched || !same_folder || unknown {
             self.take_look(error.is_empty());
         }
         if page == Page::Drives {
