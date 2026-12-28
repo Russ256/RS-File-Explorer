@@ -13,7 +13,7 @@
 //!   cell's text as it paints, which is written straight into the control's buffer.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -4726,7 +4726,15 @@ impl App {
         if !self.searching() {
             // The tree has gone elsewhere if this was Linux and its last distribution is gone.
             let path = self.current.borrow().clone();
-            self.show_folder(path);
+            self.read_and_show(path, true);
+        }
+    }
+
+    /// `refresh` after items came or went, with nothing selected: what was could be taken for them.
+    fn refresh_unselected(&self) {
+        self.refresh();
+        if !self.at_home() {
+            self.select_none();
         }
     }
 
@@ -4766,7 +4774,7 @@ impl App {
     fn folder_changed(&self, folder: &Path) -> bool {
         let current = self.current.borrow().clone();
         if recycle::same_path(&current, folder) {
-            self.refresh();
+            self.refresh_unselected();
             return true;
         }
         if current.starts_with(folder) {
@@ -4893,6 +4901,12 @@ impl App {
     }
 
     fn show_folder(&self, path: PathBuf) {
+        self.read_and_show(path, false);
+    }
+
+    /// `show_folder`, but if `keep_place` and the folder is the one being shown, what is selected and
+    /// how far the list is scrolled stay as they are.
+    fn read_and_show(&self, path: PathBuf, keep_place: bool) {
         let _busy = BusyCursor::for_folder(&path);
         // Watch before reading, so a change made in between isn't missed.
         self.watch_folder(&path);
@@ -4959,7 +4973,16 @@ impl App {
         if self.notice_text() != notice {
             self.layout();
         }
-        self.show_entries(entries, same_folder);
+        let stays = same_folder && !turned && !searched && !unknown && error.is_empty();
+        // What is in Network is looked for anew.
+        if keep_place && stays && page != Page::Network {
+            // Files can have other icons and pictures although nothing else about them changed.
+            self.forget_pictures();
+            self.replace_entries(self.prepare_entries(entries));
+            unsafe { InvalidateRect(self.list, null(), 1) };
+        } else {
+            self.show_entries(entries, same_folder);
+        }
         *self.address_error.borrow_mut() = error;
         self.set_crumbs();
         self.update_title();
@@ -4973,6 +4996,14 @@ impl App {
         }
     }
 
+    /// Has the icons, pictures and statuses in the list looked up again.
+    fn forget_pictures(&self) {
+        self.file_icons.borrow_mut().clear();
+        self.pictures.clear();
+        self.statuses.leave();
+        self.redraw_statuses();
+    }
+
     /// Fills the contents pane anew, with nothing selected.
     fn show_entries(&self, entries: Vec<Entry>, keep_collapsed: bool) {
         let entries = self.prepare_entries(entries);
@@ -4980,10 +5011,7 @@ impl App {
         let runs = self.group_runs(&entries);
         // Replacing the list frees the previous folder's entries.
         *self.entries.borrow_mut() = entries;
-        self.file_icons.borrow_mut().clear();
-        self.pictures.clear();
-        self.statuses.leave();
-        self.redraw_statuses();
+        self.forget_pictures();
 
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
@@ -5491,7 +5519,8 @@ impl App {
     }
 
     /// Shows a new reading of the folder being shown, keeping the selected items, the
-    /// focused one and the scroll position. Does nothing if nothing changed.
+    /// focused one (or, if it is gone, the one after it) and the scroll position. Does nothing if
+    /// nothing changed.
     fn replace_entries(&self, entries: Vec<Entry>) {
         // Which groups the drives and what is in Network are in depends on more than their entries.
         let more = matches!(self.page_kind.get(), Page::Drives | Page::Network);
@@ -5523,6 +5552,10 @@ impl App {
         let moved = |index: isize| {
             let index = usize::try_from(index).ok()?;
             new_place.get(index).copied().flatten()
+        };
+        let nearest = |index: isize| {
+            let index = usize::try_from(index).ok()?;
+            fs_model::nearest_left(&new_place, index)
         };
         // A file that changed may have a new icon.
         {
@@ -5567,7 +5600,11 @@ impl App {
             };
             set(usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
             for (index, state) in states {
-                if let Some(index) = moved(index) {
+                let place = match state {
+                    LVIS_FOCUSED => nearest(index),
+                    _ => moved(index),
+                };
+                if let Some(index) = place {
                     set(index, state, state);
                 }
             }
@@ -5580,7 +5617,7 @@ impl App {
         // Keep the same item at the top, unless the list was scrolled all the way up. The
         // views that aren't in rows stay scrolled where they were.
         if top > 0 && count > 0 {
-            let wanted = moved(top as isize).unwrap_or(top).min(count - 1);
+            let wanted = nearest(top as isize).unwrap_or(top).min(count - 1);
             if !self.groups.is_hidden(wanted) {
                 let distance = self.item_rect(wanted as i32, LVIR_BOUNDS).top - top_place;
                 send(self.list, LVM_SCROLL, 0, distance as isize);
@@ -9886,6 +9923,7 @@ impl App {
     /// was nothing to do, or the user cancelled or skipped it all.
     fn transfer(&self, sources: Vec<PathBuf>, folder: &Path, cut: bool) -> bool {
         let mut items: Vec<Transfer> = Vec::new();
+        let mut names = HashSet::new();
         // What is in a folder that is moved goes with it.
         let sources = if cut {
             fs_model::without_nested(sources)
@@ -9910,7 +9948,7 @@ impl App {
                 continue;
             }
             let is_dir = source.is_dir();
-            let dest = fs_model::destination(folder, &name, is_dir, beside, &items);
+            let dest = fs_model::destination(folder, &name, is_dir, beside, &mut names);
             items.push(Transfer::new(source, dest, is_dir));
         }
         let (action, went) = self.carry_out(&mut items, cut);
@@ -10033,7 +10071,7 @@ impl App {
             let folders = paths.into_iter().filter_map(|path| path.parent());
             self.folders_changed(folders.map(Path::to_path_buf).collect(), &[]);
         } else {
-            self.refresh();
+            self.refresh_unselected();
         }
     }
 

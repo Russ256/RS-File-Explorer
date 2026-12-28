@@ -321,6 +321,23 @@ public static class Native {
         return FindWindowExW(Page(main), IntPtr.Zero, "SysListView32", null);
     }
 
+    // The first item in sight in the details view, the one that the keyboard is on (-1 if none), how
+    // many are selected and how many there are.
+    public static int[] ListPlace(IntPtr main) {
+        IntPtr list = List(main);
+        return new int[] {
+            (int) SendMessageW(list, 0x1027 /* LVM_GETTOPINDEX */, IntPtr.Zero, IntPtr.Zero),
+            (int) SendMessageW(list, 0x100C /* LVM_GETNEXTITEM */, (IntPtr) (-1), (IntPtr) 1 /* LVNI_FOCUSED */),
+            (int) SendMessageW(list, 0x1032 /* LVM_GETSELECTEDCOUNT */, IntPtr.Zero, IntPtr.Zero),
+            (int) SendMessageW(list, 0x1004 /* LVM_GETITEMCOUNT */, IntPtr.Zero, IntPtr.Zero)
+        };
+    }
+
+    // Gives the list a key as if the app had the keyboard, whatever has it.
+    public static void PostKey(IntPtr main, int key) {
+        PostMessageW(List(main), 0x100 /* WM_KEYDOWN */, (IntPtr) key, (IntPtr) 1);
+    }
+
     public static Part[] Rows(IntPtr main) {
         List<Part> parts = new List<Part>();
         AddParts(List(main), parts);
@@ -1000,6 +1017,15 @@ function Find-InTree([string] $name) {
     [Native]::TreeRows($app.MainWindowHandle) | Where-Object Name -eq $name | Select-Object -First 1
 }
 
+# Scrolls to an item in the navigation pane that isn't in sight.
+function Show-InTree([string] $name) {
+    if ([Native]::InSight($app.MainWindowHandle, (Find-InTree $name))) { return }
+    # Windows scrolls back to an item that was clicked once that can't become a double click any more.
+    $left = [System.Windows.Forms.SystemInformation]::DoubleClickTime + 100 - $script:lastClick.Time.ElapsedMilliseconds
+    if ($left -gt 0) { Start-Sleep -Milliseconds $left }
+    [Native]::ShowRow($app.MainWindowHandle, $name)
+}
+
 function Click-InTree([string] $name, [switch] $Right) {
     if (-not (Wait-For { Find-InTree $name })) {
         Save-Screen 'missing-in-tree'
@@ -1007,7 +1033,7 @@ function Click-InTree([string] $name, [switch] $Right) {
     }
     # The app scrolls the tree itself when something above the rows changes, which can be just now.
     Wait-For {
-        [Native]::ShowRow($app.MainWindowHandle, $name)
+        Show-InTree $name
         Wait-Quiet
         $script:row = Find-InTree $name
         [Native]::InSight($app.MainWindowHandle, $script:row)

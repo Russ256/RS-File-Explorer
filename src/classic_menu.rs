@@ -499,6 +499,10 @@ pub fn track(owner: HWND, message: u32, made: u32, prepared: Prepared, place: PO
                 WM_KEYDOWN => msg.wParam == VK_ESCAPE as usize,
                 _ => false,
             };
+            if has_opened && msg.message == WM_KEYDOWN && gives_up {
+                // The menu gets the keys itself, unless Windows didn't let its window be in front.
+                send_escape(id);
+            }
             if gives_up && !has_opened {
                 // An extension may never let it open.
                 unsafe { TerminateProcess(process.as_raw_handle(), 0) };
@@ -514,7 +518,27 @@ pub fn track(owner: HWND, message: u32, made: u32, prepared: Prepared, place: PO
     }
 }
 
+/// Has a process' menu, or its submenu, close as Escape does.
+fn send_escape(process: u32) {
+    let mut window = null_mut();
+    loop {
+        window = unsafe { FindWindowExW(null_mut(), window, CLASS, null()) };
+        if window.is_null() {
+            return;
+        }
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut owner) };
+        if owner == process {
+            // An open menu takes the keys that come to any window of its thread.
+            unsafe { PostMessageW(window, WM_KEYDOWN, VK_ESCAPE as usize, 1) };
+        }
+    }
+}
+
 // ---- The process that shows the menu ----
+
+/// The class of its window.
+const CLASS: PCWSTR = w!("RsFileExplorerMoreOptions");
 
 /// Whether what was picked has been started, and returned.
 static HAS_RETURNED: AtomicBool = AtomicBool::new(false);
@@ -1503,7 +1527,7 @@ unsafe fn owner_window(app: HWND) -> Option<HWND> {
         let mut class: WNDCLASSW = std::mem::zeroed();
         class.lpfnWndProc = Some(window_proc);
         class.hInstance = instance;
-        class.lpszClassName = w!("RsFileExplorerMoreOptions");
+        class.lpszClassName = CLASS;
         RegisterClassW(&class);
         let mut place: RECT = std::mem::zeroed();
         GetWindowRect(app, &mut place);

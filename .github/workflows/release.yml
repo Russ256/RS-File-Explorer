@@ -59,10 +59,7 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      # With the C runtime built in, the program runs on PCs without the Visual C++ files.
       - name: Build
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked
 
       - name: Publish

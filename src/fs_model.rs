@@ -1863,6 +1863,14 @@ pub fn new_positions(old: &[Entry], new: &[Entry]) -> Vec<Option<usize>> {
         .collect()
 }
 
+/// Where the item that was at `index` is now, given `new_positions`. If it is gone, the first one
+/// after it that isn't, or else the last one before it.
+pub fn nearest_left(new_places: &[Option<usize>], index: usize) -> Option<usize> {
+    let (before, after) = new_places.split_at_checked(index)?;
+    let mut left = after.iter().chain(before.iter().rev()).flatten();
+    left.next().copied()
+}
+
 #[cfg(windows)]
 fn attributes(meta: &fs::Metadata) -> u32 {
     use std::os::windows::fs::MetadataExt;
@@ -2175,20 +2183,26 @@ impl Transfer {
 
 /// Where an item called `name` goes that is pasted or dropped into `folder`. A name that is taken
 /// stays as it is, for Windows to ask what to do, except for a copy beside the original
-/// (`beside`) or if another of the items has it (`others`): those get a free name.
+/// (`beside`) or if another of the items has it: those get a free name. `claimed` has the names of
+/// the others, in small letters, and this one's is added. There can be many thousands.
 pub fn destination(
     folder: &Path,
     name: &str,
     is_dir: bool,
     beside: bool,
-    others: &[Transfer],
+    claimed: &mut HashSet<String>,
 ) -> PathBuf {
-    let to = folder.join(name);
-    let claimed = |p: &Path| others.iter().any(|other| recycle::same_path(&other.to, p));
-    if !beside && !claimed(&to) {
-        return to;
+    let key = |path: &Path| {
+        let name = path.file_name().unwrap_or_default();
+        name.to_string_lossy().to_lowercase()
+    };
+    let is_claimed = |path: &Path| claimed.contains(&key(path));
+    let mut to = folder.join(name);
+    if beside || is_claimed(&to) {
+        to = unique_destination(folder, name, is_dir, |p| p.exists() || is_claimed(p));
     }
-    unique_destination(folder, name, is_dir, |p| p.exists() || claimed(p))
+    claimed.insert(key(&to));
+    to
 }
 
 /// Where to paste an item called `name` into `folder` without overwriting anything:
@@ -4450,6 +4464,12 @@ mod tests {
         let new = read(&["a.txt", "b.txt", "d.txt"]);
         assert_eq!(new_positions(&old, &new), [Some(1), None, Some(2)]);
         assert_eq!(new_positions(&old, &old), [Some(0), Some(1), Some(2)]);
+        let places = [Some(0), None, None, Some(1), None];
+        assert_eq!(nearest_left(&places, 0), Some(0));
+        assert_eq!(nearest_left(&places, 1), Some(1));
+        assert_eq!(nearest_left(&places, 4), Some(1));
+        assert_eq!(nearest_left(&[None], 0), None);
+        assert_eq!(nearest_left(&places, 9), None);
     }
 
     #[test]
@@ -4486,21 +4506,26 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a.txt"), "").unwrap();
-        let mut others = Vec::new();
+        let mut others = HashSet::new();
         // Windows asks about this one.
-        let to = destination(&root, "a.txt", false, false, &others);
+        let to = destination(&root, "a.txt", false, false, &mut others);
         assert_eq!(to, root.join("a.txt"));
-        others.push(Transfer::new("x/a.txt".into(), to, false));
-        assert!(others[0].taken);
+        let mut first = Transfer::new("x/a.txt".into(), to, false);
+        assert!(first.taken);
         assert_eq!(
-            destination(&root, "A.txt", false, false, &others),
+            destination(&root, "A.txt", false, false, &mut others),
             root.join("A - Copy.txt")
         );
+        // And that name isn't free any more either.
         assert_eq!(
-            destination(&root, "a.txt", false, true, &[]),
+            destination(&root, "a.TXT", false, false, &mut others),
+            root.join("a - Copy (2).TXT")
+        );
+        assert_eq!(
+            destination(&root, "a.txt", false, true, &mut HashSet::new()),
             root.join("a - Copy.txt")
         );
-        let free = destination(&root, "b.txt", false, false, &others);
+        let free = destination(&root, "b.txt", false, false, &mut others);
         assert_eq!(free, root.join("b.txt"));
         let mut new = Transfer::new("x/b.txt".into(), free, false);
         assert!(!new.taken);
@@ -4510,9 +4535,22 @@ mod tests {
         fs::write(root.join("b.txt"), "").unwrap();
         new.look_for();
         assert_eq!(new.landed.as_deref(), Some("b.txt"));
-        others[0].look_for();
-        assert_eq!(others[0].landed, None);
+        first.look_for();
+        assert_eq!(first.landed, None);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_names_of_very_many_items_are_soon_decided() {
+        let start = Instant::now();
+        let mut claimed = HashSet::new();
+        for number in 0..20_000 {
+            let name = format!("IMG_{number:05}.jpg");
+            let to = destination(Path::new("nowhere"), &name, false, false, &mut claimed);
+            assert_eq!(to, Path::new("nowhere").join(name));
+        }
+        // It takes a fraction of a second, but took minutes when each was compared with the others.
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
