@@ -54,6 +54,8 @@ mod registry;
 #[cfg(windows)]
 mod search;
 #[cfg(windows)]
+mod share;
+#[cfg(windows)]
 mod shortcuts;
 #[cfg(windows)]
 mod transfer;

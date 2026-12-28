@@ -1,4 +1,4 @@
-//! The row of buttons on the right-click menu (Cut, Copy, Paste, Rename and Delete), as Windows
+//! The row of buttons on the right-click menu (Cut, Copy, Paste, Rename, Share and Delete), as Windows
 //! 11's Explorer has: at the end of the menu that is nearer to the mouse.
 //!
 //! Windows' menus have no such thing, so the row is one tall item, which this draws over with
