@@ -431,11 +431,11 @@ try {
         }
         Click-Menu 'Properties'
         $time = [Diagnostics.Stopwatch]::StartNew()
-        Check 'the mouse shows that they are on their way' { [Native]::IsStarting() }
+        Check 'the mouse shows that they are on their way' { [Native]::IsStarting($app.MainWindowHandle) }
         Wait-For { (& $front) -ne 0 -and (& $front) -ne $app.MainWindowHandle } 30 | Out-Null
         Write-Host "      the properties after $($time.ElapsedMilliseconds) ms"
         Check 'they open from there too' { [Native]::Title((& $front)) -like 'Pretend router*Properties' }
-        Check 'and the mouse is as usual again' { -not [Native]::IsStarting() }
+        Check 'and the mouse is as usual again' { -not [Native]::IsStarting($app.MainWindowHandle) }
         [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
         Focus-App
         Test-DragLinks 'Pretend router' 'Pretend router - Shortcut.lnk'

@@ -33,13 +33,10 @@ public static class Native {
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
 
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-    [StructLayout(LayoutKind.Sequential)] struct CURSORINFO { public int Size, Flags; public IntPtr Cursor; public int X, Y; }
-    [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CURSORINFO info);
-    [DllImport("user32.dll")] static extern IntPtr LoadCursorW(IntPtr module, IntPtr name);
-    // Whether the mouse shows that something is about to open.
-    public static bool IsStarting() {
-        var info = new CURSORINFO { Size = Marshal.SizeOf(typeof(CURSORINFO)) };
-        return GetCursorInfo(ref info) && info.Cursor == LoadCursorW(IntPtr.Zero, (IntPtr) 32650 /* IDC_APPSTARTING */);
+    // Whether the mouse shows that something is about to open. The app is asked, as Windows would when
+    // the mouse moves, as what Windows says of the cursor isn't always right on the test machine.
+    public static bool IsStarting(IntPtr main) {
+        return SendMessageW(main, 0x20 /* WM_SETCURSOR */, IntPtr.Zero, (IntPtr) 0x02000001 /* moved, HTCLIENT */) != IntPtr.Zero;
     }
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
