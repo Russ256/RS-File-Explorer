@@ -1012,7 +1012,13 @@ function Wait-Search {
 # rest of what is selected. $keys are held when it is dropped, such as 0x12 for Alt.
 function Drag-Item([string] $name, [string] $onto, [string] $shot = '13-dragging', [switch] $InTree, [switch] $Right, [byte[]] $keys = @()) {
     if ($InTree) {
-        [Native]::ShowRow($app.MainWindowHandle, $onto)
+        # With some rows around it, as a drag near the edge scrolls the tree.
+        $names = @([Native]::TreeRows($app.MainWindowHandle).Name)
+        $place = [array]::IndexOf($names, $onto)
+        foreach ($beside in ($place - 3), ($place + 3), $place) {
+            $beside = [Math]::Max(0, [Math]::Min($names.Count - 1, $beside))
+            if ($names[$beside]) { [Native]::ShowRow($app.MainWindowHandle, $names[$beside]) }
+        }
         Wait-Quiet
     }
     $to = if ($InTree) { Find-InTree $onto } else { Find-Item $onto }

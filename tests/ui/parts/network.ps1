@@ -50,6 +50,14 @@ function Test-MoreProperties([string] $name) {
     Check 'and the keys are for the list again after that' { [Native]::Keyboard($app.MainWindowHandle) -like 'focus: SysListView32*' }
 }
 
+# Windows sometimes misses that the computer is there, until it says so again.
+function Wait-Computer {
+    foreach ($attempt in 1..4) {
+        if (Wait-For { Find-Item $computer } 30) { break }
+        Restart-Service fdrespub -Force
+    }
+}
+
 # Drags something from Network to a folder and to the desktop, which both get a shortcut.
 function Test-DragLinks([string] $name, [string] $link, [switch] $CanCopy) {
     $onDesktop = Join-Path ([Environment]::GetFolderPath('Desktop')) $link
@@ -162,11 +170,7 @@ try {
         Start-Service $name
     }
     # Network is looked through again every few seconds, without being told to.
-    # Windows sometimes misses that the computer is there, until it says so again.
-    foreach ($attempt in 1..4) {
-        if (Wait-For { Find-Item $computer } 30) { break }
-        Restart-Service fdrespub -Force
-    }
+    Wait-Computer
     if (Find-Item $computer) {
         Check 'Network shows a computer that appears' { Find-Item $computer }
         Check 'and says what it is' { (Get-Status $computer) -match 'Category: Computer' -or [Native]::Groups($app.MainWindowHandle) -ge 1 }
@@ -228,7 +232,7 @@ try {
         Click-Item $computer -Right
         Click-Menu 'Unpin from Quick access'
         Check 'and can be unpinned' { -not (Get-PinnedComputers) }
-        Click-InTree 'Network'
+        Wait-Computer
         Click-InTree $computer -Right
         Check "but the app's in the navigation pane" {
             (Find-MenuItem 'Open in new window') -and (Find-MenuItem 'Show more options') -and
