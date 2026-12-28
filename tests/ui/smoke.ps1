@@ -1017,6 +1017,15 @@ function Find-InTree([string] $name) {
     [Native]::TreeRows($app.MainWindowHandle) | Where-Object Name -eq $name | Select-Object -First 1
 }
 
+# Scrolls to an item in the navigation pane that isn't in sight.
+function Show-InTree([string] $name) {
+    if ([Native]::InSight($app.MainWindowHandle, (Find-InTree $name))) { return }
+    # Windows scrolls back to an item that was clicked once that can't become a double click any more.
+    $left = [System.Windows.Forms.SystemInformation]::DoubleClickTime + 100 - $script:lastClick.Time.ElapsedMilliseconds
+    if ($left -gt 0) { Start-Sleep -Milliseconds $left }
+    [Native]::ShowRow($app.MainWindowHandle, $name)
+}
+
 function Click-InTree([string] $name, [switch] $Right) {
     if (-not (Wait-For { Find-InTree $name })) {
         Save-Screen 'missing-in-tree'
@@ -1024,7 +1033,7 @@ function Click-InTree([string] $name, [switch] $Right) {
     }
     # The app scrolls the tree itself when something above the rows changes, which can be just now.
     Wait-For {
-        [Native]::ShowRow($app.MainWindowHandle, $name)
+        Show-InTree $name
         Wait-Quiet
         $script:row = Find-InTree $name
         [Native]::InSight($app.MainWindowHandle, $script:row)
