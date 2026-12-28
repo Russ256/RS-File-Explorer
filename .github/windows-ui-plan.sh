@@ -9,7 +9,7 @@ set -euo pipefail
 all='[
   {"name": "files", "parts": "files,shortcuts,linux,cloud,menus,tree,replace"},
   {"name": "search", "parts": "search,home,drives"},
-  {"name": "settings", "parts": "extensions,taskbar,settings,clicks"}
+  {"name": "settings", "parts": "extensions,taskbar,settings,clicks,share"}
 ]'
 
 # Whether none of the files in a comparison matters to the tests. GitHub lists 300 files at most.
