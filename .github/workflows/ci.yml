@@ -1,5 +1,6 @@
 # Checks the formatting, runs the unit tests, and checks the code for mistakes, the Windows
-# code too. It runs on Linux, which costs less than Windows and can do all of this.
+# code too. Linux can do all of this and costs less, but the unit tests run on Windows as well: a
+# release runs them there, and some things, such as what is between folders in a path, are different.
 name: CI
 
 on:
@@ -52,3 +53,24 @@ jobs:
       # Without the target, this would skip all the code that is only for Windows.
       - name: Clippy
         run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+
+  windows-tests:
+    name: unit tests on Windows
+    runs-on: windows-2025 # as in release.yml
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Unit tests
+        run: cargo test --locked | tee "$RUNNER_TEMP/tests.txt"
+
+      - name: Test report
+        if: ${{ !cancelled() }}
+        run: |
+          touch "$RUNNER_TEMP/tests.txt"
+          awk -f .github/test-report.awk "$RUNNER_TEMP/tests.txt" >> "$GITHUB_STEP_SUMMARY"

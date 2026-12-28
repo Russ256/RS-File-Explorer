@@ -33,8 +33,8 @@ than a GUI framework, so there is no GPU renderer or font atlas to load:
 
 ## Checks and reviews
 
-GitHub checks the formatting, unit tests and Clippy for each pull request, and again when it is
-merged (`.github/workflows/ci.yml`).
+GitHub checks the formatting, unit tests (on Linux and Windows) and Clippy for each pull request,
+and again when it is merged (`.github/workflows/ci.yml`).
 
 Claude reviews each pull request when it is opened or marked ready for review
 (`claude-review.yml`), and then shows in its Reviewers list. If it is opened with conflicts, the
