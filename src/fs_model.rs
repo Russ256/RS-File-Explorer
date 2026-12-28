@@ -3174,6 +3174,12 @@ pub fn menu_process_is_done(last_used: Duration, last_held: Duration) -> bool {
     last_used >= LINGER && (last_held >= LINGER || last_used >= LONGEST_HELD)
 }
 
+/// Whether Windows can share some items, given which of them are folders. As in Explorer, that is
+/// only for files.
+pub fn can_share(folders: &[bool]) -> bool {
+    !folders.is_empty() && !folders.contains(&true)
+}
+
 /// Whether one of Windows' commands for a drive is on the first right-click menu too, as in
 /// Explorer: those of BitLocker (such as "encrypt-bde-elev" and "manage-bde"), Format, Eject and,
 /// for a network drive, Disconnect.
@@ -3267,6 +3273,7 @@ pub enum ShellCommand {
     PasteShortcut,
     CreateShortcut,
     Rename,
+    Share,
     Delete,
     Undo,
 }
@@ -3287,10 +3294,12 @@ pub struct ShellCommands {
     pub paste_shortcut: bool,
     /// Create shortcut. Not for what is in a ZIP file.
     pub link: bool,
+    /// Only for files, and not for those in a ZIP file.
+    pub share: bool,
 }
 
 impl ShellCommand {
-    pub const ALL: [ShellCommand; 11] = [
+    pub const ALL: [ShellCommand; 12] = [
         ShellCommand::Open,
         ShellCommand::NewWindow,
         ShellCommand::Cut,
@@ -3300,6 +3309,7 @@ impl ShellCommand {
         ShellCommand::PasteShortcut,
         ShellCommand::CreateShortcut,
         ShellCommand::Rename,
+        ShellCommand::Share,
         ShellCommand::Delete,
         ShellCommand::Undo,
     ];
@@ -3319,6 +3329,8 @@ impl ShellCommand {
             "pastelink" if can.paste_shortcut => ShellCommand::PasteShortcut,
             "link" if can.link => ShellCommand::CreateShortcut,
             "rename" if can.rename => ShellCommand::Rename,
+            // Its window has to be over one of the same process.
+            "windows.modernshare" if can.share => ShellCommand::Share,
             "delete" if can.change => ShellCommand::Delete,
             "undo" => ShellCommand::Undo,
             _ => return None,
@@ -5370,6 +5382,15 @@ mod tests {
     }
 
     #[test]
+    fn only_files_are_shared() {
+        assert!(can_share(&[false]));
+        assert!(can_share(&[false, false]));
+        assert!(!can_share(&[true]));
+        assert!(!can_share(&[false, true]));
+        assert!(!can_share(&[]));
+    }
+
+    #[test]
     fn menu_process_ends() {
         let done =
             |used, held| menu_process_is_done(Duration::from_secs(used), Duration::from_secs(held));
@@ -5396,11 +5417,13 @@ mod tests {
             paste: true,
             paste_shortcut: true,
             link: true,
+            share: true,
         };
         let command = |verb| ShellCommand::from_verb(verb, all);
         assert_eq!(command("Rename"), Some(ShellCommand::Rename));
         assert_eq!(command("delete"), Some(ShellCommand::Delete));
         assert_eq!(command("open"), Some(ShellCommand::Open));
+        assert_eq!(command("Windows.ModernShare"), Some(ShellCommand::Share));
         // Files are opened by Windows, as are several folders.
         let files = ShellCommands { open: false, ..all };
         assert_eq!(ShellCommand::from_verb("open", files), None);
@@ -5416,6 +5439,7 @@ mod tests {
             paste: false,
             paste_shortcut: false,
             link: false,
+            share: false,
         };
         // A drive.
         let drive = ShellCommands {
@@ -5438,6 +5462,7 @@ mod tests {
             "pastelink",
             "link",
             "rename",
+            "windows.modernshare",
             "delete",
         ] {
             assert_eq!(ShellCommand::from_verb(verb, none), None);

@@ -354,6 +354,7 @@ pub fn prepare(owner: HWND, request: &Request, ready: Option<Ready>) -> Option<P
         request.app_can.paste,
         request.app_can.paste_shortcut,
         request.app_can.link,
+        request.app_can.share,
     ];
     let flags = flags.map(|flag| if flag { "1" } else { "0" }).join(" ");
     let count = request.paths.len();
@@ -625,6 +626,7 @@ fn show_menu(lines: &mut dyn Iterator<Item = String>, references: Option<*mut i3
         paste: flag()?,
         paste_shortcut: flag()?,
         link: flag()?,
+        share: flag()?,
     };
     let instead_of_open = lines.next()?;
     let mut classes = || {
