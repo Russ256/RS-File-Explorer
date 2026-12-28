@@ -73,7 +73,8 @@ use crate::menu_row;
 use crate::new_menu::NewMenu;
 use crate::open_with::{self, OpenWith, Opener};
 use crate::options::{
-    self, ExplorerSettings, Options, Underline, WM_CLEAR_HISTORY, WM_OPTIONS_PICKED,
+    self, ExplorerSettings, Options, Underline, WM_CLEAR_HISTORY, WM_FOLDER_VIEWS,
+    WM_OPTIONS_PICKED,
 };
 use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::{self, Pins, QuickLink};
@@ -1652,14 +1653,67 @@ impl App {
         let Some(old) = self.look.replace(Some(look)) else {
             return;
         };
+        if look != old && self.saves_look() {
+            let folder = self.current.borrow().clone();
+            let share = self.options.get().share;
+            folder_views::save(&folder, share, look, old, &|| self.likely_type());
+        }
+    }
+
+    /// Whether what is shown has a look of its own that is saved.
+    fn saves_look(&self) -> bool {
         let folder = self.current.borrow().clone();
         // Neither the drives, which a search can be of, nor the Linux distributions are in a folder.
         let is_folder = !folder.as_os_str().is_empty() && !fs_model::is_linux_root(&folder);
         // What a folder that can't be read has saved isn't known, so it mustn't be replaced.
         let known = self.address_error.borrow().is_empty();
-        if look != old && is_folder && known && !self.searching() {
-            folder_views::save(&folder, self.options.get().share, look, old);
+        self.look.get().is_some() && is_folder && known && !self.searching()
+    }
+
+    /// What Explorer would probably take the folder being shown for.
+    fn likely_type(&self) -> &'static str {
+        let (shown, left_out) = (self.entries.borrow(), self.filtered_out.borrow());
+        folder_views::likely_type(shown.iter().chain(left_out.iter()))
+    }
+
+    /// Apply to Folders and Reset Folders on the View tab of Options, and whether they can be used.
+    fn set_folder_views(&self, what: usize) -> bool {
+        if !self.saves_look() {
+            return false;
         }
+        if what == options::VIEWS_ASK {
+            return true;
+        }
+        // Any that were just dragged are part of the look.
+        self.save_column_widths();
+        let folder = self.current.borrow().clone();
+        let options = self.options.get();
+        let usual = FolderLook {
+            view: View::default(),
+            sort: (Column::Name, true),
+            group_by: None,
+            columns: Columns::default(),
+            widths: Widths::default(),
+        };
+        let look = match what {
+            options::VIEWS_APPLY => self.look.get(),
+            // With settings of its own, the app would otherwise start with File Explorer's again.
+            _ if !options.share => Some(usual),
+            _ => None,
+        };
+        folder_views::set_all(&folder, options.share, look, &|| self.likely_type());
+        if what == options::VIEWS_RESET {
+            // What folders without a look of their own get.
+            options::save_view(usual.view);
+            self.change_options(Options {
+                columns: usual.columns,
+                widths: usual.widths,
+                ..options
+            });
+            self.take_look(Some(&|| self.likely_type()));
+            self.show_folder(folder);
+        }
+        true
     }
 
     /// The view, sorting or grouping was changed: saves it if each folder has its own.
@@ -1675,9 +1729,9 @@ impl App {
     }
 
     /// Has the contents pane show things as the folder in `current` was last shown, if each has a
-    /// look of its own. The caller then fills it. `readable` is false for a folder that couldn't be
-    /// read, for which asking Windows could take long.
-    fn take_look(&self, readable: bool) {
+    /// look of its own. The caller then fills it. `likely` tells what Explorer would probably take the
+    /// folder for. It is None for one that couldn't be read, for which asking Windows could take long.
+    fn take_look(&self, likely: Option<&dyn Fn() -> &'static str>) {
         let options = self.options.get();
         let (old, old_widths) = (self.columns(), self.widths_of(options));
         let look = (options.folder_views && self.page_kind.get() == Page::Folder).then(|| {
@@ -1690,9 +1744,9 @@ impl App {
             };
             let folder = self.current.borrow().clone();
             let none = folder.as_os_str().is_empty() || fs_model::is_linux_root(&folder);
-            match none || !readable {
-                true => usual,
-                false => folder_views::load(&folder, options.share, usual),
+            match likely {
+                Some(likely) if !none => folder_views::load(&folder, options.share, usual, likely),
+                _ => usual,
             }
         });
         self.look.set(look);
@@ -1863,7 +1917,7 @@ impl App {
             // What is found in them are files and folders.
             self.save_column_widths();
             self.set_page(Page::Folder);
-            self.take_look(false);
+            self.take_look(None);
         }
         unsafe { SetWindowTextW(self.search_box, wide(&query.text).as_ptr()) };
         let folder = self.current.borrow().clone();
@@ -4081,7 +4135,8 @@ impl App {
         // It may be possible to read the folder now, and not the last time.
         let unknown = !self.address_error.borrow().is_empty();
         if turned || searched || !same_folder || unknown {
-            self.take_look(error.is_empty());
+            let likely = || folder_views::likely_type(entries.iter());
+            self.take_look(error.is_empty().then_some(&likely));
         }
         if page == Page::Drives {
             self.read_drives();
@@ -6149,7 +6204,7 @@ impl App {
             && !self.searching()
             && (old.folder_views || options.folder_views)
         {
-            self.take_look(true);
+            self.take_look(Some(&|| self.likely_type()));
             let folder = self.current.borrow().clone();
             self.show_folder(folder);
         }
@@ -10889,6 +10944,7 @@ impl App {
                 quick::clear_history();
                 unsafe { SetTimer(hwnd, TIMER_QUICK_CHANGED, FOLDER_CHANGED_DELAY, None) };
             }
+            WM_FOLDER_VIEWS => return Some(self.set_folder_views(wparam).into()),
             WM_UPDATE_STATUS => self.update_status(),
             WM_COLUMNS_DRAGGED => self.columns_dragged(),
             WM_FIT_CONTENT => self.fit_content(),

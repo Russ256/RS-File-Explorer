@@ -792,6 +792,134 @@ pub fn sort_from_saved(bytes: &[u8]) -> Option<(Column, bool)> {
     column.can_sort().then_some((column, direction >= 0))
 }
 
+/// What Explorer calls the values that tell how a folder is shown.
+pub mod saved {
+    pub const MODE: &str = "Mode";
+    pub const LOGICAL_MODE: &str = "LogicalViewMode";
+    pub const ICON_SIZE: &str = "IconSize";
+    pub const VIEW_CLASS: &str = "Vid";
+    pub const FLAGS: &str = "FFlags";
+    pub const SORT: &str = "Sort";
+    pub const COLUMNS: &str = "ColInfo";
+    pub const GROUP: &str = "GroupView";
+    pub const GROUP_GUID: &str = "GroupByKey:FMTID";
+    pub const GROUP_NUMBER: &str = "GroupByKey:PID";
+    pub const GROUP_DIRECTION: &str = "GroupByDirection";
+    /// -1.
+    pub const DESCENDING: u32 = u32::MAX;
+}
+
+/// Where such values are: a folder's bag, or `SavedDefaults`.
+pub trait SavedValues {
+    fn number(&self, name: &str) -> Option<u32>;
+    fn text(&self, name: &str) -> Option<String>;
+    fn bytes(&self, name: &str) -> Option<Vec<u8>>;
+
+    /// How they say that a folder is shown. None if they don't. What is missing, or the app doesn't
+    /// have, is as in `usual`.
+    fn look(&self, usual: FolderLook) -> Option<FolderLook> {
+        let view = View::from_saved(self.number(saved::MODE)?, self.number(saved::ICON_SIZE));
+        let sort = self.bytes(saved::SORT);
+        let sort = sort.and_then(|bytes| sort_from_saved(&bytes));
+        let columns = self.bytes(saved::COLUMNS);
+        let columns = columns.and_then(|bytes| columns_from_saved(&bytes, usual.widths));
+        let (columns, widths) = columns.unwrap_or((usual.columns, usual.widths));
+        let group_by = self.text(saved::GROUP_GUID);
+        let group_by = match group_by.zip(self.number(saved::GROUP_NUMBER)) {
+            Some((guid, number)) => Column::from_property(&guid, number).map(|column| {
+                let direction = self.number(saved::GROUP_DIRECTION);
+                (column, direction != Some(saved::DESCENDING))
+            }),
+            None => usual.group_by,
+        };
+        Some(FolderLook {
+            view: view.unwrap_or(usual.view),
+            sort: sort.unwrap_or(usual.sort),
+            group_by,
+            columns,
+            widths,
+        })
+    }
+}
+
+/// How folders of one type are shown after Apply to Folders in Explorer, which keeps all the values
+/// in one: a header, and a list of properties as Windows writes them. Each has the name, the kind
+/// and the bytes of a value.
+pub struct SavedDefaults(Vec<(String, u32, Vec<u8>)>);
+
+impl SavedDefaults {
+    pub fn new(bytes: &[u8]) -> Option<SavedDefaults> {
+        // The mark of a list, and the GUID of one whose properties have names.
+        const START: &[u8] =
+            b"1SPS\x05\xD5\xCD\xD5\x9C\x2E\x1B\x10\x93\x97\x08\x00\x2B\x2C\xF9\xAE";
+        let start = bytes.windows(START.len()).position(|part| part == START)?;
+        let mut rest = &bytes[start + START.len()..];
+        let mut values = Vec::new();
+        // The list ends with a length of 0.
+        while let Some(length @ 1..) = saved_number(rest, 0) {
+            let value = rest.get(4..length as usize)?;
+            let name_end = 5 + saved_number(value, 0)? as usize;
+            let name = saved_text(value.get(5..name_end)?);
+            let kind = saved_number(value, name_end)?;
+            values.push((name, kind, value[name_end + 4..].to_vec()));
+            rest = &rest[length as usize..];
+        }
+        Some(SavedDefaults(values))
+    }
+
+    fn value(&self, name: &str, kind: u32) -> Option<&[u8]> {
+        let mut values = self.0.iter();
+        let value = values.find(|value| value.0 == name && value.1 == kind)?;
+        Some(&value.2)
+    }
+}
+
+/// Text in what Explorer saved, up to its end or the first 0.
+fn saved_text(bytes: &[u8]) -> String {
+    let units = bytes
+        .as_chunks()
+        .0
+        .iter()
+        .map(|two| u16::from_le_bytes(*two));
+    let units: Vec<u16> = units.take_while(|unit| *unit != 0).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// What starts with its length, and where it ends.
+fn saved_part(bytes: &[u8]) -> Option<(&[u8], usize)> {
+    let end = 4 + saved_number(bytes, 0)? as usize;
+    Some((bytes.get(4..end)?, end))
+}
+
+// The kinds are Windows' VT_UI4, VT_BSTR and VT_STREAM.
+impl SavedValues for SavedDefaults {
+    fn number(&self, name: &str) -> Option<u32> {
+        saved_number(self.value(name, 19)?, 0)
+    }
+
+    fn text(&self, name: &str) -> Option<String> {
+        Some(saved_text(saved_part(self.value(name, 8)?)?.0))
+    }
+
+    /// The bytes come after a name of their own, which is filled up to a multiple of four.
+    fn bytes(&self, name: &str) -> Option<Vec<u8>> {
+        let value = self.value(name, 66)?;
+        let start = saved_part(value)?.1.next_multiple_of(4);
+        Some(saved_part(value.get(start..)?)?.0.to_vec())
+    }
+}
+
+/// What Explorer would probably take a folder for, which it finds out when it is first there: the
+/// name of a type of folder, from those that the files in it belong in, if they are known.
+pub fn likely_folder_type(files: &[Option<&'static str>]) -> &'static str {
+    let most = |name: &&str| {
+        let count = files.iter().filter(|file| **file == Some(*name)).count();
+        count * 2 > files.len()
+    };
+    let types = ["Documents", "Pictures", "Music", "Videos"];
+    types.into_iter().find(most).unwrap_or("Generic")
+}
+
 /// What Explorer's list of a folder's columns starts with: a mark, its version, how many columns
 /// there are and how long each is. Then follow the property and width of each.
 const COLUMNS_MARK: u32 = 0xFDDF_DFFD;
@@ -5259,6 +5387,74 @@ mod tests {
         assert_eq!(sort_from_saved(&saved("01000000 *0E")), None);
         assert_eq!(sort_from_saved(&[]), None);
         assert_eq!(sort_to_saved((Column::Folder, true)), None);
+    }
+
+    /// What File Explorer wrote for Apply to Folders in a folder with large icons, sorted by size
+    /// with the largest first and grouped by type.
+    const APPLIED: &str = "\
+         1C000000000000000000000000000000000000000000000000000000F1F1F1F114000000000000000000\
+         000000000000D0020000CC0200003153505305D5CDD59C2E1B10939708002B2CF9AE8300000022000000\
+         00470072006F0075007000420079004B00650079003A0046004D005400490044000000080000004E0000\
+         007B00420037003200350046003100330030002D0034003700450046002D0031003000310041002D0041\
+         003500460031002D003000320036003000380043003900450045004200410043007D0000000000330000\
+         002200000000470072006F00750070004200790044006900720065006300740069006F006E0000001300\
+         0000010000005B0000000A0000000053006F00720074000000420000001E000000700072006F00700034\
+         00320039003400390036003700320039003500000000001C0000000100000030F125B7EF471A10A5F102\
+         608C9EEBAC0C000000FFFFFFFF250000001400000000470072006F007500700056006900650077000000\
+         0B000000FFFF00001B0000000A000000004D006F00640065000000130000000100000023000000120000\
+         0000490063006F006E00530069007A00650000001300000060000000BD000000100000000043006F006C\
+         0049006E0066006F000000420000001E000000700072006F007000340032003900340039003600370032\
+         00390035000000000078000000FDDFDFFD100000000000000000000000040000001800000030F125B7EF\
+         471A10A5F102608C9EEBAC0A0000001001000030F125B7EF471A10A5F102608C9EEBAC0E000000900000\
+         0030F125B7EF471A10A5F102608C9EEBAC040000007800000030F125B7EF471A10A5F102608C9EEBAC0C\
+         000000500000002F0000001E00000000470072006F0075007000420079004B00650079003A0050004900\
+         4400000013000000040000001F0000000E00000000460046006C00610067007300000013000000110020\
+         413100000020000000004C006F0067006900630061006C0056006900650077004D006F00640065000000\
+         13000000030000000000000000000000";
+
+    #[test]
+    fn folders_look_as_explorer_applied_to_all() {
+        let digit = |digit: &u8| (*digit as char).to_digit(16).unwrap() as u8;
+        let pairs = APPLIED.as_bytes().chunks(2);
+        let bytes: Vec<u8> = pairs
+            .map(|two| digit(&two[0]) << 4 | digit(&two[1]))
+            .collect();
+        let usual = FolderLook {
+            view: View::Details,
+            sort: (Column::Name, true),
+            group_by: None,
+            columns: Columns::new([Column::Name]),
+            widths: Widths::default(),
+        };
+        let applied = SavedDefaults::new(&bytes).unwrap();
+        let look = applied.look(usual).unwrap();
+        assert_eq!(look.view, View::LargeIcons);
+        assert_eq!(look.sort, (Column::Size, false));
+        assert_eq!(look.group_by, Some((Column::Type, true)));
+        let columns = [Column::Name, Column::Modified, Column::Type, Column::Size];
+        assert_eq!(look.columns, Columns::new(columns));
+        assert_eq!(look.widths.0[Column::Name as usize], 0x110);
+        // It isn't text.
+        assert_eq!(applied.text(saved::MODE), None);
+
+        // One that is cut off anywhere is no use, but does no harm.
+        for end in 0..bytes.len() {
+            if let Some(part) = SavedDefaults::new(&bytes[..end]) {
+                part.look(usual);
+            }
+        }
+        assert!(SavedDefaults::new(&[]).is_none());
+        assert!(SavedDefaults::new(b"something else").is_none());
+    }
+
+    #[test]
+    fn folder_types_are_guessed_from_the_files() {
+        let (text, picture) = (Some("Documents"), Some("Pictures"));
+        assert_eq!(likely_folder_type(&[]), "Generic");
+        assert_eq!(likely_folder_type(&[text]), "Documents");
+        assert_eq!(likely_folder_type(&[text, picture, picture]), "Pictures");
+        assert_eq!(likely_folder_type(&[text, picture]), "Generic");
+        assert_eq!(likely_folder_type(&[None, None, Some("Music")]), "Generic");
     }
 
     #[test]

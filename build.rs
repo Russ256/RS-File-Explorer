@@ -82,8 +82,13 @@ STYLE 0x48C00048
 CAPTION "View"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-    LTEXT "&Advanced settings:", -1, 7, 7, 226, 10
-    CONTROL "", 100, "SysTreeView32", 0x50811020, 7, 19, 226, 183
+    GROUPBOX "Folder views", -1, 7, 7, 226, 50
+    CONTROL "", 103, "Static", 0x50000003, 14, 19, 20, 20
+    LTEXT "You can apply this view (such as Details or Icons) to all folders of this type.", -1, 42, 17, 184, 20
+    PUSHBUTTON "App&ly to Folders", 101, 42, 38, 68, 14
+    PUSHBUTTON "&Reset Folders", 102, 118, 38, 68, 14
+    LTEXT "&Advanced settings:", -1, 7, 63, 226, 10
+    CONTROL "", 100, "SysTreeView32", 0x50811020, 7, 75, 226, 127
 END
 4 DIALOGEX 0, 0, 240, 168
 STYLE 0x48C00048

@@ -25,6 +25,9 @@ const GENERAL: PCWSTR = 2 as PCWSTR;
 const VIEW_TAB: PCWSTR = 3 as PCWSTR;
 const SEARCH_TAB: PCWSTR = 4 as PCWSTR;
 const LIST: i32 = 100;
+const APPLY_TO_FOLDERS: i32 = 101;
+const RESET_FOLDERS: i32 = 102;
+const VIEWS_PICTURE: i32 = 103;
 const SAME_WINDOW: i32 = 110;
 const OWN_WINDOW: i32 = 111;
 const SINGLE_CLICK: i32 = 120;
@@ -48,6 +51,7 @@ const FILE_CONTENTS_BOX: i32 = 133;
 /// The pictures beside the choices of window and of click, and the icons of shell32.dll that
 /// Explorer has there: one window or several, and a hand or an arrow.
 const WINDOW_PICTURE: i32 = 112;
+const VIEWS_ICON: PCWSTR = 20 as PCWSTR;
 const CLICK_PICTURE: i32 = 124;
 const ONE_WINDOW_ICON: PCWSTR = 184 as PCWSTR;
 const WINDOWS_ICON: PCWSTR = 185 as PCWSTR;
@@ -732,6 +736,12 @@ pub fn save_searching(bits: isize, on_tab: isize) -> Option<bool> {
 pub const WM_OPTIONS_PICKED: u32 = WM_APP + 15;
 /// Sent to the same window when Clear is clicked, which doesn't wait for OK, as in Explorer.
 pub const WM_CLEAR_HISTORY: u32 = WM_APP + 16;
+/// Sent to the same window to ask whether the folder it shows has a look that can be given to others,
+/// with `VIEWS_ASK`, and for Apply to Folders and Reset Folders, which don't wait for OK either.
+pub const WM_FOLDER_VIEWS: u32 = WM_APP + 24;
+pub const VIEWS_ASK: usize = 0;
+pub const VIEWS_APPLY: usize = 1;
+pub const VIEWS_RESET: usize = 2;
 
 /// Shows the Folder Options dialog over `owner`, until it is closed.
 pub fn show_dialog(owner: HWND, mut options: Options) {
@@ -948,6 +958,12 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                     show_choices(page, bits);
                 } else if !list.is_null() {
                     fill_list(list, bits);
+                    set_picture(page, VIEWS_PICTURE, Some(VIEWS_ICON));
+                    let window = GetWindow(sheet, GW_OWNER);
+                    let can_use = SendMessageW(window, WM_FOLDER_VIEWS, VIEWS_ASK, 0) as i32;
+                    for button in [APPLY_TO_FOLDERS, RESET_FOLDERS] {
+                        EnableWindow(GetDlgItem(page, button), can_use);
+                    }
                 } else {
                     for (bit, button, _) in SEARCH_BOXES {
                         CheckDlgButton(page, button, (bits >> bit & 1) as u32);
@@ -959,6 +975,27 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
             // The high half is what happened to the button: 0 for a click.
             WM_COMMAND if wparam == CLEAR as usize => {
                 SendMessageW(GetWindow(sheet, GW_OWNER), WM_CLEAR_HISTORY, 0, 0);
+                1
+            }
+            WM_COMMAND if [APPLY_TO_FOLDERS, RESET_FOLDERS].contains(&(wparam as i32)) => {
+                let (question, what) = match wparam as i32 {
+                    APPLY_TO_FOLDERS => (
+                        w!(
+                            "Do you want all folders of this type to match this folder's view settings?"
+                        ),
+                        VIEWS_APPLY,
+                    ),
+                    _ => (
+                        w!(
+                            "Do you want to reset all folders of this type to the default view settings?"
+                        ),
+                        VIEWS_RESET,
+                    ),
+                };
+                let look = MB_YESNO | MB_ICONINFORMATION;
+                if MessageBoxW(sheet, question, w!("Folder Views"), look) == IDYES {
+                    SendMessageW(GetWindow(sheet, GW_OWNER), WM_FOLDER_VIEWS, what, 0);
+                }
                 1
             }
             // Makes Apply available if there is something to apply.
@@ -979,6 +1016,10 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                 set_picture(page, WINDOW_PICTURE, None);
                 set_picture(page, CLICK_PICTURE, None);
                 set_picture(page, PRIVACY_PICTURE, None);
+                1
+            }
+            WM_DESTROY if !list.is_null() => {
+                set_picture(page, VIEWS_PICTURE, None);
                 1
             }
             WM_NOTIFY => {

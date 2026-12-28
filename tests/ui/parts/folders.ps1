@@ -11,7 +11,7 @@ function Go-To([string] $path) {
     Send-Keys "$path{ENTER}"
     Wait-Quiet 250
 }
-function Get-Order { @([Native]::Rows($app.MainWindowHandle) | Sort-Object Top | ForEach-Object Name) -join ' ' }
+function Get-Order { @([Native]::Rows($app.MainWindowHandle) | Sort-Object Top, Left | ForEach-Object Name) -join ' ' }
 function Get-View { [Native]::View($app.MainWindowHandle) }
 $byName = 'big.txt middle.dat small.txt'
 $bySize = 'big.txt middle.dat small.txt'
@@ -190,6 +190,125 @@ Wait-Quiet
 icacls "$looks\One" /remove:d $env:USERNAME | Out-Null
 Send-Keys '{F5}'
 Check 'and has its own view once it can be' { (Find-Item 'later.txt') -and (Get-View) -eq 0 }
+
+# Apply to Folders and Reset Folders, on the View tab. These folders are of the same type, and the one
+# that holds them isn't.
+foreach ($name in 'Three', 'Four', 'Five') {
+    New-Item -ItemType Directory "$looks\$name" | Out-Null
+    Set-Content "$looks\$name\small.txt" 's'
+    Set-Content "$looks\$name\big.txt" ('b' * 5000)
+}
+$applyButton = 'App&ly to Folders'
+$resetButton = '&Reset Folders'
+function Use-FolderViews([string] $button, [string] $answer = 'y', [string] $shot) {
+    Open-Options 'View'
+    if ($shot) { Save-Screen "$shot-tab" }
+    Click-OptionButton $button
+    Check "$($button -replace '&') asks first" { [Native]::MessageText('Folder Views') -like 'Do you want*' }
+    if ($shot) { Save-Screen "$shot-question" }
+    Send-Keys $answer
+    Check 'the question closes' { $null -eq [Native]::MessageText('Folder Views') }
+    Wait-Quiet
+}
+Go-To $looks
+Send-Keys '^+5'
+Check 'the folder of another type has a list' { (Find-Item 'Three') -and (Get-View) -eq 3 }
+Go-To "$looks\One"
+Click-Button 'Sort'
+Click-Menu 'Descending'
+Wait-Quiet
+Use-FolderViews $applyButton 'n'
+Send-Keys '{ESC}'
+Go-To "$looks\Three"
+Check 'No to Apply to Folders changes nothing' { (Find-Item 'small.txt') -and (Get-View) -eq 1 }
+Send-Keys '^+7'
+Go-To "$looks\One"
+Use-FolderViews $applyButton 'y' '30-apply'
+Send-Keys '{ESC}'
+Check 'Apply to Folders keeps the view of the folder itself' { (Find-Item 'small.txt') -and (Get-View) -eq 0 }
+foreach ($name in 'Two', 'Three', 'Four') {
+    Go-To "$looks\$name"
+    Check "and gives it to $name" {
+        (Get-View) -eq 0 -and (Get-Order) -like 'small.txt*big.txt'
+    }
+}
+Save-Screen '30-applied'
+Go-To $looks
+Check 'but not to a folder of another type' { (Find-Item 'Three') -and (Get-View) -eq 3 }
+foreach ($name in 'Two', 'Five') {
+    $shown = Use-Explorer "$looks\$name"
+    Check "File Explorer shows $name like that too" {
+        $shown.Mode -eq 1 -and $shown.Icons -eq 96 -and $shown.Sort -like 'prop:-System.ItemNameDisplay;*'
+    }
+}
+Go-To "$looks\Two"
+Use-FolderViews $resetButton 'y' '30-reset'
+Check 'Reset Folders shows details again at once' { (Get-View) -eq 1 }
+Send-Keys '{ESC}'
+Check 'sorted by name' { (Get-Order) -eq $byName }
+Go-To "$looks\Three"
+Check 'also in the other folders' { (Find-Item 'small.txt') -and (Get-View) -eq 1 }
+Go-To $looks
+Check 'but not in the one of another type' { (Find-Item 'Three') -and (Get-View) -eq 3 }
+$shown = Use-Explorer "$looks\One"
+Check 'and in File Explorer' { $shown.Mode -eq 4 -and $shown.Sort -like 'prop:System.ItemNameDisplay;*' }
+
+# What File Explorer's own Apply to Folders writes: large icons, by size, for folders of documents.
+$defaults = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Streams\Defaults'
+$documents = '{7D49D726-3C21-4F05-99AA-FDC2C9474656}'
+$applied = @'
+1C000000000000000000000000000000000000000000000000000000F1F1F1F114000000000000000000000000000000D002
+0000CC0200003153505305D5CDD59C2E1B10939708002B2CF9AE830000002200000000470072006F0075007000420079004B
+00650079003A0046004D005400490044000000080000004E0000007B00420037003200350046003100330030002D00340037
+00450046002D0031003000310041002D0041003500460031002D003000320036003000380043003900450045004200410043
+007D0000000000330000002200000000470072006F00750070004200790044006900720065006300740069006F006E000000
+13000000010000005B0000000A0000000053006F00720074000000420000001E000000700072006F00700034003200390034
+00390036003700320039003500000000001C0000000100000030F125B7EF471A10A5F102608C9EEBAC0C000000FFFFFFFF25
+0000001400000000470072006F0075007000560069006500770000000B000000FFFF00001B0000000A000000004D006F0064
+00650000001300000001000000230000001200000000490063006F006E00530069007A00650000001300000060000000BD00
+0000100000000043006F006C0049006E0066006F000000420000001E000000700072006F0070003400320039003400390036
+0037003200390035000000000078000000FDDFDFFD100000000000000000000000040000001800000030F125B7EF471A10A5
+F102608C9EEBAC0A0000001001000030F125B7EF471A10A5F102608C9EEBAC0E0000009000000030F125B7EF471A10A5F102
+608C9EEBAC040000007800000030F125B7EF471A10A5F102608C9EEBAC0C000000500000002F0000001E0000000047007200
+6F0075007000420079004B00650079003A00500049004400000013000000040000001F0000000E00000000460046006C0061
+0067007300000013000000110020413100000020000000004C006F0067006900630061006C0056006900650077004D006F00
+64006500000013000000030000000000000000000000
+'@ -replace '\s'
+$bytes = [byte[]] @(for ($i = 0; $i -lt $applied.Length; $i += 2) { [Convert]::ToByte($applied.Substring($i, 2), 16) })
+New-Item $defaults -Force | Out-Null
+Set-ItemProperty $defaults $documents $bytes
+Go-To "$looks\Four"
+Check "File Explorer's Apply to Folders counts here too" { (Find-Item 'small.txt') -and (Get-View) -eq 0 }
+Use-FolderViews $resetButton
+Send-Keys '{ESC}'
+Check 'and Reset Folders undoes it' {
+    (Get-View) -eq 1 -and $null -eq (Get-ItemProperty $defaults).$documents
+}
+
+# With separate settings, File Explorer keeps its own.
+Go-To "$looks\One"
+Pick-Options @($share)
+Send-Keys '^+2'
+Use-FolderViews $applyButton
+Send-Keys '{ESC}'
+Go-To "$looks\Two"
+Check 'Apply to Folders works with separate settings' { (Find-Item 'small.txt') -and (Get-View) -eq 0 }
+$shown = Use-Explorer "$looks\Two"
+Check 'and then leaves File Explorer as it is' { $shown.Mode -eq 4 }
+Send-Keys '^+7'
+Go-To "$looks\One"
+Use-FolderViews $resetButton
+Send-Keys '{ESC}'
+Go-To "$looks\Two"
+Check 'so does Reset Folders' { (Find-Item 'small.txt') -and (Get-View) -eq 1 }
+Pick-Options @($share)
+
+Go-To 'This PC'
+Open-Options 'View'
+Check 'there is nothing to apply from This PC' {
+    [Native]::OptionButton($applyButton)[2] -eq 0 -and [Native]::OptionButton($resetButton)[2] -eq 0
+}
+Send-Keys '{ESC}'
 
 Go-To $folder
 Check 'the test folder is shown after the folder views' { Find-Item 'one.txt' }
