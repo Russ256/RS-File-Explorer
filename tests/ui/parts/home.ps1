@@ -386,14 +386,7 @@ Check 'a file used after that is shown, alone' { "$(Get-Files)" -eq 'picture.png
 Save-Screen '22-used-after-clearing'
 
 # What it opens to.
-function Check-Start([string] $title) {
-    $new = Start-Process $Exe -PassThru
-    Check "it opens to $title" { $new.Refresh(); $new.MainWindowTitle -like "$title - *" }
-    Start-Sleep -Milliseconds 300
-    Save-Screen "21-opened-to-$($title -replace '\W+', '-')"
-    $new | Stop-Process
-    Focus-App
-}
+
 # What is seen of Home while the app opens: it shouldn't be blank and fill in later. Looks at the
 # place of the first folder's icon as often as it can, from when the window is there.
 function Watch-Opening {
