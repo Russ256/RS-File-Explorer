@@ -20,13 +20,13 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows_sys::Win32::UI::Shell::{
     SHCreateItemFromParsingName, SHGetSetSettings, SIIGBF, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
-    SIIGBF_SCALEUP,
+    SIIGBF_SCALEUP, SIIGBF_THUMBNAILONLY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows_sys::core::{GUID, HRESULT};
 
 use crate::com::{Com, check, create, get, method, wide_path};
-use crate::fs_model::{Entry, premultiply, shrink};
+use crate::fs_model::{self, Entry, premultiply, shrink};
 use crate::win::bitmap_info;
 
 /// Posted to the window when pictures it asked for are ready to be collected.
@@ -58,6 +58,43 @@ struct Picture {
     height: i32,
     /// Whether it has transparent parts. Its colours are then premultiplied.
     has_alpha: bool,
+    /// Whether it is a thumbnail that `Pictures::draw_large` asked for, and not an icon.
+    large: bool,
+}
+
+impl Picture {
+    /// Draws it `w` by `h` pixels large in the middle of a space.
+    fn draw(&self, dc: HDC, space: &RECT, (w, h): (i32, i32), faded: bool) {
+        unsafe {
+            let from = CreateCompatibleDC(dc);
+            let old = SelectObject(from, self.bitmap);
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: if faded { 128 } else { 255 },
+                AlphaFormat: if self.has_alpha {
+                    AC_SRC_ALPHA as u8
+                } else {
+                    0
+                },
+            };
+            GdiAlphaBlend(
+                dc,
+                (space.left + space.right - w) / 2,
+                (space.top + space.bottom - h) / 2,
+                w,
+                h,
+                from,
+                0,
+                0,
+                self.width,
+                self.height,
+                blend,
+            );
+            SelectObject(from, old);
+            DeleteDC(from);
+        }
+    }
 }
 
 // A GDI bitmap can be used on any thread, by one at a time.
@@ -79,6 +116,8 @@ struct Request {
     /// Whether to ask the shell for `SAFE_SIZE`.
     may_be_transparent: bool,
     size: i32,
+    /// The width and height for a thumbnail, if that isn't `size`.
+    large: Option<(i32, i32)>,
 }
 
 /// What the window and the thread share.
@@ -150,37 +189,48 @@ impl Pictures {
         self.clock.set(now);
         let mut made = self.made.borrow_mut();
         let Some((picture, last_drawn)) = made.get_mut(&entry.name) else {
-            self.ask(entry, folder, square.right - square.left);
+            self.ask(entry, folder, square.right - square.left, None);
             return false;
         };
         *last_drawn = now;
         let Some(picture) = picture else {
             return false;
         };
-        let x = (square.left + square.right - picture.width) / 2;
-        let y = (square.top + square.bottom - picture.height) / 2;
-        unsafe {
-            let from = CreateCompatibleDC(dc);
-            let old = SelectObject(from, picture.bitmap);
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: if faded { 128 } else { 255 },
-                AlphaFormat: if picture.has_alpha {
-                    AC_SRC_ALPHA as u8
-                } else {
-                    0
-                },
-            };
-            let (w, h) = (picture.width, picture.height);
-            GdiAlphaBlend(dc, x, y, w, h, from, 0, 0, w, h, blend);
-            SelectObject(from, old);
-            DeleteDC(from);
-        }
+        picture.draw(dc, square, (picture.width, picture.height), faded);
         true
     }
 
-    fn ask(&self, entry: &Entry, folder: &Path, size: i32) {
+    /// The same, but a thumbnail is made as large as fits in `space`, and only an icon keeps to
+    /// `size`.
+    pub fn draw_large(
+        &self,
+        dc: HDC,
+        space: &RECT,
+        size: i32,
+        entry: &Entry,
+        folder: &Path,
+        faded: bool,
+    ) -> bool {
+        let large = (space.right - space.left, space.bottom - space.top);
+        let made = self.made.borrow();
+        let Some((picture, _)) = made.get(&entry.name) else {
+            self.ask(entry, folder, size, Some(large));
+            return false;
+        };
+        let Some(picture) = picture else {
+            return false;
+        };
+        let own = (picture.width, picture.height);
+        let shown = match picture.large {
+            true => fs_model::fit_picture(own, large),
+            false => own,
+        };
+        picture.draw(dc, space, shown, faded);
+        true
+    }
+
+    /// Has an item's picture made. The one it has shows until then.
+    pub fn ask(&self, entry: &Entry, folder: &Path, size: i32, large: Option<(i32, i32)>) {
         let name = &entry.name;
         let mut shared = self.shared.borrow_mut();
         let shared = shared.get_or_insert_with(|| {
@@ -204,6 +254,7 @@ impl Pictures {
                     || MAY_BE_TRANSPARENT.contains(&entry.extension().as_str()),
                 path: folder.join(name),
                 size,
+                large,
             },
         };
         work.queue.push(request);
@@ -309,6 +360,35 @@ fn make_picture(request: &Request) -> Option<Picture> {
             SIIGBF,
             *mut HBITMAP,
         ) -> HRESULT = method(factory.0, 3);
+        if let Some(large) = request.large
+            && !request.icon_only
+            && !request.is_dir
+        {
+            // Never too small, as neither side is longer than this.
+            let longest = large.0.max(large.1);
+            let asked = if request.may_be_transparent {
+                longest.max(SAFE_SIZE)
+            } else {
+                longest
+            };
+            let fit = |bitmap| finish_large(bitmap, large);
+            if request.from_cache
+                && let Ok(picture) = cached_thumbnail(&factory, asked, &fit)
+            {
+                return picture;
+            }
+            let mut bitmap: HBITMAP = null_mut();
+            let square = SIZE {
+                cx: asked,
+                cy: asked,
+            };
+            let made = get_image(factory.0, square, SIIGBF_THUMBNAILONLY, &mut bitmap);
+            if made >= 0 && !bitmap.is_null() {
+                let picture = fit(bitmap);
+                DeleteObject(bitmap);
+                return picture;
+            }
+        }
         let mut bitmap: HBITMAP = null_mut();
         let asked = if request.may_be_transparent {
             request.size.max(SAFE_SIZE)
@@ -316,7 +396,8 @@ fn make_picture(request: &Request) -> Option<Picture> {
             request.size
         };
         if request.from_cache
-            && let Ok(picture) = cached_thumbnail(&factory, asked, request.size)
+            && let Ok(picture) =
+                cached_thumbnail(&factory, asked, &|bitmap| finish(bitmap, request.size))
         {
             return picture;
         }
@@ -347,8 +428,12 @@ fn make_picture(request: &Request) -> Option<Picture> {
 
 /// An item's thumbnail from Windows' thumbnail cache, which makes it if need be. Unlike the
 /// shell's pictures, it doesn't depend on File Explorer's setting. It is asked for at one size and
-/// shrunk to the other. Fails for an item without one.
-unsafe fn cached_thumbnail(item: &Com, asked: i32, size: i32) -> Result<Option<Picture>, HRESULT> {
+/// shrunk to the other by `finish`. Fails for an item without one.
+unsafe fn cached_thumbnail(
+    item: &Com,
+    asked: i32,
+    finish: &dyn Fn(HBITMAP) -> Option<Picture>,
+) -> Result<Option<Picture>, HRESULT> {
     unsafe {
         let item = item.query(&IID_ISHELLITEM)?;
         let cache = create(&LOCAL_THUMBNAIL_CACHE, &IID_ITHUMBNAILCACHE)?;
@@ -379,7 +464,7 @@ unsafe fn cached_thumbnail(item: &Com, asked: i32, size: i32) -> Result<Option<P
             method(thumbnail.0, 3);
         let mut bitmap: HBITMAP = null_mut();
         check(get_bitmap(thumbnail.0, &mut bitmap))?;
-        Ok(finish(bitmap, size))
+        Ok(finish(bitmap))
     }
 }
 
@@ -431,6 +516,22 @@ unsafe fn finish(bitmap: HBITMAP, size: i32) -> Option<Picture> {
             width,
             height,
             has_alpha,
+            large: false,
         })
+    }
+}
+
+/// The same, no larger than fits in `space`.
+unsafe fn finish_large(bitmap: HBITMAP, space: (i32, i32)) -> Option<Picture> {
+    unsafe {
+        let mut info: BITMAP = std::mem::zeroed();
+        let length = size_of::<BITMAP>() as i32;
+        if GetObjectW(bitmap, length, (&raw mut info).cast()) == 0 {
+            return None;
+        }
+        let (width, height) = fs_model::fit_picture((info.bmWidth, info.bmHeight.abs()), space);
+        let mut picture = finish(bitmap, width.max(height))?;
+        picture.large = true;
+        Some(picture)
     }
 }

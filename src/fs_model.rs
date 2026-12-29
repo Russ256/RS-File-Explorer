@@ -237,6 +237,19 @@ pub fn shrink(pixels: &[u32], width: usize, size: usize) -> Option<(Vec<u32>, us
     Some((result, new_width, new_height))
 }
 
+/// The size of a picture, `width` by `height`, when it is made as large as fits in a space without
+/// changing its shape.
+pub fn fit_picture((width, height): (i32, i32), (most, tallest): (i32, i32)) -> (i32, i32) {
+    let (width, height) = (width.max(1) as i64, height.max(1) as i64);
+    let (most, tallest) = (most.max(1) as i64, tallest.max(1) as i64);
+    let scaled = |length: i64, by: i64, of: i64| ((length * by + of / 2) / of).max(1) as i32;
+    if width * tallest > height * most {
+        (most as i32, scaled(height, most, width))
+    } else {
+        (scaled(width, tallest, height), tallest as i32)
+    }
+}
+
 /// Shrinks a square icon, `width` pixels wide and with its colours not premultiplied, to `size`
 /// pixels. None if it is no larger than that.
 pub fn shrink_icon(pixels: &[u32], width: usize, size: usize) -> Option<Vec<u32>> {
@@ -258,6 +271,25 @@ pub fn shrink_icon(pixels: &[u32], width: usize, size: usize) -> Option<Vec<u32>
     let multiplied: Vec<u32> = pixels.iter().map(multiply).collect();
     let (shrunk, ..) = shrink(&multiplied, width, size)?;
     Some(shrunk.iter().map(divide).collect())
+}
+
+/// Shrinks an icon of Windows' largest size, `width` pixels wide, to `size` pixels, with its colours
+/// premultiplied. None if it only has a picture of up to `small` pixels, in its corner.
+pub fn shrink_large_icon(
+    mut pixels: Vec<u32>,
+    width: usize,
+    small: usize,
+    size: usize,
+) -> Option<Vec<u32>> {
+    let outside = |i: usize| i % width >= small || i / width >= small;
+    if !(0..pixels.len()).any(|i| outside(i) && pixels[i] >> 24 != 0) {
+        return None;
+    }
+    premultiply(&mut pixels);
+    match shrink(&pixels, width, size) {
+        Some((shrunk, ..)) => Some(shrunk),
+        None => Some(pixels),
+    }
 }
 
 /// Where something of a certain `size` goes, and its size, to be between `low` and `high`: moved
@@ -2348,6 +2380,94 @@ pub fn status_texts(total: usize, selected: usize, selected_size: Option<u64>) -
     (total, selected)
 }
 
+/// What the details pane says of an item: names and values. `folder` is the one being shown, and
+/// `date` puts a FILETIME into words.
+pub fn detail_rows(
+    entry: &Entry,
+    type_name: &str,
+    folder: &Path,
+    drive: Option<&Drive>,
+    date: &dyn Fn(u64) -> String,
+) -> Vec<(String, String)> {
+    let mut rows = vec![(Column::Type, type_name.to_owned())];
+    if !entry.is_dir {
+        rows.push((Column::Size, format_bytes(entry.size)));
+    }
+    if let Some(drive) = drive {
+        // A device has no size.
+        rows.truncate(1);
+        let known = [
+            Column::TotalSize,
+            Column::FreeSpace,
+            Column::FileSystem,
+            Column::Workgroup,
+            Column::NetworkLocation,
+            Column::DriveStatus,
+            Column::Comments,
+        ];
+        rows.extend(known.map(|column| (column, drive.cell(column))));
+    } else {
+        // That of a search result is in its name.
+        let place = match entry.folder() {
+            "" => folder.to_string_lossy().into_owned(),
+            place => place.to_owned(),
+        };
+        rows.push((Column::Folder, place));
+        rows.push((Column::Modified, date(entry.modified)));
+        if !entry.is_dir {
+            rows.push((Column::Created, date(entry.created)));
+        }
+    }
+    let label = |column: Column| match column {
+        Column::Folder => "File location",
+        _ => column.title(),
+    };
+    rows.into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(column, value)| (label(column).to_owned(), value))
+        .collect()
+}
+
+/// The heading of the details pane while nothing is selected: "Documents (6 items)".
+pub fn place_and_count(name: &str, count: usize) -> String {
+    format!("{name} ({})", status_texts(count, 0, None).0)
+}
+
+/// Whether the details pane shows a property that Windows has in its list for a file. Some are
+/// there anyway, by `detail_rows`, and some say nothing about most files.
+pub fn is_further_detail(property: &str) -> bool {
+    !matches!(
+        property.strip_prefix("System.").unwrap_or(property),
+        "ItemNameDisplay"
+            | "ItemTypeText"
+            | "ItemType"
+            | "ItemFolderPathDisplay"
+            | "ItemFolderNameDisplay"
+            | "ItemPathDisplay"
+            | "Size"
+            | "DateModified"
+            | "DateCreated"
+            | "FileAttributes"
+            | "ComputerName"
+            | "SharedWith"
+            | "OfflineAvailability"
+            | "OfflineStatus"
+    )
+}
+
+/// A text without the marks that Windows puts in dates and sizes for languages that are written from
+/// right to left. They can't be seen.
+pub fn without_direction_marks(text: &str) -> String {
+    let is_mark = |c| matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}');
+    text.replace(is_mark, "").trim().to_owned()
+}
+
+/// How wide the pane on the right can be, if the user made it `wanted` wide: at least `least`, and
+/// leaving `others` of the room for the other panes if it can.
+pub fn details_width(wanted: i32, least: i32, room: i32, others: i32) -> i32 {
+    wanted.min(room - others).max(least)
+}
+
 /// Formats a size the way Explorer does: whole KB, rounded up, with thousands separators.
 pub fn format_size(bytes: u64) -> String {
     let digits = bytes.div_ceil(1024).to_string();
@@ -3699,6 +3819,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn large_icons_shrink_unless_they_are_small_ones_in_a_corner() {
+        // Half see-through white, which shrinks to the same, premultiplied.
+        let full = vec![0x80FF_FFFF; 64];
+        assert_eq!(
+            shrink_large_icon(full.clone(), 8, 2, 4),
+            Some(vec![0x8080_8080; 16])
+        );
+        assert_eq!(shrink_large_icon(full, 8, 2, 8).map(|p| p.len()), Some(64));
+        let corner = (0..64).map(|i| if i % 8 < 2 && i / 8 < 2 { u32::MAX } else { 0 });
+        assert_eq!(shrink_large_icon(corner.collect(), 8, 2, 4), None);
+    }
+
+    #[test]
+    fn pictures_fill_their_space_in_one_direction() {
+        let space = (300, 220);
+        assert_eq!(fit_picture((1200, 800), space), (300, 200));
+        assert_eq!(fit_picture((800, 1200), space), (147, 220));
+        // As in Explorer, small ones are made larger.
+        assert_eq!(fit_picture((40, 30), space), (293, 220));
+        assert_eq!(fit_picture((300, 220), space), space);
+        assert_eq!(fit_picture((10_000, 1), space), (300, 1));
+        assert_eq!(fit_picture((0, 0), (0, 0)), (1, 1));
+    }
+
+    #[test]
     fn scrolls_only_as_far_as_needed() {
         // In sight already.
         assert_eq!(scroll_to_show(100, 300, 150, 180), 100);
@@ -3715,6 +3860,87 @@ mod tests {
         assert_eq!(wheel_step(0, 24, 500), 0);
         assert_eq!(wheel_step(100, 24, 500), 476);
         assert_eq!(wheel_step(u32::MAX, 24, 500), 476);
+    }
+
+    #[test]
+    fn details_of_files_folders_and_drives() {
+        let folder = Path::new(r"C:\Users");
+        let date = |ticks: u64| match ticks {
+            0 => String::new(),
+            ticks => format!("day {ticks}"),
+        };
+        let rows = |entry: &Entry, folder: &Path, drive: Option<&Drive>| {
+            detail_rows(entry, "Kind", folder, drive, &date)
+                .into_iter()
+                .map(|(label, value)| format!("{label}: {value}"))
+                .collect::<Vec<_>>()
+        };
+        let mut entry = Entry {
+            name: "a.txt".into(),
+            size: 2048,
+            modified: 3,
+            created: 2,
+            ..Entry::default()
+        };
+        let all = [
+            "Type: Kind",
+            "Size: 2.00 KB",
+            r"File location: C:\Users",
+            "Date modified: day 3",
+            "Date created: day 2",
+        ];
+        assert_eq!(rows(&entry, folder, None), all);
+        // What isn't known is left out.
+        entry.created = 0;
+        assert_eq!(rows(&entry, folder, None), all[..4]);
+        // A search result says itself where it is.
+        entry.name = r"C:\Users\Me\a.txt".into();
+        assert_eq!(rows(&entry, folder, None)[2], r"File location: C:\Users\Me");
+        entry.is_dir = true;
+        entry.name = "Me".into();
+        assert_eq!(rows(&entry, folder, None), [all[0], all[2], all[3]]);
+
+        let drive = Drive {
+            space: Some(Space {
+                total: 4 << 30,
+                free: 1 << 30,
+            }),
+            file_system: "NTFS".into(),
+            ..Drive::default()
+        };
+        entry.name = r"C:\".into();
+        assert_eq!(
+            rows(&entry, Path::new(""), Some(&drive)),
+            [
+                "Type: Kind",
+                "Total Size: 4.00 GB",
+                "Free Space: 1.00 GB",
+                "File System: NTFS"
+            ]
+        );
+    }
+
+    #[test]
+    fn details_from_windows_are_not_repeated() {
+        assert!(is_further_detail("System.Image.Dimensions"));
+        assert!(is_further_detail("System.Media.Duration"));
+        assert!(!is_further_detail("System.Size"));
+        assert!(!is_further_detail("System.DateModified"));
+        assert_eq!(
+            without_direction_marks("\u{202A}300 x 200\u{202C}"),
+            "300 x 200"
+        );
+        assert_eq!(place_and_count("Music", 1), "Music (1 item)");
+        assert_eq!(place_and_count("Music", 6), "Music (6 items)");
+    }
+
+    #[test]
+    fn the_details_pane_leaves_room_for_the_others() {
+        assert_eq!(details_width(300, 230, 1000, 450), 300);
+        assert_eq!(details_width(900, 230, 1000, 450), 550);
+        assert_eq!(details_width(100, 230, 1000, 450), 230);
+        // There isn't enough for all.
+        assert_eq!(details_width(300, 230, 500, 450), 230);
     }
 
     #[test]

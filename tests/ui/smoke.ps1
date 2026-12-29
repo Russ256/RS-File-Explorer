@@ -8,7 +8,7 @@ param(
     [switch] $LogShots,
     # Which of the files in the parts folder to run, separated by commas. Each starts and ends with the
     # app showing the test folder, except home, which is last, so any of them can be left out.
-    [string] $Parts = 'files,shortcuts,replace,linux,cloud,menus,extensions,search,taskbar,settings,folders,clicks,network,home'
+    [string] $Parts = 'files,shortcuts,replace,linux,cloud,menus,extensions,search,taskbar,settings,folders,clicks,network,details,home'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -674,6 +674,8 @@ public static class Native {
         IntPtr bar = IntPtr.Zero;
         while ((bar = FindWindowExW(main, bar, "ToolbarWindow32", null)) != IntPtr.Zero) {
             IAccessible all = Accessible(bar);
+            // The one with only the Details button.
+            if (all.accChildCount < 4) continue;
             int[] places = all.accChildCount < 10 ? new int[] { 1, 2, 3, 4 } : new int[] { 3, 4, 5, 6, 7, 15 };
             foreach (int place in places) {
                 Part part = new Part();
@@ -682,6 +684,43 @@ public static class Native {
             }
         }
         return parts.ToArray();
+    }
+
+    static Part Place(IntPtr window) {
+        RECT rect;
+        GetWindowRect(window, out rect);
+        Part place = new Part();
+        place.Left = rect.Left;
+        place.Top = rect.Top;
+        place.Width = rect.Right - rect.Left;
+        place.Height = rect.Bottom - rect.Top;
+        return place;
+    }
+
+    // The Details button, at the right of the lower toolbar's row.
+    public static Part DetailsToggle(IntPtr main) {
+        IntPtr bar = IntPtr.Zero;
+        while ((bar = FindWindowExW(main, bar, "ToolbarWindow32", null)) != IntPtr.Zero)
+            if ((int)SendMessageW(bar, 0x418 /* TB_BUTTONCOUNT */, IntPtr.Zero, IntPtr.Zero) == 1) return Place(bar);
+        return null;
+    }
+
+    // The details pane, with its lines of text for a name, or null if it is hidden.
+    public static Part DetailsPane(IntPtr main) {
+        IntPtr pane = FindWindowExW(main, IntPtr.Zero, "RsFileExplorerDetails", null);
+        if (!IsWindowVisible(pane)) return null;
+        StringBuilder text = new StringBuilder(4000);
+        SendMessageW(pane, 0x000D /* WM_GETTEXT */, (IntPtr)text.Capacity, text);
+        Part found = Place(pane);
+        found.Name = text.ToString();
+        return found;
+    }
+
+    // One of the buttons in it, or null if it isn't there.
+    public static Part DetailsButton(IntPtr main, string name) {
+        IntPtr pane = FindWindowExW(main, IntPtr.Zero, "RsFileExplorerDetails", null);
+        IntPtr button = FindWindowExW(pane, IntPtr.Zero, "Button", name);
+        return IsWindowVisible(button) ? Place(button) : null;
     }
 
     // Tells the toolbars that the theme changed, as Windows does.
@@ -985,6 +1024,24 @@ function Check([string] $what, [scriptblock] $condition) {
         Add-Result ':x: Failed' $what
         Save-Screen ('fail-' + ($what -replace '\W+', '-'))
     }
+}
+
+# How large the icon in the middle of the details pane's grey band is: the longer of its sides.
+function Get-DetailsIconSize {
+    $pane = [Native]::DetailsPane($app.MainWindowHandle)
+    if (-not $pane) { return 0 }
+    $picture = New-Object System.Drawing.Bitmap 140, 140
+    $canvas = [System.Drawing.Graphics]::FromImage($picture)
+    $canvas.CopyFromScreen($pane.Left + $pane.Width / 2 - 70, $pane.Top + 40, 0, 0, $picture.Size)
+    $band = $picture.GetPixel(0, 0)
+    $dots = foreach ($x in 0..139) {
+        foreach ($y in 0..139) { if ($picture.GetPixel($x, $y) -ne $band) { [pscustomobject] @{ X = $x; Y = $y } } }
+    }
+    $canvas.Dispose()
+    $picture.Dispose()
+    if (-not $dots) { return 0 }
+    $x, $y = ($dots | Measure-Object X, Y -Minimum -Maximum)
+    1 + [Math]::Max($x.Maximum - $x.Minimum, $y.Maximum - $y.Minimum)
 }
 
 function Find-Item([string] $name) {
