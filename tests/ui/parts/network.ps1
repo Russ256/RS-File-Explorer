@@ -69,18 +69,12 @@ function Test-DragLinks([string] $name, [string] $link, [switch] $CanCopy) {
         Drag-Item $name (Split-Path $folder -Leaf) '34-dragging-with-ctrl' -InTree -keys 0x11
         Check "but $name can't be copied" { -not (Test-Path -LiteralPath "$folder\$link") }
     }
-    # Some test machines start with a message of Windows about the paging file, which can't be
-    # minimized, and then the window doesn't come back.
-    [Native]::CloseBox('System Properties')
-    Wait-For { -not [Native]::MessageText('System Properties') } 3 | Out-Null
     # The desktop, under the window.
-    (New-Object -ComObject Shell.Application).MinimizeAll()
-    # Windows minimizes it some time after it was told, now and then after seconds.
-    $script:restored = $null
-    Wait-For {
-        if ([Native]::Restore($app.MainWindowHandle)) { $script:restored = [System.Diagnostics.Stopwatch]::StartNew() }
-        $script:restored -and $script:restored.ElapsedMilliseconds -gt 500
-    } 20 | Out-Null
+    # The other windows are minimized one by one, as Windows' own Show desktop also minimizes the app,
+    # now and then only seconds after it was told, and again when it has been restored.
+    Get-Process | Where-Object {
+        $_.MainWindowHandle -ne 0 -and $_.Id -ne $app.Id -and $_.MainWindowTitle -notin '', 'Program Manager'
+    } | ForEach-Object { [Native]::ShowWindow($_.MainWindowHandle, 6 <# SW_MINIMIZE #>) | Out-Null }
     Focus-App
     $height = [Native]::SetHeight($app.MainWindowHandle, 420)
     Wait-Quiet

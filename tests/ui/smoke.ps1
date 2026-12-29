@@ -247,12 +247,6 @@ public static class Native {
         return all.ToString();
     }
 
-    // Closes a message box of another program. Does nothing if it isn't open.
-    public static void CloseBox(string title) {
-        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", title);
-        if (box != IntPtr.Zero) PostMessageW(box, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
-    }
-
     static IAccessible Accessible(IntPtr window) {
         Guid kind = typeof(IAccessible).GUID;
         IAccessible all;
@@ -389,10 +383,6 @@ public static class Native {
 
     // Makes the window this tall, and returns how tall it was.
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
-    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
-    // Shows the window again when Windows has minimized it, which it does a moment after it was told.
-    public static bool Restore(IntPtr main) { return IsIconic(main) && ShowWindow(main, 9 /* SW_RESTORE */); }
-
     public static int SetHeight(IntPtr main, int height) {
         RECT rect;
         GetWindowRect(main, out rect);
