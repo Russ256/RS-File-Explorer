@@ -268,7 +268,7 @@ impl Groups {
     }
 
     /// The labels of the groups that are collapsed.
-    fn collapsed(&self) -> Vec<String> {
+    pub fn collapsed(&self) -> Vec<String> {
         let runs = self.callback.runs.borrow().clone();
         runs.into_iter()
             .enumerate()
@@ -291,6 +291,17 @@ impl Groups {
             group.state = LVGS_COLLAPSED;
         }
         self.send(LVM_SETGROUPINFO, id, &group as *const _ as isize);
+    }
+
+    /// Collapses the groups with these labels.
+    pub fn collapse(&self, labels: &[String]) {
+        let count = self.callback.runs.borrow().len();
+        for id in 0..count {
+            if !self.is_collapsed(id) && self.label(id).is_some_and(|label| labels.contains(&label))
+            {
+                self.toggle(id);
+            }
+        }
     }
 
     /// Collapses or opens the group an item is in.

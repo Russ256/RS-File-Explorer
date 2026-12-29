@@ -64,6 +64,10 @@ mod share;
 #[cfg(windows)]
 mod shortcuts;
 #[cfg(windows)]
+mod tab_bar;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod tabs;
+#[cfg(windows)]
 mod transfer;
 #[cfg(windows)]
 mod win;

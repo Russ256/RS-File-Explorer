@@ -15,6 +15,8 @@ Check 'a cloud is between Home and Quick access' {
 Save-Screen '22-cloud-under-home'
 Click-InTree 'Pretend Cloud'
 Check 'the files of a cloud are listed' { (Find-Item 'here.txt') -and (Find-Item 'online.txt') }
+Check 'its tab has its icon, as the address bar does' { (Get-TabIcon) -and (Get-TabIcon) -eq (Get-AddressIcon) }
+Write-Host "      tab [$(Get-TabIcon)] address bar [$(Get-AddressIcon)]"
 Check 'an online file is shown as one' { (Get-Status 'online.txt') -like '*Available when online*' }
 Check 'a downloaded file is shown as one' { (Get-Status 'here.txt') -like '*Available on this device*' }
 Write-Host "      $('here.txt', 'online.txt', 'program.exe', 'Papers' | ForEach-Object { "[$_] $(Get-Status $_)" })"
@@ -140,7 +142,7 @@ Check 'a folder under a cloud is deleted' { -not (Test-Path "$cloud\Papers\Renam
 Check 'its parent is shown then' { Find-Item 'paper.txt' }
 
 # The menus of the cloud itself and of a folder in it, as Explorer's navigation pane has them.
-$cloudMenu = 'Open in new window, Pin to Quick access, Compress to..., Copy as path, New, Properties, ' +
+$cloudMenu = 'Open in new tab, Open in new window, Pin to Quick access, Compress to..., Copy as path, New, Properties, ' +
     'Always keep on this device, Free up space, *Open in Terminal*, Show more options'
 Click-InTree 'Pretend Cloud' -Right
 Check "a cloud's menu is Explorer's" { ((Get-Names) -join ', ') -like "Collapse, $cloudMenu" }

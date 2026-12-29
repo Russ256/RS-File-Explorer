@@ -84,7 +84,7 @@ try {
     Check "the order is Explorer's, with the programs by their names" {
         # The buttons are one item, whose name starts with a no-break space.
         $names = @([Native]::MenuItems().Name | Where-Object { $_ -and $_ -notmatch '^(\u00A0|Undo)' })
-        ($names -join ', ') -eq ('Open, Open in new window, Pin to Quick access, Compress to..., Copy as path, ' +
+        ($names -join ', ') -eq ('Open, Open in new tab, Open in new window, Pin to Quick access, Compress to..., Copy as path, ' +
             'Properties, Open in Terminal, Test Extension, Show more options')
     }
     Write-Host "      $([Native]::MenuItems().Name -join ', ')"
@@ -186,7 +186,7 @@ try {
         (Find-MenuItem 'Show more options') -and [Native]::HasBadges()
     }
     Save-Screen '17-shift-f10'
-    foreach ($name in 'Open', 'Open in new window', 'Copy as path', 'Properties', 'Open in Terminal', 'Show more options') {
+    foreach ($name in 'Open', 'Open in new tab', 'Open in new window', 'Copy as path', 'Properties', 'Open in Terminal', 'Show more options') {
         Check "$name has its letter beside it" { Test-Badge $name }
     }
     Check 'Compress to... has none, as in Explorer' { -not (Test-Badge 'Compress to...') }
