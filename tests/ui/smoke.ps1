@@ -1248,9 +1248,18 @@ function Click-Middle([int] $x, [int] $y) {
 # 100% scaling: the numbers of the dark ones of its 16 by 16 pixels. Empty if there is none.
 function Get-AddressIcon([int] $right = 0) {
     $x, $y = [Native]::AddressIcon($app.MainWindowHandle)
+    Get-IconAt ($x + $right) $y
+}
+# The same for the icon on the tab in front.
+function Get-TabIcon {
+    $main = $app.MainWindowHandle
+    $tab = [Native]::Tabs($main)[[Native]::ActiveTab($main)]
+    Get-IconAt ($tab.Left + 10) ($tab.Top + ($tab.Height - 16) / 2)
+}
+function Get-IconAt([int] $x, [int] $y) {
     $icon = New-Object System.Drawing.Bitmap 16, 16
     $canvas = [System.Drawing.Graphics]::FromImage($icon)
-    $canvas.CopyFromScreen($x + $right, $y, 0, 0, $icon.Size)
+    $canvas.CopyFromScreen($x, $y, 0, 0, $icon.Size)
     $dark = foreach ($i in 0..255) {
         if ($icon.GetPixel($i % 16, [Math]::Floor($i / 16)).GetBrightness() -lt 0.6) { $i }
     }

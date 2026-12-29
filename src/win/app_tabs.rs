@@ -122,6 +122,21 @@ impl App {
     fn show_tabs(&self) {
         let labels = self.tabs.borrow().iter().map(|t| t.label.clone()).collect();
         self.tab_bar.show(labels, self.active_tab.get());
+        self.name_window();
+    }
+
+    /// Gives the window, and so its button on the taskbar, the name of the tab in front and how
+    /// many more there are.
+    fn name_window(&self) {
+        let title = {
+            let tabs = self.tabs.borrow();
+            let Some(tab) = tabs.get(self.active_tab.get()) else {
+                return;
+            };
+            tabs::window_title(&tab.label.title, tabs.len() - 1)
+        };
+        let title = wide(&title);
+        unsafe { SetWindowTextW(self.main, title.as_ptr()) };
     }
 
     /// Gives the tab that is shown the name and the icon of where it is.
@@ -134,9 +149,16 @@ impl App {
         self.show_tabs();
     }
 
-    /// The icon of a place, in the system image list.
+    /// The icon of a place, in the system image list: the one it has in the navigation pane.
     fn place_icon(&self, path: &Path) -> i32 {
-        let own = if fs_model::is_home(path) {
+        let cloud = {
+            let clouds = self.clouds.borrow();
+            let cloud = clouds.iter().find(|c| recycle::same_path(&c.path, path));
+            cloud.map(|cloud| cloud.icon)
+        };
+        let own = if cloud.is_some() {
+            cloud
+        } else if fs_model::is_home(path) {
             home_icon()
         } else if path.as_os_str().is_empty() {
             stock_icon(SIID_DESKTOPPC)
@@ -144,7 +166,8 @@ impl App {
             stock_icon(SIID_MYNETWORK)
         } else if fs_model::is_server(path) {
             stock_icon(SIID_SERVER)
-        } else if fs_model::is_linux_root(path) {
+        } else if fs_model::linux_path(path).is_some_and(|(_, names)| names.len() < 2) {
+            // Linux itself, or a distribution.
             Some(self.distribution_icon())
         } else if fs_model::is_drive_root(&path.to_string_lossy()) {
             let icon = shell_info(&wide_path(path), 0, 0).iIcon;

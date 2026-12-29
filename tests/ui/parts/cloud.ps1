@@ -15,6 +15,8 @@ Check 'a cloud is between Home and Quick access' {
 Save-Screen '22-cloud-under-home'
 Click-InTree 'Pretend Cloud'
 Check 'the files of a cloud are listed' { (Find-Item 'here.txt') -and (Find-Item 'online.txt') }
+Check 'its tab has its icon, as the address bar does' { (Get-TabIcon) -and (Get-TabIcon) -eq (Get-AddressIcon) }
+Write-Host "      tab [$(Get-TabIcon)] address bar [$(Get-AddressIcon)]"
 Check 'an online file is shown as one' { (Get-Status 'online.txt') -like '*Available when online*' }
 Check 'a downloaded file is shown as one' { (Get-Status 'here.txt') -like '*Available on this device*' }
 Write-Host "      $('here.txt', 'online.txt', 'program.exe', 'Papers' | ForEach-Object { "[$_] $(Get-Status $_)" })"

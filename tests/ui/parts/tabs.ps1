@@ -11,35 +11,21 @@ Check 'Windows has its three buttons beside it' {
 Check 'the rest of the strip is the title bar' {
     [Native]::HitTest($main, $window.Left + 600, $window.Top + 20) -eq 2 # HTCAPTION
 }
-
-foreach ($max in $false, $true) { foreach ($off in 120, 75) { foreach ($slow in 0, 60, 300) {
-    if ($max) { [Native]::ShowWindow($main, 3) | Out-Null } else { [Native]::ShowWindow($main, 9) | Out-Null }
-    Start-Sleep -Milliseconds 700
-    $a = [Native]::Window($main); $px = $a.Left + $a.Width - $off - $(if ($max) {8} else {0}); $py = $a.Top + 20
-    [Native]::SetCursorPos($px, $py) | Out-Null; Start-Sleep -Milliseconds 300
-    $hit = [Native]::HitTest($main, $px, $py)
-    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds $slow
-    if ($slow -eq 300) { Save-Screen "diag-$max-$off" }
-    [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 700
-    $b = [Native]::Window($main)
-    Write-Host "DIAG max=$max off=$off slow=$slow hit=$hit zoomed=$([Native]::IsMaximized($main)) before=$($a.Left),$($a.Top),$($a.Width) after=$($b.Left),$($b.Top),$($b.Width)"
-} } }
-[Native]::ShowWindow($main, 9) | Out-Null; Start-Sleep 1
 Save-Screen '31-one-tab'
 
 Send-Keys '^t'
-Check 'Ctrl+T opens a tab at Home' { (Get-TabNames) -eq "$here, Home" -and [Native]::Title($main) -like 'Home - *' }
+Check 'Ctrl+T opens a tab at Home' { (Get-TabNames) -eq "$here, Home" -and [Native]::Title($main) -eq 'Home and 1 more tab - RS File Explorer' }
 Save-Screen '31-new-tab'
 Click-Tab $here
 Check 'a click on a tab shows it' { (Find-Item 'one.txt') -and [Native]::ActiveTab($main) -eq 0 }
 Send-Keys '^{TAB}'
-Check 'Ctrl+Tab goes to the next' { [Native]::ActiveTab($main) -eq 1 -and [Native]::Title($main) -like 'Home - *' }
+Check 'Ctrl+Tab goes to the next' { [Native]::ActiveTab($main) -eq 1 -and [Native]::Title($main) -like 'Home and *' }
 Send-Keys '^{TAB}'
 Check 'and round to the first' { [Native]::ActiveTab($main) -eq 0 -and (Find-Item 'one.txt') }
 Send-Keys '^9'
 Check 'Ctrl+9 goes to the last' { [Native]::ActiveTab($main) -eq 1 }
 Send-Keys '^w'
-Check 'Ctrl+W closes it' { (Get-TabNames) -eq $here -and (Find-Item 'one.txt') }
+Check 'Ctrl+W closes it' { (Get-TabNames) -eq $here -and [Native]::Title($main) -eq "$here - RS File Explorer" -and (Find-Item 'one.txt') }
 
 Click-Item 'Alpha' -Right
 Save-Screen '31-menu'
@@ -47,6 +33,7 @@ Click-Menu 'Open in new tab'
 Check 'a folder opens in a tab behind this one' {
     (Get-TabNames) -eq "$here, Alpha" -and [Native]::ActiveTab($main) -eq 0 -and (Find-Item 'one.txt')
 }
+Check 'and is counted in the title of the window' { [Native]::Title($main) -eq "$here and 1 more tab - RS File Explorer" }
 $row = Find-Item 'Zulu'
 Click-Middle ($row.Left + 40) ($row.Top + $row.Height / 2)
 Check 'also with the middle mouse button' { (Get-TabNames) -eq "$here, Alpha, Zulu" -and [Native]::ActiveTab($main) -eq 0 }
@@ -97,7 +84,7 @@ Send-Keys 'two{ENTER}'
 Wait-Search
 Check 'a tab has the name of its search' { (Get-TabNames) -like 'two - Search Results in *, Alpha, Zulu' -and (Find-Item 'two.txt') }
 Send-Keys '^3'
-Check 'another tab is not searched' { [Native]::Title($main) -like 'Zulu - *' -and -not (Find-Item 'two.txt') }
+Check 'another tab is not searched' { [Native]::Title($main) -eq 'Zulu and 2 more tabs - RS File Explorer' -and -not (Find-Item 'two.txt') }
 Rename-Item "$folder\two.txt" 'two b.txt'
 Rename-Item "$folder\two b.txt" 'two.txt'
 Send-Keys '^1'
@@ -156,7 +143,7 @@ Send-Keys '^1'
 $from, $to = (Get-TabPlace 'Zulu'), (Get-TabPlace $here)
 Drag-Through $from, $to '31-dragging-tab'
 Check 'a tab is dragged to another place' { (Get-TabNames) -eq "Zulu, $here, Alpha" -and [Native]::ActiveTab($main) -eq 0 }
-Check 'and shows its own folder' { [Native]::Title($main) -like 'Zulu - *' -and -not (Find-Item 'one.txt') }
+Check 'and shows its own folder' { [Native]::Title($main) -eq 'Zulu and 2 more tabs - RS File Explorer' -and -not (Find-Item 'one.txt') }
 
 # The tab's menu.
 Click-Tab $here -Right

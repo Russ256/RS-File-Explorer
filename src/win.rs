@@ -7649,6 +7649,7 @@ impl App {
         }
     }
 
+    /// Names the tab in front and the window after where they are.
     fn update_title(&self) {
         let current = self.current.borrow().clone();
         let elsewhere = fs_model::is_home(&current) || fs_model::is_network_root(&current);
@@ -7662,8 +7663,6 @@ impl App {
             // The details pane says where we are if nothing is selected.
             self.request_status_update();
         }
-        let title = format!("{title} - RS File Explorer");
-        unsafe { SetWindowTextW(self.main, wide(&title).as_ptr()) };
         // The search box says what it would search, until something is typed.
         let hint = wide(&format!(
             "Search {}",

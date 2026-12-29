@@ -146,6 +146,16 @@ pub fn corner_coverage(right: i32, down: i32, radius: i32) -> u32 {
     ((radius as f32 - away + 0.5).clamp(0.0, 1.0) * 255.0) as u32
 }
 
+/// The title of a window, which the taskbar shows too, whose tab in front has this name and that has
+/// so many `others`. In the words of Explorer.
+pub fn window_title(name: &str, others: usize) -> String {
+    match others {
+        0 => format!("{name} - RS File Explorer"),
+        1 => format!("{name} and 1 more tab - RS File Explorer"),
+        _ => format!("{name} and {others} more tabs - RS File Explorer"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +257,18 @@ mod tests {
         // The edge of the circle is in between.
         assert!((1..255).contains(&corner_coverage(2, 2, 8)));
         assert_eq!(corner_coverage(1, 4, 8), corner_coverage(4, 1, 8));
+    }
+
+    #[test]
+    fn a_window_says_how_many_more_tabs_it_has() {
+        assert_eq!(window_title("Alpha", 0), "Alpha - RS File Explorer");
+        assert_eq!(
+            window_title("Alpha", 1),
+            "Alpha and 1 more tab - RS File Explorer"
+        );
+        assert_eq!(
+            window_title("Alpha", 3),
+            "Alpha and 3 more tabs - RS File Explorer"
+        );
     }
 }
