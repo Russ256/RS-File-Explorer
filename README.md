@@ -37,7 +37,7 @@ It needs 64-bit Windows. The program isn't signed, so Windows may warn you the f
 - **Search:** Windows' own search, with filters for date, kind and size. It can look inside files
   and ZIP files too.
 - **See things your way:** eight views, thumbnails, sorting, grouping, column filters and a choice
-  of columns, remembered for each folder.
+  of columns, remembered for each folder. A details pane shows more about what you select.
 - **Use your network:** Network has the computers and devices near you and the folders they share,
   and helps you turn on network discovery if it is off.
 - **Use OneDrive and Linux:** your OneDrive folders show their sync status, and your Linux (WSL)
@@ -70,6 +70,7 @@ It needs 64-bit Windows. The program isn't signed, so Windows may warn you the f
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+Shift+C | Copy the path |
 | Alt+Enter | Show properties |
+| Alt+Shift+P | Show or hide the details pane |
 | Ctrl+Shift+1 to 8 | Change the view |
 | F5 | Refresh |
 
