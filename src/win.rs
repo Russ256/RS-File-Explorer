@@ -35,6 +35,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, Set
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY, RRF_RT_ANY, RegCloseKey, RegGetValueW};
+use windows_sys::Win32::System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::{
@@ -65,7 +66,7 @@ use crate::fs_model::{
     self, CloudStatus, Column, ColumnSizes, Columns, Drive, DropAction, Entry, Filters, FolderLook,
     Group, GroupColumns, GroupRun, Grouping, History, MenuItemKind, Neighbour, PinChoice,
     QuickChange, SEARCH_FILTERS, Sharing, ShellCommand, ShellCommands, Space, Transfer, View,
-    Widths,
+    Widths, WindowPlace,
 };
 use crate::grey_icons;
 use crate::groups::Groups;
@@ -102,7 +103,7 @@ use windows_sys::Win32::System::Ole::{
 };
 
 mod app_tabs;
-use app_tabs::{Tab, extend_frame, frame_message, place_name};
+use app_tabs::{Tab, edge_height, extend_frame, frame_message, place_name};
 
 /// The window's class, by which other windows of the app know it.
 const WINDOW_CLASS: &str = "RsFileExplorerWindow";
@@ -258,8 +259,11 @@ const NOTICE_HEIGHT: f32 = 28.0;
 const SEARCH_WIDTH: f32 = 240.0;
 /// The space at its end for the magnifying glass, or the cross that ends a search.
 const SEARCH_BUTTON: f32 = 30.0;
-/// Width and height of a new window, at 100%, if the screen has room for it.
+/// Width and height of the first window, at 100%, if the screen has room for it. Later ones open
+/// as the last one was (`restore_place`).
 const OPENING_SIZE: (f32, f32) = (1100.0, 707.0);
+/// How far a window opens beside another that is where it would go, at 100%.
+const CASCADE: f32 = 26.0;
 
 /// Size of an item in the tiles view, and height of one in the content view, at 100%.
 const TILE_WIDTH: f32 = 250.0;
@@ -9603,6 +9607,8 @@ impl App {
         let args = wide(&args);
         let (verb, show) = (w!("open"), SW_SHOWNORMAL);
         let window = self.main;
+        // It gets the size of this one, and opens beside it.
+        save_place(window);
         // More than 32 is what Windows says when it went well.
         let started =
             unsafe { ShellExecuteW(window, verb, exe.as_ptr(), args.as_ptr(), null(), show) };
@@ -12917,7 +12923,10 @@ impl App {
             _ if msg == self.options_message => {
                 unsafe { SetTimer(hwnd, TIMER_OPTIONS_CHANGED, 50, None) };
             }
+            // Windows is shutting down, and doesn't close the window first.
+            WM_ENDSESSION if wparam != 0 => save_place(hwnd),
             WM_DESTROY => unsafe {
+                save_place(hwnd);
                 self.save_column_widths();
                 self.stop_watching();
                 stop_watches(self.branch_watches.take());
@@ -14634,6 +14643,109 @@ fn cloak(window: HWND, on: bool) {
     unsafe { DwmSetWindowAttribute(window, DWMWA_CLOAK as u32, (&raw const on).cast(), size) };
 }
 
+/// Saves where a window is, for the next one that opens.
+fn save_place(window: HWND) {
+    let mut placement: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+    placement.length = size_of::<WINDOWPLACEMENT>() as u32;
+    let mut place = RECT::default();
+    let (minimized, dpi);
+    let mut maximized;
+    unsafe {
+        if GetWindowPlacement(window, &mut placement) == 0 || GetWindowRect(window, &mut place) == 0
+        {
+            return;
+        }
+        minimized = IsIconic(window) != 0;
+        maximized = IsZoomed(window) != 0;
+        dpi = GetDpiForWindow(window) as i32;
+    }
+    if minimized || maximized {
+        maximized |= placement.flags & WPF_RESTORETOMAXIMIZED != 0;
+        place = placement.rcNormalPosition;
+        // That is measured from the corner of the monitor's work area, not of the monitor.
+        let monitor = monitor_info(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) });
+        let (x, y) = (
+            monitor.rcWork.left - monitor.rcMonitor.left,
+            monitor.rcWork.top - monitor.rcMonitor.top,
+        );
+        unsafe { OffsetRect(&mut place, x, y) };
+    }
+    options::save_window_place(WindowPlace {
+        left: place.left,
+        top: place.top,
+        width: place.right - place.left,
+        height: place.bottom - place.top,
+        dpi,
+        maximized,
+    });
+}
+
+fn monitor_info(monitor: HMONITOR) -> MONITORINFO {
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    unsafe { GetMonitorInfoW(monitor, &mut info) };
+    info
+}
+
+/// The corners of the app's other windows.
+fn other_windows(window: HWND) -> Vec<(i32, i32)> {
+    let class = wide(WINDOW_CLASS);
+    let mut corners = Vec::new();
+    let mut other = null_mut();
+    loop {
+        other = unsafe { FindWindowExW(null_mut(), other, class.as_ptr(), null()) };
+        if other.is_null() {
+            return corners;
+        }
+        let mut place = RECT::default();
+        if other != window && unsafe { GetWindowRect(other, &mut place) } != 0 {
+            corners.push((place.left, place.top));
+        }
+    }
+}
+
+/// Puts a window that isn't shown yet where the last one was, or beside it if one is still there.
+unsafe fn restore_place(window: HWND, saved: WindowPlace) {
+    let put = |place: WindowPlace| unsafe {
+        let rect = RECT {
+            left: place.left,
+            top: place.top,
+            right: place.left + place.width,
+            bottom: place.top + place.height,
+        };
+        let work = monitor_info(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST)).rcWork;
+        let place = place.in_sight(
+            edge_height(window),
+            [work.left, work.top, work.right, work.bottom],
+            &|x, y| !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_null(),
+        );
+        let (x, y, w, h) = (place.left, place.top, place.width, place.height);
+        SetWindowPos(
+            window,
+            null_mut(),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    };
+    let step = (CASCADE * saved.dpi as f32 / 96.0) as i32;
+    let place = saved.beside(&other_windows(window), step);
+    put(place);
+    // Only now is it known how large things are on the monitor that it is on.
+    put(place.at_dpi(unsafe { GetDpiForWindow(window) } as i32));
+}
+
+/// Whether the app was started by a shortcut that is set to run it minimized.
+fn starts_minimized() -> bool {
+    let mut info: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    unsafe { GetStartupInfoW(&mut info) };
+    let how = i32::from(info.wShowWindow);
+    info.dwFlags & STARTF_USESHOWWINDOW != 0
+        && matches!(how, SW_SHOWMINIMIZED | SW_MINIMIZE | SW_SHOWMINNOACTIVE)
+}
+
 pub fn run() {
     unsafe {
         // DPI awareness and the Common Controls version come from the manifest (see build.rs).
@@ -14699,26 +14811,34 @@ pub fn run() {
             SetWindowPos(main, null_mut(), x, y, 0, 0, how);
         }
 
-        // Sized for the monitor Windows put it on, but no larger than fits there. One for a tab
-        // stays under the mouse instead, with its tabs in sight.
-        let scale = GetDpiForWindow(main) as f32 / 96.0;
-        let mut monitor: MONITORINFO = std::mem::zeroed();
-        monitor.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(
-            MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST),
-            &mut monitor,
-        );
-        let mut place: RECT = std::mem::zeroed();
-        GetWindowRect(main, &mut place);
-        let work = monitor.rcWork;
-        let (w, h) = (OPENING_SIZE.0 * scale, OPENING_SIZE.1 * scale);
-        let (mut x, w) = fs_model::fit_between(place.left, w as i32, work.left, work.right);
-        let (mut y, h) = fs_model::fit_between(place.top, h as i32, work.top, work.bottom);
-        if dropped.is_some() {
-            let lowest = work.bottom - (tab_bar::HEIGHT * scale) as i32;
-            (x, y) = (place.left, place.top.min(lowest).max(work.top));
+        let saved = options::load_window_place();
+        if let (Some(saved), None) = (saved, dropped) {
+            restore_place(main, saved);
         }
-        SetWindowPos(main, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let dpi = GetDpiForWindow(main);
+        let scale = dpi as f32 / 96.0;
+        // The first window is sized for the monitor Windows put it on, but no larger than fits
+        // there. One for a tab stays under the mouse instead, with its tabs in sight.
+        if saved.is_none() || dropped.is_some() {
+            let mut place: RECT = std::mem::zeroed();
+            GetWindowRect(main, &mut place);
+            let work = monitor_info(MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST)).rcWork;
+            let (w, h) = match saved.map(|saved| saved.at_dpi(dpi as i32)) {
+                Some(saved) => (saved.width, saved.height),
+                None => (
+                    (OPENING_SIZE.0 * scale) as i32,
+                    (OPENING_SIZE.1 * scale) as i32,
+                ),
+            };
+            let (mut x, w) = fs_model::fit_between(place.left, w, work.left, work.right);
+            let (mut y, h) = fs_model::fit_between(place.top, h, work.top, work.bottom);
+            if dropped.is_some() {
+                let lowest = work.bottom - (tab_bar::HEIGHT * scale) as i32;
+                (x, y) = (place.left, place.top.min(lowest).max(work.top));
+            }
+            SetWindowPos(main, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let maximized = saved.is_some_and(|saved| saved.maximized) && dropped.is_none();
 
         let fonts = Fonts::new(scale);
         let (font, icon_font) = (fonts.text, fonts.icon);
@@ -15100,7 +15220,11 @@ pub fn run() {
 
         // Not on the screen before it is drawn, as Windows would show it white until then.
         cloak(main, true);
-        ShowWindow(main, SW_SHOWDEFAULT);
+        let show = match maximized && !starts_minimized() {
+            true => SW_SHOWMAXIMIZED,
+            false => SW_SHOWDEFAULT,
+        };
+        ShowWindow(main, show);
         app(&|app| app.opening.set(false));
         // Which passes it on to the pane that shows where we are.
         SetFocus(main);

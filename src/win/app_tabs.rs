@@ -892,7 +892,7 @@ pub fn extend_frame(window: HWND, scale: f32) {
 }
 
 /// How thick the edges are by which a window is resized.
-fn edge_height(window: HWND) -> i32 {
+pub fn edge_height(window: HWND) -> i32 {
     let metric = |which| unsafe { GetSystemMetricsForDpi(which, GetDpiForWindow(window)) };
     metric(SM_CYSIZEFRAME) + metric(SM_CXPADDEDBORDER)
 }
