@@ -601,6 +601,9 @@ try {
     Check 'and what was shown stays' { [Native]::Title($app.MainWindowHandle) -eq $before }
     Send-Keys '{ENTER}'
     Test-Refused 'Enter'
+    # Its branch was read before, and what is in that is gone too.
+    Send-Keys '{LEFT}'
+    Check 'its branch can be closed' { -not [Native]::IsOpen($app.MainWindowHandle, (Get-MappedName)) }
     Send-Keys '{DOWN}'
     Check 'the arrow keys go on to what is after it' { [Native]::Title($app.MainWindowHandle) -ne $before }
     Click-InTree 'This PC'
