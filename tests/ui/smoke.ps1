@@ -1502,6 +1502,16 @@ function Pick-Options([string[]] $names, [string] $shot) {
     Send-Keys '{ENTER}'
 }
 
+# Checks what a new window opens to.
+function Check-Start([string] $title, [string] $shot = "21-opened-to-$($title -replace '\W+', '-')") {
+    $new = Start-Process $Exe -PassThru
+    Check "it opens to $title" { $new.Refresh(); $new.MainWindowTitle -like "$title - *" }
+    Start-Sleep -Milliseconds 300
+    Save-Screen $shot
+    $new | Stop-Process
+    Focus-App
+}
+
 # Whether the test picture, which is all orange red, is seen in the large icons view.
 function Test-Thumbnail {
     $item = Find-Item 'picture.png'

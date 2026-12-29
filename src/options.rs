@@ -1,5 +1,6 @@
 //! The settings kept in the registry, and the Folder Options dialog that changes some of them.
 
+use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
@@ -20,7 +21,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::fs_model::{Columns, HiddenItems, SearchOptions, View, Widths, switch_ticks};
+use crate::com::wide;
+use crate::fs_model::{
+    Columns, HiddenItems, SearchOptions, View, Widths, start_choice, switch_ticks,
+};
 
 // These match the dialog's layout in build.rs.
 const GENERAL: PCWSTR = 2 as PCWSTR;
@@ -36,10 +40,13 @@ const SINGLE_CLICK: i32 = 120;
 const DOUBLE_CLICK: i32 = 121;
 const UNDERLINE_AS_BROWSER: i32 = 122;
 const UNDERLINE_POINTED: i32 = 123;
-/// The list of what to open the app to, and what is on it: the first for on.
+/// The list of what to open the app to, and what is on it before the clouds (see
+/// `fs_model::start_choice`). The place of what is picked comes after the bits of all options.
 const START: i32 = 140;
 const START_CHOICES: [PCWSTR; 2] = [w!("Home"), w!("This PC")];
 const START_HOME_BIT: isize = 17;
+const START_SHIFT: isize = 25;
+const START_MASK: isize = 0x1F;
 /// The Privacy group on the General tab: the places of its tick boxes in `Options::ticks`, its
 /// button and its picture, which is Explorer's.
 const PRIVACY_BOXES: [(isize, i32); 2] = [(18, 150), (19, 151)];
@@ -124,6 +131,7 @@ const OPEN_IN_OWN_WINDOW: PCWSTR = w!("OpenInOwnWindow");
 const OPEN_WITH_SINGLE_CLICK: PCWSTR = w!("SingleClick");
 const UNDERLINE: PCWSTR = w!("UnderlineAsBrowser");
 const START_AT_HOME: PCWSTR = w!("StartAtHome");
+const START_CLOUD: PCWSTR = w!("StartCloud");
 const SHOW_RECENT: PCWSTR = w!("ShowRecent");
 const SHOW_FREQUENT: PCWSTR = w!("ShowFrequent");
 const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
@@ -172,6 +180,8 @@ pub struct Options {
     /// Start at the Home page, and not at This PC. On unless turned off, as in Explorer, whose
     /// own choice is separate.
     pub start_at_home: bool,
+    /// The cloud to start at instead, by `Cloud::class`, for as long as it is set up.
+    pub start_cloud: Option<u128>,
     /// What to show of Windows' lists of what was used. Separate from Explorer's own choices,
     /// though the lists are the same.
     pub privacy: Privacy,
@@ -219,6 +229,9 @@ impl Options {
             single_click: number(OPEN_WITH_SINGLE_CLICK).is_some_and(|value| value != 0),
             underline_as_browser: number(UNDERLINE).is_some_and(|value| value != 0),
             start_at_home: number(START_AT_HOME).is_none_or(|value| value != 0),
+            start_cloud: read(START_CLOUD, RRF_RT_REG_BINARY)
+                .map(u128::from_le_bytes)
+                .filter(|&class| class != 0),
             privacy: Privacy {
                 recent: number(SHOW_RECENT).is_none_or(|value| value != 0),
                 frequent: number(SHOW_FREQUENT).is_none_or(|value| value != 0),
@@ -246,6 +259,7 @@ impl Options {
         let single_click = u32::from(self.single_click).to_le_bytes();
         let underline = u32::from(self.underline_as_browser).to_le_bytes();
         let start_at_home = u32::from(self.start_at_home).to_le_bytes();
+        let start_cloud = self.start_cloud.unwrap_or(0).to_le_bytes();
         let show_recent = u32::from(self.privacy.recent).to_le_bytes();
         let show_frequent = u32::from(self.privacy.frequent).to_le_bytes();
         let navigation_pane = u32::from(self.navigation_pane).to_le_bytes();
@@ -261,6 +275,7 @@ impl Options {
             && write(OPEN_WITH_SINGLE_CLICK, REG_DWORD, &single_click)
             && write(UNDERLINE, REG_DWORD, &underline)
             && write(START_AT_HOME, REG_DWORD, &start_at_home)
+            && write(START_CLOUD, REG_BINARY, &start_cloud)
             && write(SHOW_RECENT, REG_DWORD, &show_recent)
             && write(SHOW_FREQUENT, REG_DWORD, &show_frequent)
             && write(NAVIGATION_PANE, REG_DWORD, &navigation_pane)
@@ -298,6 +313,11 @@ impl Options {
             if on_tab >> bit & 1 != 0 {
                 *on = bits >> bit & 1 != 0;
             }
+        }
+        if on_tab >> START_SHIFT & START_MASK != 0 {
+            let place = (bits >> START_SHIFT & START_MASK) as usize;
+            let cloud = place.checked_sub(START_CHOICES.len());
+            self.start_cloud = CLOUDS.with_borrow(|clouds| Some(clouds.get(cloud?)?.1));
         }
         self
     }
@@ -767,13 +787,25 @@ pub const VIEWS_ASK: usize = 0;
 pub const VIEWS_APPLY: usize = 1;
 pub const VIEWS_RESET: usize = 2;
 
-/// Shows the Folder Options dialog over `owner`, until it is closed.
-pub fn show_dialog(owner: HWND, mut options: Options) {
+thread_local! {
+    /// The clouds that the dialog has in the list of what to open to: names and classes. Kept
+    /// here, as those of the window could change while the dialog is open.
+    static CLOUDS: RefCell<Vec<(String, u128)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Shows the Folder Options dialog over `owner`, until it is closed. The app can be opened to any
+/// of `clouds`, given by their names and classes.
+pub fn show_dialog(owner: HWND, mut options: Options, mut clouds: Vec<(String, u128)>) {
+    clouds.truncate(START_MASK as usize + 1 - START_CHOICES.len());
+    let classes: Vec<u128> = clouds.iter().map(|&(_, class)| class).collect();
+    let start = start_choice(options.start_at_home, options.start_cloud, &classes);
+    CLOUDS.set(clouds);
     let ticked = options.ticks().into_iter().zip(0..);
     let mut bits: isize = ticked.map(|(on, bit)| isize::from(*on) << bit).sum();
     for (bit, _, setting) in SEARCH_BOXES {
         bits |= isize::from(setting.is_on()) << bit;
     }
+    bits |= (start as isize) << START_SHIFT;
     let app = unsafe { GetModuleHandleW(null()) };
     let mut pages = [GENERAL, VIEW_TAB, SEARCH_TAB].map(|template| PROPSHEETPAGEW {
         dwSize: size_of::<PROPSHEETPAGEW>() as u32,
@@ -823,9 +855,10 @@ fn read_page(page: HWND) -> (isize, isize) {
         }
     }
     if has(page, START) {
-        let home = unsafe { SendDlgItemMessageW(page, START, CB_GETCURSEL, 0, 0) } == 0;
-        bits.0 |= isize::from(home) << START_HOME_BIT;
-        bits.1 |= 1 << START_HOME_BIT;
+        let place = unsafe { SendDlgItemMessageW(page, START, CB_GETCURSEL, 0, 0) }.max(0);
+        // Home also takes the place of a cloud that is no longer there.
+        bits.0 |= isize::from(place != 1) << START_HOME_BIT | place << START_SHIFT;
+        bits.1 |= 1 << START_HOME_BIT | START_MASK << START_SHIFT;
     }
     bits
 }
@@ -977,7 +1010,14 @@ unsafe extern "system" fn page_proc(page: HWND, msg: u32, wparam: WPARAM, lparam
                     for text in START_CHOICES {
                         SendDlgItemMessageW(page, START, CB_ADDSTRING, 0, text as isize);
                     }
-                    let start = (bits >> START_HOME_BIT & 1 == 0) as usize;
+                    CLOUDS.with_borrow(|clouds| {
+                        for (name, _) in clouds {
+                            let name = wide(name);
+                            let text = name.as_ptr() as isize;
+                            SendDlgItemMessageW(page, START, CB_ADDSTRING, 0, text);
+                        }
+                    });
+                    let start = (bits >> START_SHIFT & START_MASK) as usize;
                     SendDlgItemMessageW(page, START, CB_SETCURSEL, start, 0);
                     show_choices(page, bits);
                 } else if !list.is_null() {
