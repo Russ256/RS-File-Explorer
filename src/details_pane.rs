@@ -204,13 +204,16 @@ impl DetailsPane {
         self.changed();
     }
 
-    /// Has the pictures made again, and files read again, as `Pictures::clear` does.
+    /// Has the pictures made again, and the file read again. What was read of it shows until then.
     pub fn forget(&self) {
         self.pictures.clear();
-        self.file.take();
-        self.more.take();
         self.reading.set(self.reading.get() + 1);
-        unsafe { InvalidateRect(self.window, null(), 0) };
+        unsafe {
+            if self.file.borrow().is_some() {
+                SetTimer(self.window, TIMER_READ, READ_DELAY, None);
+            }
+            InvalidateRect(self.window, null(), 0);
+        }
     }
 
     fn changed(&self) {
