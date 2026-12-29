@@ -3420,12 +3420,7 @@ impl App {
                 }
                 continue;
             }
-            // Uses the drive's real icon and label, e.g. "Local Disk (C:)".
-            let info = shell_info(&wide(&root), 0, SHGFI_DISPLAYNAME | SHGFI_TYPENAME);
-            let mut name = from_wide(&info.szDisplayName);
-            if name.is_empty() {
-                name = format!("{}:", letter as char);
-            }
+            let (name, info) = drive_info(&root);
             let icon = self.row_icon(info.iIcon);
             if item == 0 {
                 item = tree_insert(
@@ -3438,19 +3433,46 @@ impl App {
                     letter as isize,
                 );
             } else {
-                let mut text = wide(&name);
-                let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
-                tv.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
-                tv.hItem = item;
-                tv.pszText = text.as_mut_ptr();
-                tv.iImage = icon;
-                tv.iSelectedImage = icon;
-                send(self.tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
+                self.set_drive_item(item, &name, icon);
             }
             after = item;
             self.set_kind(root, info.iIcon, from_wide(&info.szTypeName));
         }
         tree_set_has_children(self.tree, this_pc, after != TVI_FIRST);
+    }
+
+    fn set_drive_item(&self, item: HTREEITEM, name: &str, icon: i32) {
+        let mut text = wide(name);
+        let mut tv: TVITEMW = unsafe { std::mem::zeroed() };
+        tv.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+        tv.hItem = item;
+        tv.pszText = text.as_mut_ptr();
+        tv.iImage = icon;
+        tv.iSelectedImage = icon;
+        send(self.tree, TVM_SETITEMW, 0, &tv as *const _ as isize);
+    }
+
+    /// Looks up the icon and name of the drive that a path is on again, if it is a network drive.
+    /// Its icon has a red cross while it isn't connected, and Windows doesn't tell when it is again.
+    fn update_network_drive(&self, path: &Path) {
+        let Some(root) = fs_model::drive_root(path).filter(|root| drives::is_network(root)) else {
+            return;
+        };
+        let letter = root.as_bytes()[0].to_ascii_uppercase() as isize;
+        let mut item = tree_next(self.tree, TVGN_CHILD, self.this_pc());
+        while item != 0 && tree_item(self.tree, item).1 != letter {
+            item = tree_next(self.tree, TVGN_NEXT, item);
+        }
+        if item == 0 || self.naming_in_tree() {
+            return;
+        }
+        let root = root.to_ascii_uppercase();
+        let (name, info) = drive_info(&root);
+        self.set_drive_item(item, &name, self.row_icon(info.iIcon));
+        self.set_kind(root, info.iIcon, from_wide(&info.szTypeName));
+        if self.showing_drives() {
+            self.redraw_drives();
+        }
     }
 
     /// Shows that a drive came or went. Called when `TIMER_DRIVES_CHANGED` goes off, which it does
@@ -3545,6 +3567,7 @@ impl App {
         }
         unsafe { KillTimer(self.main, TIMER_DRIVES_READ) };
         let mut changed = false;
+        let mut came_or_went = Vec::new();
         for read in self.drives_read.take() {
             let mut readings = self.drive_readings.borrow_mut();
             let reading = readings.iter().position(|r| r.root == read.root);
@@ -3558,9 +3581,16 @@ impl App {
             if let Some(drive) = drives.iter_mut().find(|drive| drive.root == read.root)
                 && *drive != read
             {
+                if drive.space.is_some() != read.space.is_some() {
+                    // It is connected now, or no longer.
+                    came_or_went.push(PathBuf::from(&read.root));
+                }
                 *drive = read;
                 changed = true;
             }
+        }
+        for drive in came_or_went {
+            self.update_network_drive(&drive);
         }
         if changed {
             self.request_status_update();
@@ -3965,7 +3995,10 @@ impl App {
         };
         if let Some(root) = fs_model::drive_root(&path).filter(|root| drives::is_network(root)) {
             match network::reconnect(self.main, &root) {
-                Err(ERROR_CANCELLED) => return,
+                Err(ERROR_CANCELLED) => {
+                    self.update_network_drive(&path);
+                    return;
+                }
                 Ok(()) if std::fs::read_dir(&path).is_ok() => {
                     self.go_to(&path);
                     return;
@@ -5272,6 +5305,8 @@ impl App {
             self.show_entries(entries, same_folder);
         }
         *self.address_error.borrow_mut() = error;
+        let folder = self.current.borrow().clone();
+        self.update_network_drive(&folder);
         self.set_crumbs();
         self.update_title();
         self.select_quick_link();
@@ -13811,6 +13846,16 @@ fn name_drive_only(edit: HWND, root: &str) {
         unsafe { SetWindowTextW(edit, name.as_ptr()) };
         send(edit, EM_SETSEL, 0, -1);
     }
+}
+
+/// A drive's real label, such as "Local Disk (C:)", and with it its icon and type, by its root.
+fn drive_info(root: &str) -> (String, SHFILEINFOW) {
+    let info = shell_info(&wide(root), 0, SHGFI_DISPLAYNAME | SHGFI_TYPENAME);
+    let mut name = from_wide(&info.szDisplayName);
+    if name.is_empty() {
+        name = root.trim_end_matches('\\').to_owned();
+    }
+    (name, info)
 }
 
 /// Shows that the app is busy, until dropped.

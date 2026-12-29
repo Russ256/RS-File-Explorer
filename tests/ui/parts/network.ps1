@@ -625,11 +625,46 @@ try {
 
     Click-InTree (Get-MappedName)
     Check 'the drive opens again once it is back' { (Test-Title '*(Y:)*') -and (Find-Item 'one.txt') }
+
+    # With the computer off, its icon has a red cross.
+    function Get-RedPixels {
+        [Native]::ShowRow($app.MainWindowHandle, (Get-MappedName))
+        Wait-Quiet
+        $row = Find-InTree (Get-MappedName)
+        $picture = New-Object System.Drawing.Bitmap 60, ([int] $row.Height)
+        $canvas = [System.Drawing.Graphics]::FromImage($picture)
+        $canvas.CopyFromScreen($row.Left - 30, $row.Top, 0, 0, $picture.Size)
+        $count = 0
+        foreach ($x in 0..59) {
+            foreach ($y in 0..($picture.Height - 1)) {
+                $color = $picture.GetPixel($x, $y)
+                if ($color.R -gt 170 -and $color.G -lt 110 -and $color.B -lt 110) { $count++ }
+            }
+        }
+        $canvas.Dispose()
+        $picture.Dispose()
+        $count
+    }
+    Check 'a connected drive has no red cross' { (Get-RedPixels) -eq 0 }
+    Click-InTree 'This PC'
+    Stop-Service LanmanServer -Force
+    Click-InTree (Get-MappedName)
+    Test-Refused 'a click on the drive of a computer that is off'
+    Check 'its icon then has a red cross' { (Get-RedPixels) -gt 5 }
+    Save-Screen '36-red-cross'
+    Start-Service LanmanServer
+    if (-not (Get-SmbShare $sharedName -ErrorAction SilentlyContinue)) { Share-Again }
+    Click-InTree (Get-MappedName)
+    Check 'the drive opens once the computer is on' { (Test-Title '*(Y:)*') -and (Find-Item 'one.txt') }
+    Check 'and the red cross is gone' { (Get-RedPixels) -eq 0 }
+    Save-Screen '36-no-red-cross'
     net use Y: /delete /y | Out-Null
     Check 'and goes from the tree in the end' { -not (Get-MappedName) }
 } finally {
     $pretend.Stop()
-    if (Test-Path 'Y:\') { net use Y: /delete /y | Out-Null }
+    Start-Service LanmanServer
+    # Also if it is remembered but can't be read.
+    cmd /c "net use Y: /delete /y >nul 2>&1"
     net share $sharedName /delete /y | Out-Null
     Remove-Printer $sharedPrinter -ErrorAction SilentlyContinue
     foreach ($was in $rulesBefore) { $firewall.EnableRuleGroup($was[0], $was[1], $was[2]) }
