@@ -5,7 +5,7 @@ without the extra weight.
 
 **No tracking. No telemetry. No ads. No bloat.**
 
-![The Home page, with the Quick access folders, recent files and the tree of drives](assets/screenshot.png)
+![A folder of photos with thumbnails, three tabs at the top, the folder tree on the left and the details pane on the right](assets/screenshot.png)
 
 ## Download
 
