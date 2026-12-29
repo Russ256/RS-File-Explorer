@@ -3753,6 +3753,7 @@ pub fn renamed_drive(shown: &str, was: &str, name: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ShellCommand {
     Open,
+    NewTab,
     NewWindow,
     Cut,
     Copy,
@@ -3788,8 +3789,9 @@ pub struct ShellCommands {
 }
 
 impl ShellCommand {
-    pub const ALL: [ShellCommand; 12] = [
+    pub const ALL: [ShellCommand; 13] = [
         ShellCommand::Open,
+        ShellCommand::NewTab,
         ShellCommand::NewWindow,
         ShellCommand::Cut,
         ShellCommand::Copy,
@@ -3808,9 +3810,8 @@ impl ShellCommand {
     pub fn from_verb(verb: &str, can: ShellCommands) -> Option<ShellCommand> {
         Some(match verb.to_ascii_lowercase().as_str() {
             "open" | "explore" if can.open => ShellCommand::Open,
-            "opennewwindow" | "opennewprocess" | "opennewtab" if can.open => {
-                ShellCommand::NewWindow
-            }
+            "opennewtab" if can.open => ShellCommand::NewTab,
+            "opennewwindow" | "opennewprocess" if can.open => ShellCommand::NewWindow,
             "cut" if can.change => ShellCommand::Cut,
             "copy" if can.copy => ShellCommand::Copy,
             "copyaspath" => ShellCommand::CopyPath,
@@ -6060,6 +6061,8 @@ mod tests {
         assert_eq!(command("Rename"), Some(ShellCommand::Rename));
         assert_eq!(command("delete"), Some(ShellCommand::Delete));
         assert_eq!(command("open"), Some(ShellCommand::Open));
+        assert_eq!(command("opennewtab"), Some(ShellCommand::NewTab));
+        assert_eq!(command("opennewwindow"), Some(ShellCommand::NewWindow));
         assert_eq!(command("Windows.ModernShare"), Some(ShellCommand::Share));
         // Files are opened by Windows, as are several folders.
         let files = ShellCommands { open: false, ..all };

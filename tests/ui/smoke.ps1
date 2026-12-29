@@ -8,7 +8,7 @@ param(
     [switch] $LogShots,
     # Which of the files in the parts folder to run, separated by commas. Each starts and ends with the
     # app showing the test folder, except home, which is last, so any of them can be left out.
-    [string] $Parts = 'files,shortcuts,replace,linux,cloud,menus,extensions,search,taskbar,settings,folders,clicks,network,details,home'
+    [string] $Parts = 'files,shortcuts,replace,linux,cloud,menus,extensions,search,tabs,taskbar,settings,folders,clicks,network,details,home'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -658,7 +658,7 @@ public static class Native {
     public static int[] DriveArrow(IntPtr main) {
         RECT rect;
         GetWindowRect(main, out rect);
-        return new int[] { rect.Left + 364, rect.Top + 51 };
+        return new int[] { rect.Left + 364, rect.Top + 58 };
     }
 
     // The arrow between the icon at the start of the address bar and the path.
@@ -734,8 +734,29 @@ public static class Native {
     public static int[] AddressIcon(IntPtr main) {
         RECT rect;
         GetWindowRect(main, out rect);
-        return new int[] { rect.Left + 165, rect.Top + 43 };
+        return new int[] { rect.Left + 165, rect.Top + 50 };
     }
+
+    // The tabs in the title bar, where they are on the screen. The one in front is the ActiveTab.
+    static IntPtr TabStrip(IntPtr main) {
+        return FindWindowExW(main, IntPtr.Zero, "SysTabControl32", null);
+    }
+    public static Part[] Tabs(IntPtr main) {
+        List<Part> parts = new List<Part>();
+        AddParts(TabStrip(main), parts);
+        return parts.ToArray();
+    }
+    public static int ActiveTab(IntPtr main) {
+        return (int)SendMessageW(TabStrip(main), 0x130B /* TCM_GETCURSEL */, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    // The window's place, and its buttons to minimize, maximize and close it as Windows tells the mouse.
+    public static Part Window(IntPtr main) { return Place(main); }
+    public static int HitTest(IntPtr main, int x, int y) {
+        return (int)SendMessageW(main, 0x84 /* WM_NCHITTEST */, IntPtr.Zero, (IntPtr)((y << 16) | (x & 0xFFFF)));
+    }
+    public static bool IsMaximized(IntPtr main) { return IsZoomed(main); }
+    [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr window);
 
     // How many trees the window has: the navigation pane is one, so that it scrolls as one.
     public static int Trees(IntPtr main) {
@@ -1175,6 +1196,51 @@ function Drag-ItemTo([string] $name, [int] $toX, [int] $toY, [string] $shot, [sw
         Start-Sleep -Milliseconds 100
         foreach ($key in $keys) { [Native]::keybd_event($key, 0, 2, [UIntPtr]::Zero) }
     }
+    Wait-Quiet
+}
+
+# Presses the mouse at the first of some points, moves it to each of the others and lets go at the last.
+# Rests at each for $rest milliseconds. A picture is taken before letting go.
+function Drag-Through([int[][]] $points, [string] $shot, [int] $rest = 100) {
+    $x, $y = $points[0]
+    [Native]::SetCursorPos($x, $y) | Out-Null
+    Start-Sleep -Milliseconds 100
+    Avoid-DoubleClick $x $y
+    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    try {
+        foreach ($point in $points | Select-Object -Skip 1) {
+            foreach ($step in 1..8) {
+                Start-Sleep -Milliseconds 30
+                [Native]::SetCursorPos($x + ($point[0] - $x) * $step / 8, $y + ($point[1] - $y) * $step / 8) | Out-Null
+            }
+            $x, $y = $point
+            Start-Sleep -Milliseconds $rest
+        }
+        if ($shot) { Save-Screen $shot }
+    } finally {
+        [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    }
+    Wait-Quiet
+}
+
+# The middle of the first tab with a name.
+function Get-TabPlace([string] $name, $main = $app.MainWindowHandle) {
+    $tab = [Native]::Tabs($main) | Where-Object Name -eq $name | Select-Object -First 1
+    if (-not $tab) { throw "No tab $name, only: $([Native]::Tabs($main).Name -join ', ')" }
+    [int] ($tab.Left + $tab.Width / 2), [int] ($tab.Top + $tab.Height / 2)
+}
+function Get-TabNames($main = $app.MainWindowHandle) { [Native]::Tabs($main).Name -join ', ' }
+function Click-Tab([string] $name, [switch] $Right) {
+    $x, $y = Get-TabPlace $name
+    Click-At $x $y -Right:$Right
+}
+
+# Clicks with the middle button.
+function Click-Middle([int] $x, [int] $y) {
+    [Native]::SetCursorPos($x, $y) | Out-Null
+    Start-Sleep -Milliseconds 30
+    [Native]::mouse_event(0x20, 0, 0, 0, [UIntPtr]::Zero)
+    [Native]::mouse_event(0x40, 0, 0, 0, [UIntPtr]::Zero)
     Wait-Quiet
 }
 

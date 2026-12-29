@@ -44,7 +44,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
     VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_UP,
+    VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -86,10 +86,12 @@ use crate::recycle;
 use crate::search;
 use crate::share;
 use crate::shortcuts;
+use crate::tab_bar::{self, TabBar};
+use crate::tabs;
 use crate::transfer;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    AddClipboardFormatListener, COPYDATASTRUCT, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
     SetClipboardData,
 };
@@ -98,6 +100,12 @@ use windows_sys::Win32::System::Ole::{
     CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
     DROPEFFECT_NONE, OleInitialize, RevokeDragDrop,
 };
+
+mod app_tabs;
+use app_tabs::{Tab, extend_frame, frame_message, place_name};
+
+/// The window's class, by which other windows of the app know it.
+const WINDOW_CLASS: &str = "RsFileExplorerWindow";
 
 const ID_TREE: usize = 1;
 const ID_LIST: usize = 2;
@@ -108,6 +116,7 @@ const ID_NOTICE_CLOSE: usize = 6;
 /// The buttons in the details pane.
 const ID_DETAILS_SHARE: usize = 7;
 const ID_DETAILS_PROPERTIES: usize = 8;
+const ID_TABS: usize = 9;
 /// Checks the folder again after a drag out of the window (see `dragged_out`).
 const TIMER_AFTER_DRAG: usize = 1;
 /// Updates the panes shortly after something changed the folder being shown (see
@@ -342,6 +351,8 @@ const WM_CLASSIC_MADE: u32 = WM_APP + 20;
 const WM_WATCH_BRANCHES: u32 = WM_APP + 21;
 /// Sent by the shell when a folder in one of those branches came, went or was renamed.
 const WM_BRANCH_CHANGED: u32 = WM_APP + 22;
+/// Posted to ourselves when another window gave us a tab. (The numbers up to it are in other files.)
+const WM_TAB_SENT: u32 = WM_APP + 28;
 
 // The right-click menu's commands. "Open with" has its own, from 1000 up, and New from 2000.
 const MENU_OPEN: i32 = 1;
@@ -370,6 +381,7 @@ const MENU_BRANCH: i32 = 23;
 const MENU_MAP_DRIVE: i32 = 24;
 const MENU_DISCONNECT_DRIVE: i32 = 25;
 const MENU_SHARE: i32 = 26;
+const MENU_NEW_TAB: i32 = 27;
 /// The first of a drive's commands, such as Format.
 const MENU_DRIVE: i32 = 100;
 /// The row of buttons, which gives the command of the one picked instead.
@@ -581,7 +593,7 @@ enum Page {
 }
 
 /// How the contents pane shows its items, as `App::view`, `App::sort` and `App::group_by` have it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Look {
     view: View,
     sort: (Column, bool),
@@ -684,6 +696,15 @@ impl Fonts {
 
 struct App {
     main: HWND,
+    /// The strip in the title bar, what is on it, and the one of `tabs` that is shown. All else here
+    /// is about that one, or about the whole window.
+    tab_bar: TabBar,
+    tabs: RefCell<Vec<Tab>>,
+    active_tab: Cell<usize>,
+    /// Set while another tab is being shown.
+    switching: Cell<bool>,
+    /// Tabs from other windows, and where they go, until `WM_TAB_SENT` comes.
+    sent_tabs: RefCell<Vec<(tabs::Sent, usize)>>,
     /// The address bar's edit box, shown only while a path is being typed. Otherwise the
     /// bar shows the path as clickable parts, drawn by the main window, as in Explorer.
     address: HWND,
@@ -1318,6 +1339,8 @@ impl App {
             send(control, WM_SETFONT, fonts.text as usize, 1);
         }
         self.set_up_toolbars();
+        self.tab_bar.set_style(App::tab_bar_style(fonts, scale));
+        extend_frame(self.main, scale);
 
         // The details pane gets its fonts here too.
         self.keep_place(|| {
@@ -1378,6 +1401,7 @@ impl App {
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(self.main, &mut rc) };
         let w = rc.right;
+        self.place_tabs(w);
         let pad = self.px(6.0);
         let gap = self.px(SPLITTER_WIDTH);
         let bar_h = self.px(BAR_HEIGHT);
@@ -1399,7 +1423,14 @@ impl App {
         let bottom = self.panes_bottom();
         let split = self.split();
         unsafe {
-            MoveWindow(self.toolbar, pad, pad, buttons_w, bar_h, 1);
+            MoveWindow(
+                self.toolbar,
+                pad,
+                self.strip_height() + pad,
+                buttons_w,
+                bar_h,
+                1,
+            );
             self.fit_command_bar();
             // A single-line edit box always draws its text at the top, so the edit has no
             // border of its own and is exactly one line tall, centred in a box we draw.
@@ -1576,7 +1607,7 @@ impl App {
         let pad = self.px(6.0);
         let left = pad + 4 * self.px(BUTTON_WIDTH) + pad;
         let height = self.px(ADDRESS_HEIGHT);
-        let top = pad + (self.px(BAR_HEIGHT) - height) / 2;
+        let top = self.strip_height() + pad + (self.px(BAR_HEIGHT) - height) / 2;
         let search_width = self.px(SEARCH_WIDTH).min(rc.right / 3);
         RECT {
             left,
@@ -1601,7 +1632,7 @@ impl App {
 
     /// Where the row with the navigation buttons and address bar ends.
     fn address_bottom(&self) -> i32 {
-        self.px(6.0) + self.px(BAR_HEIGHT) + self.px(6.0)
+        self.strip_height() + self.px(6.0) + self.px(BAR_HEIGHT) + self.px(6.0)
     }
 
     /// Where the two panes start, below the address bar, the toolbar and the bar above Network.
@@ -1683,6 +1714,7 @@ impl App {
             let dc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
+            self.paint_strip(dc, rc.right);
             let top = self.panes_top();
             let line_w = self.px(1.0).max(1);
             for (_, start) in self.splitters() {
@@ -2159,12 +2191,12 @@ impl App {
         unsafe { SetTimer(self.main, TIMER_SEARCH, 100, None) };
     }
 
-    /// Changes whether search results are shown, and gives the list the columns for that. The
-    /// search before it is stopped.
-    fn set_search(&self, search: Option<Search>) {
+    /// Changes whether search results are shown, and gives the list the columns for that. Returns the
+    /// search before it, which is stopped unless that is kept.
+    fn set_search(&self, search: Option<Search>) -> Option<Search> {
         self.save_column_widths();
         let old = self.columns();
-        drop(self.search.replace(search));
+        let last = self.search.replace(search);
         if old != self.columns() && self.view.get() == View::Details {
             self.update_columns(old, self.widths_of(self.options.get()));
         }
@@ -2174,12 +2206,14 @@ impl App {
         }
         self.fit_command_bar();
         self.invalidate_search_box();
+        last
     }
 
-    /// Ends the search, if there is one, for a folder that is about to be shown.
-    fn end_search(&self) {
+    /// Ends the search, if there is one, for a folder that is about to be shown. It is stopped unless
+    /// what this returns is kept.
+    fn end_search(&self) -> Option<Search> {
         if !self.searching() {
-            return;
+            return None;
         }
         unsafe { KillTimer(self.main, TIMER_SEARCH) };
         self.clear_filters();
@@ -2190,9 +2224,10 @@ impl App {
         if let Some((Column::Folder, _)) = self.group_by.get() {
             self.set_group_by(None);
         }
-        self.set_search(None);
+        let search = self.set_search(None);
         self.update_headings();
         unsafe { SetWindowTextW(self.search_box, w!("")) };
+        search
     }
 
     /// Notes whether the folder about to be shown is in OneDrive or the like, and gives the list
@@ -7602,28 +7637,27 @@ impl App {
 
     /// Names the shown folder in the window title, as Explorer does: "Documents" or
     /// "Local Disk (C:)" (the shell's display name), then the app's name.
+    /// What the title bar and the tab say of a place, whose name is `name`.
+    fn title_of_place(&self, path: &Path, name: &str) -> String {
+        let in_full = self.options.get().explorer.full_path
+            && !fs_model::is_home(path)
+            && !fs_model::is_network_root(path)
+            && !path.as_os_str().is_empty();
+        match in_full {
+            true => path.display().to_string(),
+            false => name.to_owned(),
+        }
+    }
+
     fn update_title(&self) {
-        let current = self.current.borrow();
-        let home = fs_model::is_home(&current);
-        let name = if home {
-            "Home".to_string()
-        } else if current.as_os_str().is_empty() {
-            "This PC".to_string()
-        } else {
-            display_name(&current)
-        };
-        let at_network = fs_model::is_network_root(&current);
+        let current = self.current.borrow().clone();
+        let elsewhere = fs_model::is_home(&current) || fs_model::is_network_root(&current);
+        let name = place_name(&current);
         let title = match &*self.search.borrow() {
             Some(Search { query, .. }) => format!("{} - Search Results in {name}", query.text),
-            None if self.options.get().explorer.full_path
-                && !home
-                && !at_network
-                && !current.as_os_str().is_empty() =>
-            {
-                current.display().to_string()
-            }
-            None => name.clone(),
+            None => self.title_of_place(&current, &name),
         };
+        self.name_tab(&title);
         if self.place_name.replace(name.clone()) != name {
             // The details pane says where we are if nothing is selected.
             self.request_status_update();
@@ -7633,7 +7667,7 @@ impl App {
         // The search box says what it would search, until something is typed.
         let hint = wide(&format!(
             "Search {}",
-            if home || at_network { "This PC" } else { &name }
+            if elsewhere { "This PC" } else { &name }
         ));
         send(self.search_box, EM_SETCUEBANNER, 0, hint.as_ptr() as isize);
     }
@@ -9515,29 +9549,45 @@ impl App {
     /// "Open in new window": starts another copy of the app showing the folder or drive, "This
     /// PC", Linux or Home.
     fn open_in_new_window(&self, target: Target) {
-        let arg = match self.folder_of(target) {
-            Some(folder) => fs_model::command_line_arg(&folder.to_string_lossy()),
-            None if self.is_this_pc(target) => fs_model::THIS_PC.to_owned(),
-            None if self.is_linux(target) => fs_model::command_line_arg(linux::root()),
-            None if self.is_network(target) => fs_model::NETWORK.to_owned(),
-            None if matches!(target, Target::Home) => fs_model::HOME.to_owned(),
-            None => return,
-        };
+        if let Some(path) = self.place_of(target) {
+            self.start_window(&path, None);
+        }
+    }
+
+    /// The path of the folder or other place that a target is, if a window can be opened there.
+    fn place_of(&self, target: Target) -> Option<PathBuf> {
+        match self.folder_of(target) {
+            Some(folder) => Some(folder),
+            None if self.is_this_pc(target) => Some(PathBuf::new()),
+            None if self.is_linux(target) => Some(linux::root().into()),
+            None if self.is_network(target) => Some(fs_model::NETWORK.into()),
+            None if matches!(target, Target::Home) => Some(fs_model::HOME.into()),
+            None => None,
+        }
+    }
+
+    /// Opens a window at a place. `at` is where on the screen its tab goes. Returns whether it
+    /// started.
+    fn start_window(&self, path: &Path, at: Option<POINT>) -> bool {
         let Ok(exe) = std::env::current_exe() else {
-            return;
+            return false;
         };
         let exe = wide_path(&exe);
-        let arg = wide(&arg);
-        unsafe {
-            ShellExecuteW(
-                self.main,
-                w!("open"),
-                exe.as_ptr(),
-                arg.as_ptr(),
-                null(),
-                SW_SHOWNORMAL,
-            )
+        let mut args = match path.to_string_lossy() {
+            path if path.is_empty() => fs_model::THIS_PC.to_owned(),
+            path => fs_model::command_line_arg(&path),
         };
+        if let Some(at) = at {
+            args.push(' ');
+            args.push_str(&tabs::place_arg((at.x, at.y)));
+        }
+        let args = wide(&args);
+        let (verb, show) = (w!("open"), SW_SHOWNORMAL);
+        let window = self.main;
+        // More than 32 is what Windows says when it went well.
+        let started =
+            unsafe { ShellExecuteW(window, verb, exe.as_ptr(), args.as_ptr(), null(), show) };
+        started as usize > 32
     }
 
     /// The icon of what "Open in Terminal" starts, as on Explorer's menu. It is only looked up
@@ -10037,6 +10087,8 @@ impl App {
             }
             self.branches_changed();
         }
+        self.tabs_moved(from, to);
+        self.tabs_changed(&[to.parent().unwrap_or(to).to_path_buf()]);
         // Paths that ran through the renamed folder now run through its new name.
         for list in [&self.back, &self.forward] {
             for place in list.borrow_mut().iter_mut() {
@@ -10398,6 +10450,10 @@ impl App {
             }
         }
         let folders = unique;
+        for (from, to) in moved {
+            self.tabs_moved(from, to);
+        }
+        self.tabs_changed(&folders);
         let mut left = Vec::new();
         for folder in &folders {
             notify_changed(folder);
@@ -10433,6 +10489,7 @@ impl App {
             let folders = paths.into_iter().filter_map(|path| path.parent());
             self.folders_changed(folders.map(Path::to_path_buf).collect(), &[]);
         } else {
+            self.tabs_changed(&[self.current.borrow().clone()]);
             self.refresh_unselected();
         }
     }
@@ -10827,6 +10884,8 @@ impl App {
                     menu_icons.append(menu, MENU_LOCATION, text, glyph(w!("\u{E8DA}")), true);
                 }
                 if is_root || is_folder {
+                    let text = w!("Open in new ta&b");
+                    menu_icons.append(menu, MENU_NEW_TAB, text, glyph(w!("\u{F7ED}")), true);
                     let text = w!("Op&en in new window");
                     menu_icons.append(menu, MENU_NEW_WINDOW, text, glyph(w!("\u{E8A7}")), true);
                 }
@@ -11026,6 +11085,7 @@ impl App {
             (MENU_MAP_DRIVE, _) => network::map_drive(self.main, share.as_deref()),
             (MENU_DISCONNECT_DRIVE, _) => network::disconnect_drive(self.main),
             (MENU_NEW_WINDOW, _) => self.open_in_new_window(target),
+            (MENU_NEW_TAB, _) => self.open_in_new_tab(target),
             (MENU_TERMINAL, _) => self.open_in_terminal(target),
             (MENU_PROPERTIES, _) => self.show_properties(target),
             (MENU_DELETE, _) => self.delete(target),
@@ -11190,6 +11250,7 @@ impl App {
             }
             Some(ShellCommand::Open) => self.open_target(target),
             Some(ShellCommand::NewWindow) => self.open_in_new_window(target),
+            Some(ShellCommand::NewTab) => self.open_in_new_tab(target),
             Some(ShellCommand::Cut) => self.copy(target, true),
             Some(ShellCommand::Copy) => self.copy(target, false),
             Some(ShellCommand::CopyPath) => self.copy_as_path(target),
@@ -11581,6 +11642,11 @@ impl App {
     /// item to highlight: a folder under the mouse, or in the list, the folder being shown.
     fn drop_folder_at(&self, pane: HWND, point: POINT) -> (Option<PathBuf>, (HWND, isize)) {
         let none = (null_mut(), -1);
+        if pane == self.tab_bar.window {
+            let found = (self.tab_bar.tab_at(point))
+                .and_then(|tab| Some((self.tab_folder(tab)?, (pane, tab as isize))));
+            return found.map_or((None, none), |(folder, tab)| (Some(folder), tab));
+        }
         let mut client = point;
         unsafe { ScreenToClient(pane, &mut client) };
         if pane == self.tree {
@@ -11626,6 +11692,8 @@ impl App {
                 send(self.list, LVM_REDRAWITEMS, item as usize, item);
             }
         }
+        let tab = (new.0 == self.tab_bar.window).then_some(new.1 as usize);
+        self.tab_bar.set_drop_target(tab);
         let tree_item = if new.0 == self.tree { new.1 } else { 0 };
         if old.0 == self.tree || tree_item != 0 {
             send(
@@ -11643,8 +11711,12 @@ impl App {
     }
 
     /// While dragging near an edge a pane can scroll past, scrolls it; while resting on a
-    /// closed folder in the tree for a moment, opens it.
+    /// closed folder in the tree or on a tab for a moment, opens it.
     fn drag_assist(&self, pane: HWND, point: POINT, highlight: (HWND, isize)) {
+        if pane == self.tab_bar.window {
+            self.drag_over_tabs(point);
+            return;
+        }
         // The Home page scrolls its lists.
         let pane = if pane == self.list && self.at_home() {
             self.page
@@ -12479,6 +12551,21 @@ impl App {
                 }
             }
             WM_NEW_ITEM => self.show_new_item(),
+            WM_TAB_SENT => self.show_sent_tabs(),
+            WM_COPYDATA => {
+                let data = unsafe { &*(lparam as *const COPYDATASTRUCT) };
+                return Some(self.take_tab(data).into());
+            }
+            // All but the strip, which is painted whole.
+            WM_ERASEBKGND => {
+                let mut rc: RECT = unsafe { std::mem::zeroed() };
+                unsafe {
+                    GetClientRect(hwnd, &mut rc);
+                    rc.top = self.strip_height();
+                    FillRect(wparam as HDC, &rc, GetSysColorBrush(COLOR_WINDOW));
+                }
+                return Some(1);
+            }
             WM_CLASSIC_MADE => {
                 let path = unsafe { Box::from_raw(lparam as *mut PathBuf) };
                 *self.new_item.borrow_mut() = Some((*path, true));
@@ -12821,6 +12908,7 @@ impl App {
                 }
                 RevokeDragDrop(self.tree);
                 RevokeDragDrop(self.list);
+                RevokeDragDrop(self.tab_bar.window);
                 PostQuitMessage(0)
             },
             _ => return None,
@@ -13097,7 +13185,20 @@ unsafe extern "system" fn hold_highlight_proc(
     }
 }
 
+/// Has the strip with the tabs do something, once there is one. False if there is none.
+pub fn with_tab_bar(act: &mut dyn FnMut(&TabBar) -> bool) -> bool {
+    APP.with(|cell| cell.get().is_some_and(|app| act(&app.tab_bar)))
+}
+
+/// What the user did on that strip.
+pub fn on_tab_event(event: tab_bar::Event) {
+    APP.with(|cell| cell.get().map(|app| app.tab_event(event)));
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(result) = unsafe { frame_message(hwnd, msg, wparam, lparam) } {
+        return result;
+    }
     let handled = APP.with(|app| {
         app.get()
             .and_then(|app| app.handle(hwnd, msg, wparam, lparam))
@@ -13630,7 +13731,7 @@ fn on_new_item(path: PathBuf, edit: bool) {
     });
 }
 
-/// OLE's calls about drags over the tree and list, passed to the app.
+/// OLE's calls about drags over the tree, the list and the tabs, passed to the app.
 fn on_drop_event(pane: HWND, event: DropEvent) -> DROPEFFECT {
     APP.with(|cell| {
         cell.get()
@@ -14522,12 +14623,16 @@ pub fn run() {
         OleInitialize(null());
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TREEVIEW_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_DATE_CLASSES,
+            dwICC: ICC_TREEVIEW_CLASSES
+                | ICC_LISTVIEW_CLASSES
+                | ICC_BAR_CLASSES
+                | ICC_DATE_CLASSES
+                | ICC_TAB_CLASSES,
         };
         InitCommonControlsEx(&icc);
 
         let instance = GetModuleHandleW(null());
-        let class_name = w!("RsFileExplorerWindow");
+        let class_name = wide(WINDOW_CLASS);
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -14540,14 +14645,14 @@ pub fn run() {
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: GetSysColorBrush(COLOR_WINDOW),
             lpszMenuName: null(),
-            lpszClassName: class_name,
+            lpszClassName: class_name.as_ptr(),
             hIconSm: load_app_icon(instance, SM_CXSMICON),
         };
         RegisterClassExW(&class);
 
         let main = CreateWindowExW(
             0,
-            class_name,
+            class_name.as_ptr(),
             w!("RS File Explorer"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
@@ -14563,6 +14668,17 @@ pub fn run() {
         let options = Options::load();
         // What takes longest, so it goes on while the rest of the window is made.
         quick::start_reading(main, WM_QUICK_READ, options.privacy);
+
+        // For a tab that was dragged out of another window: under the mouse, which was on the tab.
+        let dropped = std::env::args_os().nth(2);
+        let dropped = dropped.and_then(|arg| tabs::read_place_arg(&arg.to_string_lossy()));
+        if let Some((x, y)) = dropped {
+            let how = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            SetWindowPos(main, null_mut(), x, y, 0, 0, how);
+            let scale = GetDpiForWindow(main) as f32 / 96.0;
+            let (x, y) = (x - (60.0 * scale) as i32, y - (20.0 * scale) as i32);
+            SetWindowPos(main, null_mut(), x, y, 0, 0, how);
+        }
 
         // Sized for the monitor Windows put it on, but no larger than fits there.
         let scale = GetDpiForWindow(main) as f32 / 96.0;
@@ -14582,6 +14698,9 @@ pub fn run() {
 
         let fonts = Fonts::new(scale);
         let (font, icon_font) = (fonts.text, fonts.icon);
+        extend_frame(main, scale);
+        let tab_style = TCS_FIXEDWIDTH | TCS_FOCUSNEVER;
+        let tab_control = create_child(main, WC_TABCONTROLW, tab_style, 0, ID_TABS, font);
         // The status bar sizes itself along the bottom of the window.
         let status = create_child(main, STATUSCLASSNAMEW, SBARS_SIZEGRIP, 0, 0, font);
         // Every button is on a flat toolbar, like Explorer's, and shows a glyph.
@@ -14735,6 +14854,11 @@ pub fn run() {
 
         let app = App {
             main,
+            tab_bar: TabBar::new(tab_control, App::tab_bar_style(fonts, scale)),
+            tabs: RefCell::new(vec![Tab::first()]),
+            active_tab: Cell::new(0),
+            switching: Cell::new(false),
+            sent_tabs: RefCell::new(Vec::new()),
             address,
             search_box,
             search: RefCell::new(None),
@@ -14911,6 +15035,7 @@ pub fn run() {
             );
             dnd::register(app.tree, on_drop_event);
             dnd::register(app.list, on_drop_event);
+            dnd::register(app.tab_bar.window, on_drop_event);
             AddClipboardFormatListener(main);
             app.update_headings();
             if app.view.get() != View::Details {
@@ -15006,6 +15131,7 @@ pub fn run() {
             // forward buttons, wherever the focus or mouse is in the window.
             // Escape in the tree or list cancels a cut, as in Explorer.
             // In the address bar, Enter goes to the path typed and Escape puts it back.
+            // Ctrl+T, Ctrl+W, Ctrl+Tab and Ctrl+1 to 9 are for tabs (see `App::tab_key`).
             // Ctrl+L, Alt+D and F4 start typing a path, as in Explorer, and Ctrl+F, Ctrl+E and F3
             // a search.
             if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
@@ -15016,6 +15142,9 @@ pub fn run() {
                     let in_address = GetFocus() == app.address;
                     let in_search = GetFocus() == app.search_box;
                     match (msg.message, key) {
+                        (WM_KEYDOWN, VK_ESCAPE) if app.tab_bar.cancel_drag() => {}
+                        (WM_KEYDOWN, _)
+                            if ctrl && app.tab_key(key, GetKeyState(VK_SHIFT as i32) < 0) => {}
                         (WM_KEYDOWN, VK_RETURN) if in_address => app.address_enter(),
                         (WM_KEYDOWN, VK_ESCAPE) if in_address => app.cancel_address_edit(),
                         (WM_KEYDOWN, VK_RETURN) if in_search => app.search_enter(),
@@ -15101,6 +15230,17 @@ pub fn run() {
                     (over == app.list).then(|| app.zoom(turn))
                 });
                 if zoomed.is_some() {
+                    continue;
+                }
+            }
+            // The middle mouse button, wherever it does something.
+            if msg.message == WM_MBUTTONUP {
+                let at = POINT {
+                    x: msg.lParam as i16 as i32,
+                    y: (msg.lParam >> 16) as i16 as i32,
+                };
+                let opened = |app: &App| app.middle_click(msg.hwnd, at);
+                if APP.with(|cell| cell.get().is_some_and(opened)) {
                     continue;
                 }
             }
