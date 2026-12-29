@@ -11,6 +11,20 @@ Check 'Windows has its three buttons beside it' {
 Check 'the rest of the strip is the title bar' {
     [Native]::HitTest($main, $window.Left + 600, $window.Top + 20) -eq 2 # HTCAPTION
 }
+
+foreach ($max in $false, $true) { foreach ($off in 120, 75) { foreach ($slow in 0, 60, 300) {
+    if ($max) { [Native]::ShowWindow($main, 3) | Out-Null } else { [Native]::ShowWindow($main, 9) | Out-Null }
+    Start-Sleep -Milliseconds 700
+    $a = [Native]::Window($main); $px = $a.Left + $a.Width - $off - $(if ($max) {8} else {0}); $py = $a.Top + 20
+    [Native]::SetCursorPos($px, $py) | Out-Null; Start-Sleep -Milliseconds 300
+    $hit = [Native]::HitTest($main, $px, $py)
+    [Native]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds $slow
+    if ($slow -eq 300) { Save-Screen "diag-$max-$off" }
+    [Native]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 700
+    $b = [Native]::Window($main)
+    Write-Host "DIAG max=$max off=$off slow=$slow hit=$hit zoomed=$([Native]::IsMaximized($main)) before=$($a.Left),$($a.Top),$($a.Width) after=$($b.Left),$($b.Top),$($b.Width)"
+} } }
+[Native]::ShowWindow($main, 9) | Out-Null; Start-Sleep 1
 Save-Screen '31-one-tab'
 
 Send-Keys '^t'

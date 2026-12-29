@@ -14680,7 +14680,8 @@ pub fn run() {
             SetWindowPos(main, null_mut(), x, y, 0, 0, how);
         }
 
-        // Sized for the monitor Windows put it on, but no larger than fits there.
+        // Sized for the monitor Windows put it on, but no larger than fits there. One for a tab
+        // stays under the mouse instead, with its tabs in sight.
         let scale = GetDpiForWindow(main) as f32 / 96.0;
         let mut monitor: MONITORINFO = std::mem::zeroed();
         monitor.cbSize = size_of::<MONITORINFO>() as u32;
@@ -14692,8 +14693,12 @@ pub fn run() {
         GetWindowRect(main, &mut place);
         let work = monitor.rcWork;
         let (w, h) = (OPENING_SIZE.0 * scale, OPENING_SIZE.1 * scale);
-        let (x, w) = fs_model::fit_between(place.left, w as i32, work.left, work.right);
-        let (y, h) = fs_model::fit_between(place.top, h as i32, work.top, work.bottom);
+        let (mut x, w) = fs_model::fit_between(place.left, w as i32, work.left, work.right);
+        let (mut y, h) = fs_model::fit_between(place.top, h as i32, work.top, work.bottom);
+        if dropped.is_some() {
+            let lowest = work.bottom - (tab_bar::HEIGHT * scale) as i32;
+            (x, y) = (place.left, place.top.min(lowest).max(work.top));
+        }
         SetWindowPos(main, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 
         let fonts = Fonts::new(scale);

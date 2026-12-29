@@ -32,6 +32,8 @@ It needs 64-bit Windows. The program isn't signed, so Windows may warn you the f
 
 - **Get around:** a Home page, Quick access, favourites, recent files, a folder tree and an address
   bar you can click or type in.
+- **Use tabs:** keep several folders open in one window, drag files from one tab to another, and
+  drag tabs into another order, out to a window of their own or into another window.
 - **Work with files:** copy, move, rename, delete, share, drag and drop, and make shortcuts and ZIP
   files, with undo and redo.
 - **Search:** Windows' own search, with filters for date, kind and size. It can look inside files
@@ -64,6 +66,8 @@ It needs 64-bit Windows. The program isn't signed, so Windows may warn you the f
 | Ctrl+F | Search |
 | Alt+Left, Alt+Right | Go back or forward |
 | Alt+Up | Go up a folder |
+| Ctrl+T, Ctrl+W | Open or close a tab |
+| Ctrl+Tab, Ctrl+1 to 9 | Go to another tab |
 | Ctrl+Shift+N | Make a new folder |
 | F2 | Rename |
 | Shift+F10 | Open the right-click menu |

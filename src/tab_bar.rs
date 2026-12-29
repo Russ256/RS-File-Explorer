@@ -316,7 +316,7 @@ impl TabBar {
         let size = self.px(CROSS) - self.px(4.0);
         let top = (tab.top + tab.bottom - size) / 2;
         let right = tab.right - self.px(5.0);
-        let only = index == self.active.get() && tab.right - tab.left >= self.px(CROSS) * 2;
+        let only = index == self.active.get() && tab.right - tab.left >= self.px(ICON + CROSS);
         (fits || only).then_some(RECT {
             left: right - size,
             top,
@@ -591,6 +591,8 @@ impl TabBar {
                 on_tab_event(Event::MoveWindow);
                 return;
             }
+            // Until it is let go only this one stands out, not those that it is dragged past.
+            self.hover_at(None);
         }
         let size = self.size();
         let row = self.row();
