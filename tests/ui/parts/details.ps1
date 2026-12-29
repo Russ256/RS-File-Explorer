@@ -17,6 +17,22 @@ function Get-DetailsColor {
     $canvas.Dispose()
     $dot.Dispose()
 }
+# Everything that can be seen in the pane, to compare.
+function Get-DetailsLook {
+    $pane = [Native]::DetailsPane($app.MainWindowHandle)
+    $picture = New-Object System.Drawing.Bitmap $pane.Width, $pane.Height
+    $canvas = [System.Drawing.Graphics]::FromImage($picture)
+    $canvas.CopyFromScreen($pane.Left, $pane.Top, 0, 0, $picture.Size)
+    $stream = New-Object System.IO.MemoryStream
+    $picture.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+    [Convert]::ToBase64String($stream.ToArray())
+    $canvas.Dispose()
+    $picture.Dispose()
+}
+function Write-Memory($when) {
+    $app.Refresh()
+    Write-Host "      memory ${when}: $([int] ($app.PrivateMemorySize64 / 1KB)) KB"
+}
 function Test-OrangeRed($color) { $color.R -gt 200 -and $color.G -lt 120 -and $color.B -lt 60 }
 
 New-Item -ItemType Directory "$folder\Panes\Inside" | Out-Null
@@ -42,6 +58,7 @@ Check 'with nothing selected it has the folder' {
 }
 Wait-Quiet 300
 Save-Screen '31-details-of-folder-shown'
+Write-Memory 'before a file is read'
 
 Click-Item 'photo.png'
 Check 'a photo has its details' {
@@ -53,6 +70,13 @@ Check 'with what only photos have' { (Get-Details) -contains 'Dimensions: 300 x 
 Write-Host "      $((Get-Details) -join ', ')"
 Check 'and the photo' { Test-OrangeRed (Get-DetailsColor) }
 Save-Screen '31-details-of-photo'
+Write-Memory 'after a photo is read'
+Wait-Quiet 500
+$look = Get-DetailsLook
+Send-Keys '{F5}'
+Wait-Quiet 1000
+Save-Screen '31-details-refreshed'
+Check 'F5 leaves all of that in the pane' { (Get-DetailsLook) -eq $look }
 # Reading it mustn't keep it from being changed.
 Move-Item "$folder\Panes\photo.png" "$folder\Panes\renamed.png"
 Check 'another program can rename the file that is shown' { (Find-Item 'renamed.png') -and -not (Find-Item 'photo.png') }
@@ -65,6 +89,7 @@ Check 'a text file has its details' {
 Check 'and can be shared' { [Native]::DetailsButton($app.MainWindowHandle, 'Share') }
 Wait-Quiet 300
 Save-Screen '31-details-of-text'
+Write-Memory 'after a text file is read'
 Set-Content "$folder\Panes\words.txt" 'some more words'
 Check 'they follow a change on the disk' { (Get-Details) -contains 'Size: 17 bytes' }
 Click-Part ([Native]::DetailsButton($app.MainWindowHandle, 'Properties'))
