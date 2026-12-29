@@ -603,6 +603,8 @@ struct Fonts {
     underlined: HFONT,
     /// For the headings on the Home page.
     heading: HFONT,
+    /// For the name at the top of the details pane: a third larger, as in Explorer.
+    title: HFONT,
     /// Height of one line of text in it.
     text_h: i32,
     /// The icon font, at the sizes of the toolbars' icons, the arrows on the Sort and View
@@ -636,6 +638,8 @@ impl Fonts {
             metrics.lfMessageFont.lfUnderline = 0;
             metrics.lfMessageFont.lfWeight = FW_SEMIBOLD as i32;
             let heading = CreateFontIndirectW(&metrics.lfMessageFont);
+            metrics.lfMessageFont.lfHeight = metrics.lfMessageFont.lfHeight * 4 / 3;
+            let title = CreateFontIndirectW(&metrics.lfMessageFont);
             let dc = GetDC(null_mut());
             let old = SelectObject(dc, text);
             let mut tm: TEXTMETRICW = std::mem::zeroed();
@@ -646,6 +650,7 @@ impl Fonts {
                 text,
                 underlined,
                 heading,
+                title,
                 text_h: tm.tmHeight,
                 icon: create_icon_font(DROP_ICON * scale, FW_NORMAL, CLEARTYPE_QUALITY),
                 arrow: create_icon_font(DROP_ARROW * scale, FW_NORMAL, CLEARTYPE_QUALITY),
@@ -664,6 +669,7 @@ impl Fonts {
             self.text,
             self.underlined,
             self.heading,
+            self.title,
             self.icon,
             self.arrow,
             self.pin,
@@ -1361,6 +1367,7 @@ impl App {
             scale: self.scale.get(),
             text: fonts.text,
             heading: fonts.heading,
+            title: fonts.title,
             icon: fonts.icon,
         }
     }
@@ -14640,6 +14647,7 @@ pub fn run() {
             scale,
             text: font,
             heading: fonts.heading,
+            title: fonts.title,
             icon: icon_font,
         };
 

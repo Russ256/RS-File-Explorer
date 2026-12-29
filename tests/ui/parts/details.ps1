@@ -17,6 +17,21 @@ function Get-DetailsColor([int] $right = 0, [int] $down = 0) {
     $canvas.Dispose()
     $dot.Dispose()
 }
+# How many rows of pixels the name's letters take up. The name must have an icon before it.
+function Get-TitleHeight {
+    $pane = [Native]::DetailsPane($app.MainWindowHandle)
+    $picture = New-Object System.Drawing.Bitmap 60, 32
+    $canvas = [System.Drawing.Graphics]::FromImage($picture)
+    $canvas.CopyFromScreen($pane.Left + 56, $pane.Top + 242, 0, 0, $picture.Size)
+    $rows = @(0..31 | Where-Object {
+        $y = $_
+        0..59 | Where-Object { $picture.GetPixel($_, $y).GetBrightness() -lt 0.5 } | Select-Object -First 1 |
+            ForEach-Object { $true }
+    })
+    $canvas.Dispose()
+    $picture.Dispose()
+    $rows.Count
+}
 function Test-Band($color) { $color.R -eq 249 -and $color.G -eq 249 -and $color.B -eq 249 }
 # All that can be seen of the pane or of one of the buttons, to compare.
 function Get-Look($part) {
@@ -95,6 +110,8 @@ Check 'a text file has its details' {
     $lines = @(Get-Details)
     $lines[0] -eq 'words.txt' -and $lines -contains 'Size: 12 bytes' -and -not ($lines -like 'Dimensions*')
 }
+# 12 in Explorer. In the size of the rest of the text it is 9.
+Check "the name is as large as Explorer's" { (Get-TitleHeight) -in 11..13 }
 Check 'and can be shared' { [Native]::DetailsButton($app.MainWindowHandle, 'Share') }
 Wait-Quiet 300
 Save-Screen '31-details-of-text'

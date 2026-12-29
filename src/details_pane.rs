@@ -107,6 +107,7 @@ pub struct Style {
     pub scale: f32,
     pub text: HFONT,
     pub heading: HFONT,
+    pub title: HFONT,
     pub icon: HFONT,
 }
 
@@ -406,10 +407,10 @@ impl DetailsPane {
                 win::draw_system_icon(dc, icon, &square, false);
             }
         }
-        let line = text(style.heading, black, " ", 0, y, 1);
+        let line = text(style.title, black, " ", 0, y, 1);
         let above = ((row - line) / 2).max(0);
         let name = text(
-            style.heading,
+            style.title,
             black,
             &content.name,
             name_left,
