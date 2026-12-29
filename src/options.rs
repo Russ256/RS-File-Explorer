@@ -127,6 +127,7 @@ const START_AT_HOME: PCWSTR = w!("StartAtHome");
 const SHOW_RECENT: PCWSTR = w!("ShowRecent");
 const SHOW_FREQUENT: PCWSTR = w!("ShowFrequent");
 const NAVIGATION_PANE: PCWSTR = w!("NavigationPane");
+const DETAILS_PANE: PCWSTR = w!("DetailsPane");
 const COLUMNS: PCWSTR = w!("ColumnOrder");
 const WIDTHS: PCWSTR = w!("ColumnWidths");
 const VIEW: PCWSTR = w!("View");
@@ -140,6 +141,9 @@ const SPLITTER: PCWSTR = w!("SplitterPosition");
 
 /// How wide the navigation pane is until the user drags the splitter, at 100% scaling.
 const DEFAULT_SPLITTER: u32 = 300;
+/// The same for the details pane.
+const DETAILS_WIDTH: PCWSTR = w!("DetailsPaneWidth");
+const DEFAULT_DETAILS_WIDTH: u32 = 280;
 
 /// The settings every window of the app shares.
 #[derive(Clone, Copy, PartialEq)]
@@ -174,6 +178,9 @@ pub struct Options {
     /// Show the pane on the left, with the Quick access links and the tree. On unless turned
     /// off, which is done from the View menu.
     pub navigation_pane: bool,
+    /// Show the pane on the right, with the details of what is selected. Off unless turned on, as
+    /// in Explorer, whose own choice is separate.
+    pub details_pane: bool,
     /// Show each folder as it was shown last (see `folder_views.rs`), and not all of them in the
     /// same way. On unless turned off.
     pub folder_views: bool,
@@ -217,6 +224,7 @@ impl Options {
                 frequent: number(SHOW_FREQUENT).is_none_or(|value| value != 0),
             },
             navigation_pane: number(NAVIGATION_PANE).is_none_or(|value| value != 0),
+            details_pane: number(DETAILS_PANE).is_some_and(|value| value != 0),
             folder_views: number(FOLDER_VIEWS).is_none_or(|value| value != 0),
             columns: number(COLUMNS).map_or(Columns::default(), Columns::from_bits),
             widths: read(WIDTHS, RRF_RT_REG_BINARY).map_or(Widths::default(), Widths::from_bytes),
@@ -241,6 +249,7 @@ impl Options {
         let show_recent = u32::from(self.privacy.recent).to_le_bytes();
         let show_frequent = u32::from(self.privacy.frequent).to_le_bytes();
         let navigation_pane = u32::from(self.navigation_pane).to_le_bytes();
+        let details_pane = u32::from(self.details_pane).to_le_bytes();
         let folder_views = u32::from(self.folder_views).to_le_bytes();
         // The settings first, so that a window that sees `SHARE` off finds them.
         let saved = (self.share || self.explorer.save_own())
@@ -255,6 +264,7 @@ impl Options {
             && write(SHOW_RECENT, REG_DWORD, &show_recent)
             && write(SHOW_FREQUENT, REG_DWORD, &show_frequent)
             && write(NAVIGATION_PANE, REG_DWORD, &navigation_pane)
+            && write(DETAILS_PANE, REG_DWORD, &details_pane)
             && write(FOLDER_VIEWS, REG_DWORD, &folder_views)
             && write(COLUMNS, REG_QWORD, &self.columns.bits().to_le_bytes())
             // An older version of the app can't read more than it had columns.
@@ -661,6 +671,18 @@ pub fn save_splitter(pixels: i32, scale: f32) {
     // Not worth a message if it can't be saved: it still applies to this window.
     let position = (pixels as f32 / scale).round() as u32;
     write(SPLITTER, REG_DWORD, &position.to_le_bytes());
+}
+
+/// How wide the details pane is, in the same way.
+pub fn load_details_width(scale: f32) -> i32 {
+    let width = read(DETAILS_WIDTH, RRF_RT_REG_DWORD);
+    let width = width.map_or(DEFAULT_DETAILS_WIDTH, u32::from_le_bytes);
+    (width as f32 * scale).round() as i32
+}
+
+pub fn save_details_width(pixels: i32, scale: f32) {
+    let width = (pixels as f32 / scale).round() as u32;
+    write(DETAILS_WIDTH, REG_DWORD, &width.to_le_bytes());
 }
 
 /// Reads a value of up to `N` bytes from the app's registry key, if it is there. The rest

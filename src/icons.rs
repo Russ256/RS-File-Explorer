@@ -66,6 +66,14 @@ pub const NAVIGATION_PANE: Icon = Icon {
     accent_to: 7.0,
 };
 
+/// The same with the pane on the right. The accent is only for what is on the left.
+pub const DETAILS_PANE: Icon = plain(&[
+    Frame(0.5, 2.5, 15.5, 13.5, 2.5),
+    Line(9.5, 2.5, 9.5, 13.5),
+    Line(11.5, 5.5, 13.5, 5.5),
+    Line(11.5, 8.5, 13.5, 8.5),
+]);
+
 pub const COMPACT: Icon = Icon {
     strokes: &[
         // An arrow down and one up, pointing at each other.

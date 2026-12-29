@@ -2348,6 +2348,94 @@ pub fn status_texts(total: usize, selected: usize, selected_size: Option<u64>) -
     (total, selected)
 }
 
+/// What the details pane says of an item: names and values. `folder` is the one being shown, and
+/// `date` puts a FILETIME into words.
+pub fn detail_rows(
+    entry: &Entry,
+    type_name: &str,
+    folder: &Path,
+    drive: Option<&Drive>,
+    date: &dyn Fn(u64) -> String,
+) -> Vec<(String, String)> {
+    let mut rows = vec![(Column::Type, type_name.to_owned())];
+    if !entry.is_dir {
+        rows.push((Column::Size, format_bytes(entry.size)));
+    }
+    if let Some(drive) = drive {
+        // A device has no size.
+        rows.truncate(1);
+        let known = [
+            Column::TotalSize,
+            Column::FreeSpace,
+            Column::FileSystem,
+            Column::Workgroup,
+            Column::NetworkLocation,
+            Column::DriveStatus,
+            Column::Comments,
+        ];
+        rows.extend(known.map(|column| (column, drive.cell(column))));
+    } else {
+        // That of a search result is in its name.
+        let place = match entry.folder() {
+            "" => folder.to_string_lossy().into_owned(),
+            place => place.to_owned(),
+        };
+        rows.push((Column::Folder, place));
+        rows.push((Column::Modified, date(entry.modified)));
+        if !entry.is_dir {
+            rows.push((Column::Created, date(entry.created)));
+        }
+    }
+    let label = |column: Column| match column {
+        Column::Folder => "File location",
+        _ => column.title(),
+    };
+    rows.into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(column, value)| (label(column).to_owned(), value))
+        .collect()
+}
+
+/// The heading of the details pane while nothing is selected: "Documents (6 items)".
+pub fn place_and_count(name: &str, count: usize) -> String {
+    format!("{name} ({})", status_texts(count, 0, None).0)
+}
+
+/// Whether the details pane shows a property that Windows has in its list for a file. Some are
+/// there anyway, by `detail_rows`, and some say nothing about most files.
+pub fn is_further_detail(property: &str) -> bool {
+    !matches!(
+        property.strip_prefix("System.").unwrap_or(property),
+        "ItemNameDisplay"
+            | "ItemTypeText"
+            | "ItemType"
+            | "ItemFolderPathDisplay"
+            | "ItemFolderNameDisplay"
+            | "ItemPathDisplay"
+            | "Size"
+            | "DateModified"
+            | "DateCreated"
+            | "FileAttributes"
+            | "ComputerName"
+            | "SharedWith"
+            | "OfflineAvailability"
+            | "OfflineStatus"
+    )
+}
+
+/// A text without the marks that Windows puts in dates and sizes for languages that are written from
+/// right to left. They can't be seen.
+pub fn without_direction_marks(text: &str) -> String {
+    let is_mark = |c| matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}');
+    text.replace(is_mark, "").trim().to_owned()
+}
+
+/// How wide the pane on the right can be, if the user made it `wanted` wide: at least `least`, and
+/// leaving `others` of the room for the other panes if it can.
+pub fn details_width(wanted: i32, least: i32, room: i32, others: i32) -> i32 {
+    wanted.min(room - others).max(least)
+}
+
 /// Formats a size the way Explorer does: whole KB, rounded up, with thousands separators.
 pub fn format_size(bytes: u64) -> String {
     let digits = bytes.div_ceil(1024).to_string();
@@ -3715,6 +3803,87 @@ mod tests {
         assert_eq!(wheel_step(0, 24, 500), 0);
         assert_eq!(wheel_step(100, 24, 500), 476);
         assert_eq!(wheel_step(u32::MAX, 24, 500), 476);
+    }
+
+    #[test]
+    fn details_of_files_folders_and_drives() {
+        let folder = Path::new(r"C:\Users");
+        let date = |ticks: u64| match ticks {
+            0 => String::new(),
+            ticks => format!("day {ticks}"),
+        };
+        let rows = |entry: &Entry, folder: &Path, drive: Option<&Drive>| {
+            detail_rows(entry, "Kind", folder, drive, &date)
+                .into_iter()
+                .map(|(label, value)| format!("{label}: {value}"))
+                .collect::<Vec<_>>()
+        };
+        let mut entry = Entry {
+            name: "a.txt".into(),
+            size: 2048,
+            modified: 3,
+            created: 2,
+            ..Entry::default()
+        };
+        let all = [
+            "Type: Kind",
+            "Size: 2.00 KB",
+            r"File location: C:\Users",
+            "Date modified: day 3",
+            "Date created: day 2",
+        ];
+        assert_eq!(rows(&entry, folder, None), all);
+        // What isn't known is left out.
+        entry.created = 0;
+        assert_eq!(rows(&entry, folder, None), all[..4]);
+        // A search result says itself where it is.
+        entry.name = r"C:\Users\Me\a.txt".into();
+        assert_eq!(rows(&entry, folder, None)[2], r"File location: C:\Users\Me");
+        entry.is_dir = true;
+        entry.name = "Me".into();
+        assert_eq!(rows(&entry, folder, None), [all[0], all[2], all[3]]);
+
+        let drive = Drive {
+            space: Some(Space {
+                total: 4 << 30,
+                free: 1 << 30,
+            }),
+            file_system: "NTFS".into(),
+            ..Drive::default()
+        };
+        entry.name = r"C:\".into();
+        assert_eq!(
+            rows(&entry, Path::new(""), Some(&drive)),
+            [
+                "Type: Kind",
+                "Total Size: 4.00 GB",
+                "Free Space: 1.00 GB",
+                "File System: NTFS"
+            ]
+        );
+    }
+
+    #[test]
+    fn details_from_windows_are_not_repeated() {
+        assert!(is_further_detail("System.Image.Dimensions"));
+        assert!(is_further_detail("System.Media.Duration"));
+        assert!(!is_further_detail("System.Size"));
+        assert!(!is_further_detail("System.DateModified"));
+        assert_eq!(
+            without_direction_marks("\u{202A}300 x 200\u{202C}"),
+            "300 x 200"
+        );
+        assert_eq!(place_and_count("Music", 1), "Music (1 item)");
+        assert_eq!(place_and_count("Music", 6), "Music (6 items)");
+    }
+
+    #[test]
+    fn the_details_pane_leaves_room_for_the_others() {
+        assert_eq!(details_width(300, 230, 1000, 450), 300);
+        assert_eq!(details_width(900, 230, 1000, 450), 550);
+        assert_eq!(details_width(100, 230, 1000, 450), 230);
+        // There isn't enough for all.
+        assert_eq!(details_width(300, 230, 500, 450), 230);
     }
 
     #[test]

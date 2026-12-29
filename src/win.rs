@@ -2,7 +2,8 @@
 //!
 //! Layout: an address bar across the top and a toolbar of file commands under it, then the
 //! drives/folders tree on the left and the folder contents on the right, with a draggable
-//! splitter between them.
+//! splitter between them. A pane with the details of what is selected can be to the right of
+//! those, with a splitter of its own.
 //!
 //! Memory is kept low by:
 //! - using the system's own TreeView and ListView controls and the shared system image list
@@ -54,6 +55,7 @@ use crate::classic_menu::{self, DriveCommand, Errand, Prepared, Ready};
 use crate::cloud::{self, Cloud, Keep, Statuses, WM_CLOUD_STATUS};
 use crate::com::{from_wide, from_wide_ptr, id_list_of, wide, wide_path};
 use crate::details;
+use crate::details_pane::{self, DetailsPane};
 use crate::dnd::{self, DropEvent};
 use crate::drives::{self, WM_DRIVE_READ};
 use crate::extensions::Extensions;
@@ -103,6 +105,9 @@ const ID_TILES: usize = 4;
 /// The bar above Network, and the cross that closes it.
 const ID_NOTICE: usize = 5;
 const ID_NOTICE_CLOSE: usize = 6;
+/// The buttons in the details pane.
+const ID_DETAILS_SHARE: usize = 7;
+const ID_DETAILS_PROPERTIES: usize = 8;
 /// Checks the folder again after a drag out of the window (see `dragged_out`).
 const TIMER_AFTER_DRAG: usize = 1;
 /// Updates the panes shortly after something changed the folder being shown (see
@@ -177,6 +182,11 @@ const LIST_ROW: f32 = 28.0;
 const LIST_ROW_COMPACT: f32 = 21.0;
 /// Width of the draggable gap between the two panes, at 100% scaling.
 const SPLITTER_WIDTH: f32 = 7.0;
+/// The least that the splitters leave of the navigation pane, the list and the details pane, which
+/// has room for its pictures then.
+const LEAST_NAVIGATION: f32 = 120.0;
+const LEAST_LIST: f32 = 150.0;
+const LEAST_DETAILS: f32 = 240.0;
 /// The spacing of the address bar: before and after its icon, on both sides of
 /// each folder's name, the width of an arrow's button, and the size of the arrow in it, which is
 /// Explorer's. The icon is as far from its arrow as the names are from theirs.
@@ -219,6 +229,8 @@ const CMD_NEW_SEPARATOR: i32 = 122;
 const CMD_CLOSE_SEARCH: i32 = 123;
 const CMD_SEARCH_OPTIONS: i32 = 124;
 const CMD_SEARCH_SEPARATOR: i32 = 125;
+/// Shows or hides the details pane. This is on a toolbar of its own, at the right.
+const CMD_DETAILS: i32 = 126;
 /// Height of the bar holding the buttons and address box, and width of one button, at 100%.
 const BAR_HEIGHT: f32 = 30.0;
 const BUTTON_WIDTH: f32 = 34.0;
@@ -413,6 +425,13 @@ struct Search {
     /// Results that have since been deleted or moved. They are shown again if they come back,
     /// as Undo can bring them.
     gone: Vec<Entry>,
+}
+
+/// The bars that can be dragged, by the pane that they size.
+#[derive(Clone, Copy, PartialEq)]
+enum Splitter {
+    Navigation,
+    Details,
 }
 
 /// Something Ctrl+Z can undo, and Ctrl+Y do again.
@@ -782,7 +801,13 @@ struct App {
     scale: Cell<f32>,
     /// Where the user put the splitter. `split` is where it is.
     split_x: Cell<i32>,
-    dragging: Cell<bool>,
+    /// How wide the user made the details pane. `details_width` is how wide it is.
+    details_w: Cell<i32>,
+    details: DetailsPane,
+    /// The name of the place being shown, as the title bar has it.
+    place_name: RefCell<String>,
+    /// The one being dragged.
+    dragging: Cell<Option<Splitter>>,
     folder_icon: i32,
     folder_open_icon: i32,
     /// The image list of the list and the tree: system icons at the
@@ -846,6 +871,8 @@ struct App {
     options_message: u32,
     /// The Cut/Copy/Paste/Rename/Delete, Sort, View and See more buttons, under the address bar.
     command_bar: HWND,
+    /// The Details button, at the right of the same row.
+    details_bar: HWND,
     /// The status bar along the bottom: item count and selection.
     status: HWND,
     status_pending: Cell<bool>,
@@ -1040,6 +1067,13 @@ unsafe fn write_filetime(dst: *mut u16, cap: i32, ticks: u64) {
     }
 }
 
+/// The same, as a text. Empty if it isn't known.
+fn date_text(ticks: u64) -> String {
+    let mut text = [0u16; 80];
+    unsafe { write_filetime(text.as_mut_ptr(), text.len() as i32, ticks) };
+    fs_model::without_direction_marks(&from_wide(&text))
+}
+
 // ---- Tree items ----
 
 /// Text and lParam of a tree item. Drives keep their letter in lParam; folders keep whether
@@ -1209,6 +1243,7 @@ impl App {
         send(self.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, icons);
         self.size_tiles();
         let old = self.row_icons.replace(icons);
+        self.details.set_style(self.details_style());
         if old != 0 {
             unsafe { ImageList_Destroy(old) };
         }
@@ -1257,6 +1292,8 @@ impl App {
         let old_scale = self.scale.replace(scale);
         let split = self.split_x.get() as f32 * scale / old_scale;
         self.split_x.set(split.round() as i32);
+        let details = self.details_w.get() as f32 * scale / old_scale;
+        self.details_w.set(details.round() as i32);
         let scrolled = self.home_scroll.get() as f32 * scale / old_scale;
         self.home_scroll.set(scrolled.round() as i32);
         // They are made at the size they are shown at.
@@ -1275,12 +1312,13 @@ impl App {
             send(control, WM_SETFONT, fonts.text as usize, 1);
         }
         self.set_up_toolbars();
-        old_fonts.delete();
 
+        // The details pane gets its fonts here too.
         self.keep_place(|| {
             self.size_rows();
             self.show_view();
         });
+        old_fonts.delete();
         unsafe {
             SetWindowPos(
                 self.main,
@@ -1307,11 +1345,25 @@ impl App {
         for (toolbar, width) in [
             (self.toolbar, BUTTON_WIDTH),
             (self.command_bar, COMMAND_WIDTH),
+            (self.details_bar, COMMAND_WIDTH),
         ] {
             send(toolbar, WM_SETFONT, fonts.icon as usize, 1);
             size_buttons(toolbar, width, scale);
         }
         size_drop_buttons(self.command_bar, fonts.text, scale);
+        // Its width depends on theirs.
+        self.fit_command_bar();
+    }
+
+    fn details_style(&self) -> details_pane::Style {
+        let fonts = self.fonts.get();
+        details_pane::Style {
+            scale: self.scale.get(),
+            text: fonts.text,
+            heading: fonts.heading,
+            icon: fonts.icon,
+            icons: self.row_icons.get(),
+        }
     }
 
     // ---- Layout and splitter ----
@@ -1376,7 +1428,9 @@ impl App {
             // The pins move with the right-hand edge.
             self.rows_changed();
             let list_x = if navigation { split + gap } else { 0 };
-            let list_w = (w - list_x).max(0);
+            let details = self.options.get().details_pane;
+            let details_w = self.details_width();
+            let list_w = (w - list_x - if details { gap + details_w } else { 0 }).max(0);
             if self.view.get() == View::Content {
                 // Narrowed first, or the list would add a scroll bar for the part of its
                 // rows that no longer fits. They are made to fit once it has its new size.
@@ -1388,6 +1442,11 @@ impl App {
             self.place_notice(w);
             let height = (bottom - top).max(0);
             MoveWindow(self.page, list_x, top, list_w, height, 1);
+            let pane = self.details.window;
+            if details {
+                MoveWindow(pane, w - details_w, top, details_w, height, 1);
+            }
+            ShowWindow(pane, if details { SW_SHOWNA } else { SW_HIDE });
             self.size_tiles();
             self.fill_page();
             // Two parts, as in Explorer: the item count, then the selection.
@@ -1476,6 +1535,25 @@ impl App {
                 1,
             )
         };
+        self.place_details_button();
+    }
+
+    /// Puts the Details button at the right-hand end of the row, without its word if there isn't
+    /// room for that.
+    fn place_details_button(&self) {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.main, &mut rc) };
+        let end = rc.right - self.px(6.0);
+        let start = self.px(6.0) + self.command_rect(CMD_MORE).right;
+        let full = word_button_width(DETAILS_TEXT, self.fonts.get().text, self.scale.get());
+        let width = if start + full <= end {
+            full
+        } else {
+            self.px(COMMAND_WIDTH)
+        };
+        set_button_width(self.details_bar, CMD_DETAILS, width);
+        let (left, top) = ((end - width).max(start), self.address_bottom());
+        unsafe { MoveWindow(self.details_bar, left, top, width, self.px(BAR_HEIGHT), 1) };
     }
 
     /// Where the two panes end, above the status bar.
@@ -1530,21 +1608,68 @@ impl App {
     fn split(&self) -> i32 {
         let mut rc: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(self.main, &mut rc) };
-        let least = self.px(120.0);
-        let most = (rc.right - self.px(150.0)).max(least);
+        let least = self.px(LEAST_NAVIGATION);
+        let details = if self.options.get().details_pane {
+            self.px(SPLITTER_WIDTH) + self.px(LEAST_DETAILS)
+        } else {
+            0
+        };
+        let most = (rc.right - details - self.px(LEAST_LIST)).max(least);
         self.split_x.get().clamp(least, most)
     }
 
-    /// Whether a point is on the splitter (which only runs beside the panes).
-    fn over_splitter(&self, x: i32, y: i32) -> bool {
-        if !self.options.get().navigation_pane || y < self.panes_top() {
-            return false;
-        }
-        let split = self.split();
-        x >= split && x < split + self.px(SPLITTER_WIDTH)
+    /// How wide the details pane is while it is shown, in the same way.
+    fn details_width(&self) -> i32 {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.main, &mut rc) };
+        let gap = self.px(SPLITTER_WIDTH);
+        let navigation = if self.options.get().navigation_pane {
+            self.split() + gap
+        } else {
+            0
+        };
+        let others = navigation + self.px(LEAST_LIST) + gap;
+        let least = self.px(LEAST_DETAILS);
+        fs_model::details_width(self.details_w.get(), least, rc.right, others)
     }
 
-    /// Draws the splitter: a light grey bar with a darker line down the middle, so it stands
+    /// The splitters that are shown, and where each starts.
+    fn splitters(&self) -> impl Iterator<Item = (Splitter, i32)> {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.main, &mut rc) };
+        let options = self.options.get();
+        let details = rc.right - self.details_width() - self.px(SPLITTER_WIDTH);
+        [
+            (options.navigation_pane).then(|| (Splitter::Navigation, self.split())),
+            (options.details_pane).then_some((Splitter::Details, details)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The splitter that a point is on (they only run beside the panes).
+    fn splitter_at(&self, x: i32, y: i32) -> Option<Splitter> {
+        if y < self.panes_top() {
+            return None;
+        }
+        let width = self.px(SPLITTER_WIDTH);
+        self.splitters()
+            .find(|&(_, start)| x >= start && x < start + width)
+            .map(|(splitter, _)| splitter)
+    }
+
+    /// The mouse was moved to `x` with a splitter held.
+    fn drag_splitter(&self, splitter: Splitter, x: i32) {
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.main, &mut rc) };
+        match splitter {
+            Splitter::Navigation => self.split_x.set(x),
+            Splitter::Details => (self.details_w).set(rc.right - x - self.px(SPLITTER_WIDTH)),
+        }
+        self.layout();
+    }
+
+    /// Draws the splitters: a light grey bar with a darker line down the middle, so they stand
     /// out against the white panes.
     fn paint(&self, hwnd: HWND) {
         unsafe {
@@ -1553,23 +1678,23 @@ impl App {
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
             let top = self.panes_top();
-            let split = self.split();
-            let bar = RECT {
-                left: split,
-                top,
-                right: split + self.px(SPLITTER_WIDTH),
-                bottom: self.panes_bottom(),
-            };
-            FillRect(dc, &bar, GetSysColorBrush(COLOR_3DFACE));
-            let mid = (bar.left + bar.right) / 2;
             let line_w = self.px(1.0).max(1);
-            let line = RECT {
-                left: mid - line_w / 2,
-                top,
-                right: mid - line_w / 2 + line_w,
-                bottom: self.panes_bottom(),
-            };
-            FillRect(dc, &line, GetSysColorBrush(COLOR_3DSHADOW));
+            for (_, start) in self.splitters() {
+                let bar = RECT {
+                    left: start,
+                    top,
+                    right: start + self.px(SPLITTER_WIDTH),
+                    bottom: self.panes_bottom(),
+                };
+                FillRect(dc, &bar, GetSysColorBrush(COLOR_3DFACE));
+                let mid = (bar.left + bar.right) / 2 - line_w / 2;
+                let line = RECT {
+                    left: mid,
+                    right: mid + line_w,
+                    ..bar
+                };
+                FillRect(dc, &line, GetSysColorBrush(COLOR_3DSHADOW));
+            }
             // A thin line between the toolbar and the panes, as in Explorer.
             let edge = RECT {
                 left: 0,
@@ -3388,6 +3513,9 @@ impl App {
                 changed = true;
             }
         }
+        if changed {
+            self.request_status_update();
+        }
         if changed && self.showing_drives() {
             self.redraw_drives();
         }
@@ -3930,6 +4058,8 @@ impl App {
             COLOR_BTNTEXT
         };
         let mut rect = draw.rc;
+        // The Details button can be too narrow for its word.
+        let has_word = rect.right - rect.left > self.px(COMMAND_WIDTH);
         rect.left += self.px(DROP_PAD);
         let icon = (self.fonts.get().icon, glyph, self.px(DROP_ICON));
         let word = (
@@ -3938,8 +4068,12 @@ impl App {
             text_width(self.fonts.get().text, text),
         );
         let arrow = (self.fonts.get().arrow, w!("\u{E70D}"), self.px(DROP_ARROW));
-        let drops_down = draw.dwItemSpec as i32 != CMD_CLOSE_SEARCH;
-        let parts = [Some(icon), Some(word), drops_down.then_some(arrow)];
+        let drops_down = !matches!(draw.dwItemSpec as i32, CMD_CLOSE_SEARCH | CMD_DETAILS);
+        let parts = [
+            Some(icon),
+            has_word.then_some(word),
+            drops_down.then_some(arrow),
+        ];
         unsafe {
             let saved = SaveDC(draw.hdc);
             SetBkMode(draw.hdc, TRANSPARENT as i32);
@@ -4477,6 +4611,7 @@ impl App {
         // The views' own numbers are far below these.
         const NAVIGATION_PANE: usize = 100;
         const COMPACT: usize = 101;
+        const DETAILS_PANE: usize = 102;
         // Finishes a name being typed, as changing the view moves the items.
         if !self.at_home() || !self.files_closed() {
             unsafe { SetFocus(self.list) };
@@ -4497,15 +4632,27 @@ impl App {
                 &icons::NAVIGATION_PANE,
                 tick(options.navigation_pane),
             );
+            let details = MF_STRING | ticked(options.details_pane);
+            AppendMenuW(
+                show,
+                details,
+                DETAILS_PANE,
+                w!("&Details pane\tAlt+Shift+P"),
+            );
+            menu_icons.add(show, 1, &icons::DETAILS_PANE, tick(options.details_pane));
             AppendMenuW(show, MF_SEPARATOR, 0, null());
             let compact = MF_STRING | ticked(options.explorer.compact);
             AppendMenuW(show, compact, COMPACT, w!("&Compact view"));
-            menu_icons.add(show, 2, &icons::COMPACT, tick(options.explorer.compact));
+            menu_icons.add(show, 3, &icons::COMPACT, tick(options.explorer.compact));
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             // Show has no icon in Explorer either.
             AppendMenuW(menu, MF_POPUP, show as usize, w!("S&how"));
             self.drop_menu(CMD_VIEW, menu)
         };
+        if picked == DETAILS_PANE {
+            self.toggle_details_pane();
+            return;
+        }
         if matches!(picked, NAVIGATION_PANE | COMPACT) {
             // The other options are saved with it.
             self.save_column_widths();
@@ -4998,6 +5145,7 @@ impl App {
 
     /// Has the icons, pictures and statuses in the list looked up again.
     fn forget_pictures(&self) {
+        self.details.forget();
         self.file_icons.borrow_mut().clear();
         self.pictures.clear();
         self.statuses.leave();
@@ -7104,7 +7252,19 @@ impl App {
         }
         self.set_clicks();
         let (was, now) = (old.explorer, options.explorer);
-        self.pictures.set_icons_only(now.icons_only, options.share);
+        for pictures in [&self.pictures, &self.details.pictures] {
+            pictures.set_icons_only(now.icons_only, options.share);
+        }
+        if old.details_pane != options.details_pane {
+            self.show_details_state();
+            self.layout();
+            if !options.details_pane {
+                // Frees its pictures.
+                self.details.show(Default::default(), None);
+            }
+        }
+        // What the details pane says depends on some of the others too.
+        self.request_status_update();
         if was.compact != now.compact {
             self.close_filter();
             self.keep_place(|| {
@@ -7454,6 +7614,10 @@ impl App {
             }
             None => name.clone(),
         };
+        if self.place_name.replace(name.clone()) != name {
+            // The details pane says where we are if nothing is selected.
+            self.request_status_update();
+        }
         let title = format!("{title} - RS File Explorer");
         unsafe { SetWindowTextW(self.main, wide(&title).as_ptr()) };
         // The search box says what it would search, until something is typed.
@@ -7506,6 +7670,9 @@ impl App {
                 Some(_) => (1, None),
                 None => (count, size),
             };
+            drop(entries);
+            self.update_details(count, size);
+            let entries = self.entries.borrow();
             fs_model::status_texts(entries.len() + tiles, count, size)
         };
         // The status bar has no padding setting, so leading spaces keep the text off the
@@ -7529,6 +7696,195 @@ impl App {
                 1,
                 wide(&selected).as_ptr() as isize,
             );
+        }
+    }
+
+    // ---- Details pane ----
+
+    /// Has the Details button look pressed while the pane is shown.
+    fn show_details_state(&self) {
+        let shown = self.options.get().details_pane as isize;
+        send(
+            self.details_bar,
+            TB_CHECKBUTTON,
+            CMD_DETAILS as usize,
+            shown,
+        );
+    }
+
+    /// Shows or hides the details pane, here and in the app's other windows.
+    fn toggle_details_pane(&self) {
+        if self.items_in_use() {
+            // Finishes a name being typed, as the items move.
+            unsafe { SetFocus(self.list) };
+        }
+        // The other options are saved with it.
+        self.save_column_widths();
+        let mut options = self.options.get();
+        options.details_pane = !options.details_pane;
+        self.change_options(options);
+    }
+
+    /// Shows what is selected in the details pane, if that is shown: how many items, and how big
+    /// they are together if they are all files.
+    fn update_details(&self, selected: usize, size: Option<u64>) {
+        if !self.options.get().details_pane {
+            return;
+        }
+        let (content, file) = match selected {
+            0 => (self.place_details(), None),
+            1 => match self.selected_target() {
+                Some(target) => self.item_details(target),
+                None => return,
+            },
+            _ => {
+                let next = |index: isize| {
+                    let selected = LVNI_SELECTED as isize;
+                    send(self.list, LVM_GETNEXTITEM, index as usize, selected)
+                };
+                let indexes = std::iter::successors(Some(next(-1)), |&index| Some(next(index)));
+                let entries = self.entries.borrow();
+                let entries: Vec<Entry> = indexes
+                    .take_while(|&index| index >= 0)
+                    .filter_map(|index| entries.get(index as usize).cloned())
+                    .take(3)
+                    .collect();
+                let size = size.map(|size| ("Size".to_owned(), fs_model::format_bytes(size)));
+                let content = details_pane::Content {
+                    items: entries.into_iter().map(|e| self.shown_item(e)).collect(),
+                    name: format!("{selected} items selected"),
+                    rows: size.into_iter().collect(),
+                    hint: true,
+                    ..Default::default()
+                };
+                (content, None)
+            }
+        };
+        self.details.show(content, file);
+    }
+
+    /// An item of the list, for its picture in the details pane.
+    fn shown_item(&self, entry: Entry) -> details_pane::Shown {
+        let folder = self.current.borrow().clone();
+        details_pane::Shown {
+            icon: self.kinds.borrow()[entry.kind as usize].system_icon,
+            // Asking for a Linux distribution's would start it.
+            has_picture: !fs_model::holds_only_roots(&folder),
+            entry,
+            folder,
+        }
+    }
+
+    /// What the details pane has of the one item that is selected, and the file to read more of.
+    fn item_details(&self, target: Target) -> (details_pane::Content, Option<details_pane::File>) {
+        if let Target::Quick(index) = target {
+            let link = self.quick_links.borrow().get(index).cloned();
+            return (link.map(|l| self.link_details(l)).unwrap_or_default(), None);
+        }
+        let entry = match target {
+            Target::Item(index) => self.entries.borrow().get(index as usize).cloned(),
+            _ => None,
+        };
+        let Some(entry) = entry else {
+            return Default::default();
+        };
+        let folder = self.current.borrow().clone();
+        let name = self.label(&entry);
+        let (icon, type_name) = {
+            let kinds = self.kinds.borrow();
+            let kind = &kinds[entry.kind as usize];
+            let icon = self.own_icon(&entry, kind).unwrap_or(kind.icon);
+            (icon, kind.type_name.clone())
+        };
+        let rows = {
+            let drives = self.drives.borrow();
+            let drive = Drive::of(&entry, &drives);
+            fs_model::detail_rows(&entry, &type_name, &folder, drive, &date_text)
+        };
+        // Reading a file that is online only would download it.
+        let readable = !entry.is_dir
+            && !entry.in_archive
+            && !fs_model::is_online_only(entry.attributes)
+            && !fs_model::holds_only_roots(&folder);
+        let file = readable.then(|| details_pane::File {
+            path: folder.join(&entry.name),
+            entry: entry.clone(),
+        });
+        let content = details_pane::Content {
+            name,
+            icon: (!entry.is_dir).then_some(icon),
+            rows,
+            hint: false,
+            share: !entry.is_dir && self.can_share(target),
+            properties: !self.is_linux(target) && !self.is_server(target),
+            items: vec![self.shown_item(entry)],
+        };
+        (content, file)
+    }
+
+    /// The same for a Quick access folder on the Home page.
+    fn link_details(&self, link: QuickLink) -> details_pane::Content {
+        let mut entry = Entry {
+            name: link.path.to_string_lossy().into_owned(),
+            is_dir: true,
+            ..Entry::default()
+        };
+        entry.kind = self.kind_for(&entry);
+        let type_name = self.kinds.borrow()[entry.kind as usize].type_name.clone();
+        // Neither a distribution nor another computer is to be asked for anything yet.
+        let has_picture = !entry.name.starts_with(r"\\");
+        details_pane::Content {
+            name: link.name,
+            rows: fs_model::detail_rows(&entry, &type_name, Path::new(""), None, &date_text),
+            properties: true,
+            items: vec![details_pane::Shown {
+                entry,
+                folder: PathBuf::new(),
+                icon: link.icon,
+                has_picture,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// What it has while nothing is selected: the place being shown.
+    fn place_details(&self) -> details_pane::Content {
+        let folder = self.current.borrow().clone();
+        let page = self.page_kind.get();
+        // Those that aren't on the disk, as the shell calls them.
+        let name = match page {
+            Page::Home => "shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}".into(),
+            Page::Drives => "::{20d04fe0-3aea-1069-a2d8-08002b30309d}".into(),
+            Page::Network => "::{f02c1a0d-be21-4350-88b0-7367fc96ef3c}".into(),
+            _ if folder.as_os_str().is_empty() => "::{20d04fe0-3aea-1069-a2d8-08002b30309d}".into(),
+            _ => folder.to_string_lossy().into_owned(),
+        };
+        let icon = match page {
+            Page::Server => stock_icon(SIID_SERVER),
+            Page::Drives => stock_icon(SIID_DESKTOPPC),
+            Page::Network => stock_icon(SIID_MYNETWORK),
+            _ if fs_model::is_linux_root(&folder) => Some(self.distribution_icon()),
+            _ => None,
+        };
+        let tiles = match page {
+            Page::Home => self.quick_links.borrow().len(),
+            _ => 0,
+        };
+        let count = self.entries.borrow().len() + tiles;
+        details_pane::Content {
+            name: fs_model::place_and_count(&self.place_name.borrow(), count),
+            hint: true,
+            items: vec![details_pane::Shown {
+                entry: Entry {
+                    name,
+                    is_dir: true,
+                    ..Entry::default()
+                },
+                folder: PathBuf::new(),
+                icon: icon.unwrap_or(self.folder_icon),
+                has_picture: page != Page::Server && !fs_model::is_linux_root(&folder),
+            }],
+            ..Default::default()
         }
     }
 
@@ -11890,7 +12246,9 @@ impl App {
                 }
                 Some(TBDDRET_DEFAULT as isize)
             }
-            (_, NM_CUSTOMDRAW) if unsafe { (*hdr).hwndFrom } == self.command_bar => {
+            (_, NM_CUSTOMDRAW)
+                if [self.command_bar, self.details_bar].contains(&unsafe { (*hdr).hwndFrom }) =>
+            {
                 let draw = unsafe { &(*(hdr as *const NMTBCUSTOMDRAW)).nmcd };
                 let button = match draw.dwItemSpec as i32 {
                     CMD_NEW => Some((w!("\u{ECC8}"), NEW_TEXT)),
@@ -11898,6 +12256,7 @@ impl App {
                     CMD_VIEW => Some((w!("\u{E8FD}"), VIEW_TEXT)),
                     CMD_SEARCH_OPTIONS => Some((w!("\u{E721}"), SEARCH_OPTIONS_TEXT)),
                     CMD_CLOSE_SEARCH => Some((w!("\u{E711}"), CLOSE_SEARCH_TEXT)),
+                    CMD_DETAILS => Some((w!("\u{E90D}"), DETAILS_TEXT)),
                     _ => None,
                 };
                 Some(match (draw.dwDrawStage, button) {
@@ -11924,6 +12283,7 @@ impl App {
                     CMD_RENAME => w!("Rename (F2)"),
                     CMD_DELETE => w!("Delete (Delete)"),
                     CMD_MORE => w!("See more"),
+                    CMD_DETAILS => w!("Show or hide the details pane (Alt+Shift+P)"),
                     _ => return None,
                 };
                 nm.lpszText = tip as *mut u16;
@@ -12280,6 +12640,19 @@ impl App {
                 self.notice_closed.set(true);
                 self.layout();
             }
+            WM_COMMAND
+                if [self.details.share, self.details.properties].contains(&(lparam as HWND)) =>
+            {
+                // As with the toolbar, the keyboard goes back to the list.
+                unsafe { SetFocus(self.list) };
+                if let Some(target) = self.selected_target() {
+                    if lparam as HWND == self.details.share {
+                        self.share(target);
+                    } else {
+                        self.show_properties(target);
+                    }
+                }
+            }
             // The cross is there only when there is something to clear.
             WM_COMMAND
                 if lparam as HWND == self.search_box && (wparam >> 16) as u32 == EN_CHANGE =>
@@ -12296,6 +12669,7 @@ impl App {
                     self.close_search();
                 }
                 command @ CMD_CUT..=CMD_DELETE => self.run_command(command),
+                CMD_DETAILS => self.toggle_details_pane(),
                 _ => return None,
             },
             WM_CONTEXTMENU => {
@@ -12318,19 +12692,30 @@ impl App {
                     GetCursorPos(&mut pt);
                     ScreenToClient(hwnd, &mut pt);
                 }
-                if self.dragging.get() || self.over_splitter(pt.x, pt.y) {
+                if self
+                    .dragging
+                    .get()
+                    .or(self.splitter_at(pt.x, pt.y))
+                    .is_some()
+                {
                     unsafe { SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE)) };
                     return Some(1);
                 }
                 return None;
             }
-            WM_LBUTTONDOWN if self.over_splitter(x, ((lparam >> 16) & 0xFFFF) as i16 as i32) => {
-                self.dragging.set(true);
+            WM_LBUTTONDOWN
+                if self
+                    .splitter_at(x, ((lparam >> 16) & 0xFFFF) as i16 as i32)
+                    .is_some() =>
+            {
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                self.dragging.set(self.splitter_at(x, y));
                 unsafe { SetCapture(hwnd) };
             }
-            WM_MOUSEMOVE if self.dragging.get() => {
-                self.split_x.set(x);
-                self.layout();
+            WM_MOUSEMOVE if self.dragging.get().is_some() => {
+                if let Some(splitter) = self.dragging.get() {
+                    self.drag_splitter(splitter, x);
+                }
             }
             WM_MOUSEMOVE => {
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
@@ -12343,13 +12728,18 @@ impl App {
             WM_LBUTTONDOWN if self.in_search_frame(x, ((lparam >> 16) & 0xFFFF) as i16 as i32) => {
                 self.search_click(x);
             }
-            WM_LBUTTONUP | WM_CAPTURECHANGED if self.dragging.get() => {
-                self.dragging.set(false);
+            WM_LBUTTONUP | WM_CAPTURECHANGED if self.dragging.get().is_some() => {
+                let dragged = self.dragging.take();
                 if msg == WM_LBUTTONUP {
                     unsafe { ReleaseCapture() };
                 }
-                self.split_x.set(self.split());
-                options::save_splitter(self.split_x.get(), self.scale.get());
+                if dragged == Some(Splitter::Details) {
+                    self.details_w.set(self.details_width());
+                    options::save_details_width(self.details_w.get(), self.scale.get());
+                } else {
+                    self.split_x.set(self.split());
+                    options::save_splitter(self.split_x.get(), self.scale.get());
+                }
             }
             // Something else went on the clipboard (here or in another app): cut items are
             // no longer cut, so stop fading them, as Explorer does.
@@ -12430,6 +12820,11 @@ impl App {
         }
         Some(0)
     }
+}
+
+/// Has the details pane's window do something, once there is one.
+pub fn with_details(act: &dyn Fn(&DetailsPane)) {
+    APP.with(|cell| cell.get().map(|app| act(&app.details)));
 }
 
 /// The contents pane, which holds the lists: scrolls the Home page and draws its headings, and
@@ -12946,7 +13341,7 @@ fn display_name(path: &Path) -> String {
 }
 
 /// Draws the largest size of a system icon that fits in the middle of a square.
-fn draw_system_icon(dc: HDC, icon: i32, square: &RECT, faded: bool) {
+pub fn draw_system_icon(dc: HDC, icon: i32, square: &RECT, faded: bool) {
     let size = square.right - square.left;
     // Each list is only asked for if it is needed, as Windows loads it.
     let mut lists = SYSTEM_SIZES.into_iter().rev().map(system_icons);
@@ -13609,6 +14004,7 @@ const SORT_TEXT: PCWSTR = w!("Sort");
 const VIEW_TEXT: PCWSTR = w!("View");
 const SEARCH_OPTIONS_TEXT: PCWSTR = w!("Search options");
 const CLOSE_SEARCH_TEXT: PCWSTR = w!("Close search");
+const DETAILS_TEXT: PCWSTR = w!("Details");
 
 /// Adds the New button at the start of the toolbar, and the Sort, View, Search options, Close
 /// search and See more buttons at its end, with separators. The two for searches are hidden for
@@ -13664,12 +14060,36 @@ fn add_drop_buttons(toolbar: HWND) {
     }
 }
 
+/// Puts the Details button on its toolbar. It stays pressed while the pane is shown.
+fn add_details_button(toolbar: HWND) {
+    let mut button: TBBUTTON = unsafe { std::mem::zeroed() };
+    button.iBitmap = I_IMAGENONE;
+    button.idCommand = CMD_DETAILS;
+    button.fsState = TBSTATE_ENABLED as u8;
+    button.fsStyle = BTNS_CHECK as u8;
+    send(toolbar, TB_ADDBUTTONSW, 1, &raw const button as isize);
+}
+
+/// How wide a button with an icon and a word is.
+fn word_button_width(text: PCWSTR, font: HFONT, scale: f32) -> i32 {
+    let px = |v: f32| (v * scale).round() as i32;
+    2 * px(DROP_PAD) + px(DROP_ICON) + px(DROP_GAP) + text_width(font, text)
+}
+
+fn set_button_width(toolbar: HWND, command: i32, width: i32) {
+    let mut info: TBBUTTONINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<TBBUTTONINFOW>() as u32;
+    info.dwMask = TBIF_SIZE;
+    info.cx = width as u16;
+    let info = &raw const info as isize;
+    send(toolbar, TB_SETBUTTONINFOW, command as usize, info);
+}
+
 /// Gives the separators and the buttons with words on them their widths, which differ from the
 /// other buttons'. `size_buttons` has to come before this.
 fn size_drop_buttons(toolbar: HWND, font: HFONT, scale: f32) {
     let px = |v: f32| (v * scale).round() as i32;
-    let word_width =
-        |text| 2 * px(DROP_PAD) + px(DROP_ICON) + px(DROP_GAP) + text_width(font, text);
+    let word_width = |text| word_button_width(text, font, scale);
     let drop_width = |text| word_width(text) + px(DROP_GAP) + px(DROP_ARROW);
     for (command, width) in [
         (CMD_NEW, drop_width(NEW_TEXT)),
@@ -13682,16 +14102,7 @@ fn size_drop_buttons(toolbar: HWND, font: HFONT, scale: f32) {
         (CMD_CLOSE_SEARCH, word_width(CLOSE_SEARCH_TEXT)),
         (CMD_MORE_SEPARATOR, px(12.0)),
     ] {
-        let mut info: TBBUTTONINFOW = unsafe { std::mem::zeroed() };
-        info.cbSize = size_of::<TBBUTTONINFOW>() as u32;
-        info.dwMask = TBIF_SIZE;
-        info.cx = width as u16;
-        send(
-            toolbar,
-            TB_SETBUTTONINFOW,
-            command as usize,
-            &info as *const _ as isize,
-        );
+        set_button_width(toolbar, command, width);
     }
 }
 
@@ -14144,6 +14555,9 @@ pub fn run() {
         add_drop_buttons(command_bar);
         size_buttons(command_bar, COMMAND_WIDTH, scale);
         size_drop_buttons(command_bar, font, scale);
+        let details_bar = create_toolbar(main, icon_font, scale, COMMAND_WIDTH, &[]);
+        add_details_button(details_bar);
+        size_buttons(details_bar, COMMAND_WIDTH, scale);
 
         let address = create_child(main, w!("EDIT"), ES_AUTOHSCROLL as u32, 0, 0, font);
         let search_box = create_child(main, w!("EDIT"), ES_AUTOHSCROLL as u32, 0, 0, font);
@@ -14196,6 +14610,23 @@ pub fn run() {
         );
         SetWindowTextW(tiles, w!("Quick access"));
 
+        let class = WNDCLASSEXW {
+            lpfnWndProc: Some(details_pane::proc),
+            lpszClassName: details_pane::CLASS,
+            ..class
+        };
+        RegisterClassExW(&class);
+        let details = create_child(main, details_pane::CLASS, WS_CLIPCHILDREN, 0, 0, font);
+        let share = create_child(details, WC_BUTTONW, button, 0, ID_DETAILS_SHARE, font);
+        let properties = create_child(details, WC_BUTTONW, button, 0, ID_DETAILS_PROPERTIES, font);
+        let details_style = details_pane::Style {
+            scale,
+            text: font,
+            heading: fonts.heading,
+            icon: icon_font,
+            icons: 0,
+        };
+
         // The modern Explorer look for both panes.
         SetWindowTheme(list, w!("Explorer"), null());
         SetWindowTheme(page, w!("Explorer"), null());
@@ -14236,7 +14667,7 @@ pub fn run() {
         }
         set_column_order(list, columns);
         SetWindowSubclass(list, Some(list_proc), 1, main as usize);
-        for toolbar in [toolbar, command_bar] {
+        for toolbar in [toolbar, command_bar, details_bar] {
             SetWindowSubclass(toolbar, Some(toolbar_proc), 1, 0);
         }
         for list in [list, tiles] {
@@ -14322,7 +14753,10 @@ pub fn run() {
             quick_watch: Cell::new(quick::watch(main, WM_QUICK_CHANGED)),
             scale: Cell::new(scale),
             split_x: Cell::new(options::load_splitter(scale)),
-            dragging: Cell::new(false),
+            details_w: Cell::new(options::load_details_width(scale)),
+            details: DetailsPane::new(details, share, properties, details_style),
+            place_name: RefCell::new(String::new()),
+            dragging: Cell::new(None),
             folder_icon: folder.iIcon,
             folder_open_icon: folder_open.iIcon,
             row_icons: Cell::new(0),
@@ -14355,6 +14789,7 @@ pub fn run() {
             heading_click: Cell::new(None),
             toolbar,
             command_bar,
+            details_bar,
             options: Cell::new(options),
             options_message: options::changed_message(),
             status,
@@ -14397,8 +14832,10 @@ pub fn run() {
         APP.with(|cell| {
             let _ = cell.set(app);
             let app = cell.get().expect("app was just set");
-            app.pictures
-                .set_icons_only(options.explorer.icons_only, options.share);
+            for pictures in [&app.pictures, &app.details.pictures] {
+                pictures.set_icons_only(options.explorer.icons_only, options.share);
+            }
+            app.show_details_state();
             app.set_clicks();
             app.size_rows();
             *app.clouds.borrow_mut() = cloud::clouds();
@@ -14624,6 +15061,14 @@ pub fn run() {
             };
             if let Some(command) = navigation {
                 SendMessageW(main, WM_COMMAND, command as usize, 0);
+                continue;
+            }
+            // Alt+Shift+P: the details pane, as in Explorer.
+            if msg.message == WM_SYSKEYDOWN
+                && msg.wParam == usize::from(b'P')
+                && GetKeyState(VK_SHIFT as i32) < 0
+            {
+                APP.with(|cell| cell.get().map(App::toggle_details_pane));
                 continue;
             }
             // Alt+Enter: Properties, as in Explorer.

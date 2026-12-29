@@ -17,6 +17,8 @@ mod com;
 #[cfg(windows)]
 mod details;
 #[cfg(windows)]
+mod details_pane;
+#[cfg(windows)]
 mod dnd;
 #[cfg(windows)]
 mod drives;
