@@ -20,7 +20,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::fs_model::{Columns, HiddenItems, SearchOptions, View, Widths, switch_ticks};
+use crate::fs_model::{
+    Columns, HiddenItems, SearchOptions, View, Widths, WindowPlace, switch_ticks,
+};
 
 // These match the dialog's layout in build.rs.
 const GENERAL: PCWSTR = 2 as PCWSTR;
@@ -144,6 +146,9 @@ const DEFAULT_SPLITTER: u32 = 300;
 /// The same for the details pane.
 const DETAILS_WIDTH: PCWSTR = w!("DetailsPaneWidth");
 const DEFAULT_DETAILS_WIDTH: u32 = 280;
+
+/// Where the last window was.
+const WINDOW_PLACE: PCWSTR = w!("WindowPlace");
 
 /// The settings every window of the app shares.
 #[derive(Clone, Copy, PartialEq)]
@@ -683,6 +688,16 @@ pub fn load_details_width(scale: f32) -> i32 {
 pub fn save_details_width(pixels: i32, scale: f32) {
     let width = (pixels as f32 / scale).round() as u32;
     write(DETAILS_WIDTH, REG_DWORD, &width.to_le_bytes());
+}
+
+/// Where the last window that was closed was, or the one that this one was opened from.
+pub fn load_window_place() -> Option<WindowPlace> {
+    WindowPlace::from_bytes(&read(WINDOW_PLACE, RRF_RT_REG_BINARY)?)
+}
+
+pub fn save_window_place(place: WindowPlace) {
+    // Not worth a message if it can't be saved.
+    write(WINDOW_PLACE, REG_BINARY, &place.to_bytes());
 }
 
 /// Reads a value of up to `N` bytes from the app's registry key, if it is there. The rest

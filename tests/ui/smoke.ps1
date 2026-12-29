@@ -378,6 +378,9 @@ public static class Native {
         return GetScrollPos(Page(main), 1);
     }
 
+    // Moves the window and changes its size.
+    public static void PutWindow(IntPtr main, int x, int y, int w, int h) { MoveWindow(main, x, y, w, h, true); }
+
     // Makes the window this tall, and returns how tall it was.
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);

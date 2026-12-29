@@ -7,7 +7,7 @@ set -euo pipefail
 # Each machine builds the app and runs some of the parts of the tests, chosen so that all take
 # about as long.
 all='[
-  {"name": "files", "parts": "files,shortcuts,linux,cloud,menus,tree,replace,tabs"},
+  {"name": "files", "parts": "files,shortcuts,linux,cloud,menus,tree,replace,tabs,window"},
   {"name": "search", "parts": "search,home,drives,folders"},
   {"name": "settings", "parts": "extensions,taskbar,settings,clicks,network,share,details"}
 ]'
