@@ -406,6 +406,18 @@ try {
     $pretend.Start()
     if (Wait-For { Find-Item 'Pretend router' } 60) {
         Wait-For { Find-Item 'Pretend player' } 30 | Out-Null
+        # Their icons in the details pane, which don't come from a file.
+        Send-Keys '%+p'
+        foreach ($name in $computer, 'Pretend router', 'Pretend player') {
+            Click-Item $name
+            Check "$name is shown in the details pane" { [Native]::DetailsPane($app.MainWindowHandle).Name -like "$name*" }
+            # 48 pixels is Windows' next smaller size.
+            Check 'with an icon as large as those of files' { (Get-DetailsIconSize) -in 60..96 }
+            Write-Host "      $(Get-DetailsIconSize) pixels"
+            Save-Screen "34-details-of-$($name -replace '\W+', '-')"
+        }
+        Send-Keys '%+p'
+        Check 'the details pane is hidden again' { -not [Native]::DetailsPane($app.MainWindowHandle) }
         # Windows takes many seconds for the first one of each, which the app has a process do
         # beforehand. That can't be seen.
         Start-Sleep 20

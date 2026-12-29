@@ -7817,7 +7817,8 @@ impl App {
         });
         let content = details_pane::Content {
             name,
-            icon: (!entry.is_dir).then_some(icon),
+            // Devices have one too, as in Explorer, though not folders.
+            icon: (!entry.is_dir || fs_model::device_path(&entry.name).is_some()).then_some(icon),
             rows,
             hint: false,
             share: !entry.is_dir && self.can_share(target),
@@ -13363,6 +13364,34 @@ pub fn draw_system_icon(dc: HDC, icon: i32, square: &RECT, faded: bool) {
     }
 }
 
+/// Draws a system icon as large as a square. Unlike `draw_system_icon`, it shrinks Windows' largest
+/// size, whose list takes memory, so it is only for what there is no other picture of.
+pub fn draw_large_icon(dc: HDC, icon: i32, square: &RECT, faded: bool) {
+    let size = square.right - square.left;
+    let (icons, w) = system_icons(SHIL_JUMBO);
+    let pixels = unsafe {
+        let icon = ImageList_GetIcon(icons, icon, ILD_NORMAL);
+        let mut info: ICONINFO = std::mem::zeroed();
+        if icon.is_null() || GetIconInfo(icon, &mut info) == 0 {
+            return;
+        }
+        let pixels = bitmap_pixels(dc, info.hbmColor, w, w);
+        DeleteObject(info.hbmColor);
+        DeleteObject(info.hbmMask);
+        DestroyIcon(icon);
+        pixels
+    };
+    // Windows puts an icon that has no such size in the corner, as it is in the next list.
+    let (_, small) = system_icons(SHIL_EXTRALARGE);
+    match fs_model::shrink_large_icon(pixels, w as usize, small as usize, size as usize) {
+        Some(pixels) => {
+            let opacity = if faded { 128 } else { 255 };
+            blend_square(dc, &pixels, square.left, square.top, opacity);
+        }
+        None => draw_system_icon(dc, icon, square, faded),
+    }
+}
+
 /// Draws a status at the left of `place`, in one of the sizes of the icon font. With `fill`,
 /// what is under it doesn't show through.
 fn draw_status(dc: HDC, status: CloudStatus, font: HFONT, mut place: RECT, fill: bool) {
@@ -14308,18 +14337,24 @@ impl MenuIcons {
 fn draw_icon(dc: HDC, icon: &Icon, left: i32, top: i32, size: i32) {
     let (color, accent) = MenuIcons::colors();
     let pixels = icons::draw_alone(icon, size as usize, color, accent);
+    blend_square(dc, &pixels, left, top, 255);
+}
+
+/// Draws a square picture, whose colours are premultiplied, over what is there.
+fn blend_square(dc: HDC, pixels: &[u32], left: i32, top: i32, opacity: u8) {
+    let size = pixels.len().isqrt() as i32;
     let (bitmap, bits) = create_bitmap(size, size);
     if bits.is_null() {
         return;
     }
     unsafe {
-        std::slice::from_raw_parts_mut(bits, pixels.len()).copy_from_slice(&pixels);
+        std::slice::from_raw_parts_mut(bits, pixels.len()).copy_from_slice(pixels);
         let from = CreateCompatibleDC(dc);
         let old = SelectObject(from, bitmap);
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: opacity,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         GdiAlphaBlend(dc, left, top, size, size, from, 0, 0, size, size, blend);

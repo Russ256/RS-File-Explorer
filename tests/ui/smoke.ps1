@@ -1026,6 +1026,24 @@ function Check([string] $what, [scriptblock] $condition) {
     }
 }
 
+# How large the icon in the middle of the details pane's grey band is: the longer of its sides.
+function Get-DetailsIconSize {
+    $pane = [Native]::DetailsPane($app.MainWindowHandle)
+    if (-not $pane) { return 0 }
+    $picture = New-Object System.Drawing.Bitmap 140, 140
+    $canvas = [System.Drawing.Graphics]::FromImage($picture)
+    $canvas.CopyFromScreen($pane.Left + $pane.Width / 2 - 70, $pane.Top + 40, 0, 0, $picture.Size)
+    $band = $picture.GetPixel(0, 0)
+    $dots = foreach ($x in 0..139) {
+        foreach ($y in 0..139) { if ($picture.GetPixel($x, $y) -ne $band) { [pscustomobject] @{ X = $x; Y = $y } } }
+    }
+    $canvas.Dispose()
+    $picture.Dispose()
+    if (-not $dots) { return 0 }
+    $x, $y = ($dots | Measure-Object X, Y -Minimum -Maximum)
+    1 + [Math]::Max($x.Maximum - $x.Minimum, $y.Maximum - $y.Minimum)
+}
+
 function Find-Item([string] $name) {
     [Native]::Rows($app.MainWindowHandle) | Where-Object Name -eq $name | Select-Object -First 1
 }

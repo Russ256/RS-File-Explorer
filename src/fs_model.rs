@@ -273,6 +273,25 @@ pub fn shrink_icon(pixels: &[u32], width: usize, size: usize) -> Option<Vec<u32>
     Some(shrunk.iter().map(divide).collect())
 }
 
+/// Shrinks an icon of Windows' largest size, `width` pixels wide, to `size` pixels, with its colours
+/// premultiplied. None if it only has a picture of up to `small` pixels, in its corner.
+pub fn shrink_large_icon(
+    mut pixels: Vec<u32>,
+    width: usize,
+    small: usize,
+    size: usize,
+) -> Option<Vec<u32>> {
+    let outside = |i: usize| i % width >= small || i / width >= small;
+    if !(0..pixels.len()).any(|i| outside(i) && pixels[i] >> 24 != 0) {
+        return None;
+    }
+    premultiply(&mut pixels);
+    match shrink(&pixels, width, size) {
+        Some((shrunk, ..)) => Some(shrunk),
+        None => Some(pixels),
+    }
+}
+
 /// Where something of a certain `size` goes, and its size, to be between `low` and `high`: moved
 /// if it sticks out, and made smaller only if there isn't room for it.
 pub fn fit_between(start: i32, size: i32, low: i32, high: i32) -> (i32, i32) {
@@ -3798,6 +3817,19 @@ impl ShellCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_icons_shrink_unless_they_are_small_ones_in_a_corner() {
+        // Half see-through white, which shrinks to the same, premultiplied.
+        let full = vec![0x80FF_FFFF; 64];
+        assert_eq!(
+            shrink_large_icon(full.clone(), 8, 2, 4),
+            Some(vec![0x8080_8080; 16])
+        );
+        assert_eq!(shrink_large_icon(full, 8, 2, 8).map(|p| p.len()), Some(64));
+        let corner = (0..64).map(|i| if i % 8 < 2 && i / 8 < 2 { u32::MAX } else { 0 });
+        assert_eq!(shrink_large_icon(corner.collect(), 8, 2, 4), None);
+    }
 
     #[test]
     fn pictures_fill_their_space_in_one_direction() {

@@ -385,7 +385,9 @@ impl DetailsPane {
                         1 => (self.pictures).draw_large(dc, &band, size, entry, folder, hidden),
                         _ => self.pictures.draw(dc, &square, entry, folder, hidden),
                     };
-                if !drawn {
+                if !item.has_picture {
+                    win::draw_large_icon(dc, item.icon, &square, hidden);
+                } else if !drawn {
                     win::draw_system_icon(dc, item.icon, &square, hidden);
                 }
             }
