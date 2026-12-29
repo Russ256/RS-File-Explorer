@@ -69,6 +69,10 @@ function Test-DragLinks([string] $name, [string] $link, [switch] $CanCopy) {
         Drag-Item $name (Split-Path $folder -Leaf) '34-dragging-with-ctrl' -InTree -keys 0x11
         Check "but $name can't be copied" { -not (Test-Path -LiteralPath "$folder\$link") }
     }
+    # Some test machines start with a message of Windows about the paging file, which can't be
+    # minimized, and then the window doesn't come back.
+    [Native]::CloseBox('System Properties')
+    Wait-For { -not [Native]::MessageText('System Properties') } 3 | Out-Null
     # The desktop, under the window.
     (New-Object -ComObject Shell.Application).MinimizeAll()
     # Windows minimizes it some time after it was told, now and then after seconds.

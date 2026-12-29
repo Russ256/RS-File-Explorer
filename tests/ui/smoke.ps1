@@ -247,6 +247,12 @@ public static class Native {
         return all.ToString();
     }
 
+    // Closes a message box of another program. Does nothing if it isn't open.
+    public static void CloseBox(string title) {
+        IntPtr box = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "#32770", title);
+        if (box != IntPtr.Zero) PostMessageW(box, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+    }
+
     static IAccessible Accessible(IntPtr window) {
         Guid kind = typeof(IAccessible).GUID;
         IAccessible all;
