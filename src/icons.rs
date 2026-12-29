@@ -52,27 +52,36 @@ pub struct Icon {
     strokes: &'static [Stroke],
     /// What is left of this is in the accent colour.
     accent_to: f32,
+    /// And what is right of this.
+    accent_from: f32,
 }
 
 const fn plain(strokes: &'static [Stroke]) -> Icon {
     Icon {
         strokes,
         accent_to: 0.0,
+        accent_from: SIZE,
     }
 }
 
 pub const NAVIGATION_PANE: Icon = Icon {
     strokes: &[Frame(0.5, 2.5, 15.5, 13.5, 2.5), Line(6.5, 2.5, 6.5, 13.5)],
     accent_to: 7.0,
+    accent_from: SIZE,
 };
 
-/// The same with the pane on the right. The accent is only for what is on the left.
-pub const DETAILS_PANE: Icon = plain(&[
-    Frame(0.5, 2.5, 15.5, 13.5, 2.5),
-    Line(9.5, 2.5, 9.5, 13.5),
-    Line(11.5, 5.5, 13.5, 5.5),
-    Line(11.5, 8.5, 13.5, 8.5),
-]);
+/// The one on the Details button, too, which draws it itself.
+pub const DETAILS_PANE: Icon = Icon {
+    strokes: &[
+        Frame(0.5, 2.5, 15.5, 13.5, 2.5),
+        Line(9.5, 2.5, 9.5, 13.5),
+        Line(11.5, 6.5, 13.5, 6.5),
+        Line(11.5, 8.5, 13.5, 8.5),
+        Line(11.5, 10.5, 13.5, 10.5),
+    ],
+    accent_to: 0.0,
+    accent_from: 9.0,
+};
 
 pub const COMPACT: Icon = Icon {
     strokes: &[
@@ -89,6 +98,7 @@ pub const COMPACT: Icon = Icon {
         Line(9.5, 12.5, 15.5, 12.5),
     ],
     accent_to: 7.0,
+    accent_from: SIZE,
 };
 
 // Four items, with the selected ones filled in.
@@ -100,6 +110,7 @@ pub const SELECT_ALL: Icon = Icon {
         Block(9.5, 9.5, 14.5, 14.5, 1.5),
     ],
     accent_to: SIZE,
+    accent_from: SIZE,
 };
 
 pub const SELECT_NONE: Icon = plain(&[
@@ -117,6 +128,7 @@ pub const INVERT_SELECTION: Icon = Icon {
         Block(9.5, 9.5, 14.5, 14.5, 1.5),
     ],
     accent_to: SIZE,
+    accent_from: SIZE,
 };
 
 /// The start of a path, `:\`, in a frame.
@@ -148,6 +160,7 @@ pub const ALL_SUBFOLDERS: Icon = Icon {
         Frame(9.5, 11.5, 15.5, 15.5, 1.0),
     ],
     accent_to: 9.0,
+    accent_from: SIZE,
 };
 
 /// A page of a calendar.
@@ -330,9 +343,20 @@ pub fn draw(icon: &Icon, mark: Mark, size: usize, color: u32, accent: u32) -> Ve
                 return tinted(coverage(mark.strokes(), middle(pixel), y, scale), color);
             }
             let x = middle(pixel - start);
-            let color = if x < icon.accent_to { accent } else { color };
+            let accented = x < icon.accent_to || x > icon.accent_from;
+            let color = if accented { accent } else { color };
             tinted(coverage(icon.strokes, x, y, scale), color)
         })
+        .collect()
+}
+
+/// The same without the space for a mark, so as wide as it is tall.
+pub fn draw_alone(icon: &Icon, size: usize, color: u32, accent: u32) -> Vec<u32> {
+    let width = width(size);
+    draw(icon, Mark::None, size, color, accent)
+        .chunks(width)
+        .flat_map(|row| &row[width - size..])
+        .copied()
         .collect()
 }
 
@@ -399,6 +423,20 @@ mod tests {
         assert_eq!(at(6, 8), 0xFF00_0000);
         assert_eq!(at(28 + 3, 2), 0xFFFF_0000);
         assert_eq!(at(28 + 12, 3), 0xFF00_0000);
+    }
+
+    #[test]
+    fn only_the_pane_of_the_details_icon_is_in_the_accent_colour() {
+        const RED: u32 = 0x0000_00FF;
+        let pixels = draw_alone(&DETAILS_PANE, 16, 0, RED);
+        let at = |x: usize, y: usize| pixels[y * 16 + x];
+        assert_eq!((at(0, 8), at(8, 2)), (0xFF00_0000, 0xFF00_0000));
+        assert_eq!((at(9, 5), at(15, 8)), (0xFFFF_0000, 0xFFFF_0000));
+        // Three lines in it, with nothing between them.
+        assert_eq!(
+            [5, 6, 7, 8, 9, 10, 11].map(|y| at(12, y) >> 24 == 255),
+            [false, true, false, true, false, true, false]
+        );
     }
 
     #[test]

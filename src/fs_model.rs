@@ -237,6 +237,19 @@ pub fn shrink(pixels: &[u32], width: usize, size: usize) -> Option<(Vec<u32>, us
     Some((result, new_width, new_height))
 }
 
+/// The size of a picture, `width` by `height`, when it is made as large as fits in a space without
+/// changing its shape.
+pub fn fit_picture((width, height): (i32, i32), (most, tallest): (i32, i32)) -> (i32, i32) {
+    let (width, height) = (width.max(1) as i64, height.max(1) as i64);
+    let (most, tallest) = (most.max(1) as i64, tallest.max(1) as i64);
+    let scaled = |length: i64, by: i64, of: i64| ((length * by + of / 2) / of).max(1) as i32;
+    if width * tallest > height * most {
+        (most as i32, scaled(height, most, width))
+    } else {
+        (scaled(width, tallest, height), tallest as i32)
+    }
+}
+
 /// Shrinks a square icon, `width` pixels wide and with its colours not premultiplied, to `size`
 /// pixels. None if it is no larger than that.
 pub fn shrink_icon(pixels: &[u32], width: usize, size: usize) -> Option<Vec<u32>> {
@@ -3785,6 +3798,18 @@ impl ShellCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_fill_their_space_in_one_direction() {
+        let space = (300, 220);
+        assert_eq!(fit_picture((1200, 800), space), (300, 200));
+        assert_eq!(fit_picture((800, 1200), space), (147, 220));
+        // As in Explorer, small ones are made larger.
+        assert_eq!(fit_picture((40, 30), space), (293, 220));
+        assert_eq!(fit_picture((300, 220), space), space);
+        assert_eq!(fit_picture((10_000, 1), space), (300, 1));
+        assert_eq!(fit_picture((0, 0), (0, 0)), (1, 1));
+    }
 
     #[test]
     fn scrolls_only_as_far_as_needed() {

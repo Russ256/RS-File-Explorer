@@ -42,11 +42,20 @@ const WM_DETAILS_READ: u32 = WM_APP + 27;
 const TIMER_READ: usize = 1;
 const READ_DELAY: u32 = 150;
 
-/// The size of the picture, and how far apart those of several items are, at 100% scaling.
-const PICTURE: f32 = 192.0;
+/// Runs from when the pane's width changes until its thumbnail is made at the new size.
+const TIMER_WIDTH: usize = 2;
+const WIDTH_DELAY: u32 = 200;
+
+// The sizes are Explorer's, at 100% scaling.
+/// How tall the grey band at the top is. A thumbnail fills it as far as its shape allows.
+const BAND: f32 = 220.0;
+/// The size of an icon on it, or of the pictures of several items together, and how far apart those
+/// are.
+const PICTURE: f32 = 96.0;
 const PICTURE_STEP: f32 = 10.0;
-/// The space for a picture that is only a small icon.
-const SMALL_PICTURE: f32 = 72.0;
+/// The space under the band, and the size of the icon in front of the name.
+const UNDER_BAND: f32 = 22.0;
+const NAME_ICON: f32 = 32.0;
 /// The space around what is in the pane, and between its parts.
 const PAD: f32 = 16.0;
 const GAP: f32 = 8.0;
@@ -76,7 +85,7 @@ pub struct Content {
     /// At most three. The first is in front.
     pub items: Vec<Shown>,
     pub name: String,
-    /// In front of the name, in the image list of the panes.
+    /// In front of the name, in the system image list.
     pub icon: Option<i32>,
     pub rows: Vec<(String, String)>,
     /// Whether to say that selecting a file shows more.
@@ -99,8 +108,6 @@ pub struct Style {
     pub text: HFONT,
     pub heading: HFONT,
     pub icon: HFONT,
-    /// The image list of the panes.
-    pub icons: HIMAGELIST,
 }
 
 impl Style {
@@ -309,10 +316,16 @@ impl DetailsPane {
         let black = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
         let grey = if ordinary { 0x005D_5D5D } else { black };
         // Returns how tall the text is.
-        let text = |font: HFONT, color: COLORREF, text: &str, left: i32, top: i32, right: i32| {
+        let text_at = |align: u32,
+                       font: HFONT,
+                       color: COLORREF,
+                       text: &str,
+                       left: i32,
+                       top: i32,
+                       right: i32| {
             let text = wide(text);
             // The last has paths, which have no spaces, continue on the next line too.
-            let format = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+            let format = align | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
             let mut place = RECT {
                 left,
                 top,
@@ -331,46 +344,79 @@ impl DetailsPane {
                 height
             }
         };
+        let text = |font, color, words: &str, left, top, right| {
+            text_at(DT_LEFT, font, color, words, left, top, right)
+        };
         let saved = unsafe { SaveDC(dc) };
         unsafe { SetBkMode(dc, TRANSPARENT as i32) };
         let (left, right) = (px(PAD), width - px(PAD));
-        let mut y = top + px(PAD);
-
-        let has_picture = content.items.iter().any(|item| item.has_picture);
-        let size = px(if has_picture { PICTURE } else { SMALL_PICTURE });
-        let step = px(PICTURE_STEP);
-        let all = size + step * (content.items.len().max(1) as i32 - 1);
+        let mut y = top + px(BAND);
         if draw {
+            let band = RECT {
+                left: 0,
+                top,
+                right: width,
+                bottom: y,
+            };
+            if ordinary {
+                unsafe {
+                    SetDCBrushColor(dc, 0x00F9_F9F9);
+                    FillRect(dc, &band, GetStockObject(DC_BRUSH));
+                }
+            }
+            let all = px(PICTURE);
+            let step = px(PICTURE_STEP);
+            let size = all - step * (content.items.len().max(1) as i32 - 1);
             for (item, i) in content.items.iter().zip([0, 1, 2]).rev() {
-                let (x, y) = ((width - all) / 2 + i * step, y + i * step);
+                let (x, y) = (
+                    (width - all) / 2 + i * step,
+                    top + (px(BAND) - all) / 2 + i * step,
+                );
                 let square = RECT {
                     left: x,
                     top: y,
                     right: x + size,
                     bottom: y + size,
                 };
-                let hidden = item.entry.hidden;
-                if !item.has_picture
-                    || !(self.pictures).draw(dc, &square, &item.entry, &item.folder, hidden)
-                {
+                let (entry, folder, hidden) = (&item.entry, &item.folder, item.entry.hidden);
+                let drawn = item.has_picture
+                    && match content.items.len() {
+                        1 => (self.pictures).draw_large(dc, &band, size, entry, folder, hidden),
+                        _ => self.pictures.draw(dc, &square, entry, folder, hidden),
+                    };
+                if !drawn {
                     win::draw_system_icon(dc, item.icon, &square, hidden);
                 }
             }
         }
-        y += all + px(PAD);
+        y += px(UNDER_BAND);
 
         let mut name_left = left;
+        // As tall as the icon even without one.
+        let row = px(NAME_ICON);
         if let Some(icon) = content.icon {
-            let (mut w, mut h) = (0, 0);
-            unsafe { ImageList_GetIconSize(style.icons, &mut w, &mut h) };
-            name_left += w + px(GAP);
+            name_left += row + px(GAP);
             if draw {
-                let line = text(style.heading, black, " ", 0, y, 1);
-                let y = y + (line - h) / 2;
-                unsafe { ImageList_Draw(style.icons, icon, dc, left, y, ILD_TRANSPARENT) };
+                let square = RECT {
+                    left,
+                    top: y,
+                    right: left + row,
+                    bottom: y + row,
+                };
+                win::draw_system_icon(dc, icon, &square, false);
             }
         }
-        y += text(style.heading, black, &content.name, name_left, y, right) + px(PAD);
+        let line = text(style.heading, black, " ", 0, y, 1);
+        let above = ((row - line) / 2).max(0);
+        let name = text(
+            style.heading,
+            black,
+            &content.name,
+            name_left,
+            y + above,
+            right,
+        );
+        y += row.max(above + name) + px(PAD);
 
         let button = |label, y: &mut i32| {
             let place = RECT {
@@ -390,7 +436,7 @@ impl DetailsPane {
             let values = left + px(LABELS).min((right - left) * 2 / 5) + px(GAP);
             for (label, value) in content.rows.iter().chain(more.iter()) {
                 let label = text(style.text, grey, label, left, y, values - px(GAP));
-                let value = text(style.text, black, value, values, y, right);
+                let value = text_at(DT_RIGHT, style.text, black, value, values, y, right);
                 y += label.max(value) + px(GAP);
             }
             y += px(GAP);
@@ -534,6 +580,21 @@ impl DetailsPane {
         self.scroll(self.scrolled.get() - turned / 120);
     }
 
+    /// Has the thumbnail made at the pane's width. Until then, the one there was is stretched.
+    fn fit_picture(&self) {
+        let content = self.content.borrow();
+        if let [item] = &content.items[..]
+            && item.has_picture
+            && !item.entry.is_dir
+        {
+            let style = self.style.get();
+            let mut inside = RECT::default();
+            unsafe { GetClientRect(self.window, &mut inside) };
+            let space = (inside.right, style.px(BAND));
+            (self.pictures).ask(&item.entry, &item.folder, style.px(PICTURE), Some(space));
+        }
+    }
+
     // ---- What Windows knows of a file ----
 
     fn start_reading(&self) {
@@ -582,7 +643,10 @@ pub unsafe extern "system" fn proc(
                 with(&|pane| pane.paint_button(draw));
                 CDRF_SKIPDEFAULT as isize
             }
-            WM_SIZE => with(&DetailsPane::arrange),
+            WM_SIZE => {
+                SetTimer(window, TIMER_WIDTH, WIDTH_DELAY, None);
+                with(&DetailsPane::arrange)
+            }
             WM_ERASEBKGND => 1,
             WM_PAINT => with(&DetailsPane::paint),
             WM_VSCROLL => with(&|pane| pane.scroll_bar((wparam & 0xFFFF) as i32)),
@@ -597,6 +661,10 @@ pub unsafe extern "system" fn proc(
             WM_TIMER if wparam == TIMER_READ => {
                 KillTimer(window, TIMER_READ);
                 with(&DetailsPane::start_reading)
+            }
+            WM_TIMER if wparam == TIMER_WIDTH => {
+                KillTimer(window, TIMER_WIDTH);
+                with(&DetailsPane::fit_picture)
             }
             WM_DETAILS_READ => {
                 let rows = *Box::from_raw(lparam as *mut Vec<(String, String)>);

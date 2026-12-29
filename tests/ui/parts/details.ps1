@@ -7,22 +7,22 @@ function Get-Details {
 }
 function Click-Part($part) { Click-At ($part.Left + $part.Width / 2) ($part.Top + $part.Height / 2) }
 function Click-Details { Click-Part ([Native]::DetailsToggle($app.MainWindowHandle)) }
-# The color in the middle of the pane's picture.
-function Get-DetailsColor {
+# The color at a place in the pane, from the middle of the grey band that its picture is on.
+function Get-DetailsColor([int] $right = 0, [int] $down = 0) {
     $pane = [Native]::DetailsPane($app.MainWindowHandle)
     $dot = New-Object System.Drawing.Bitmap 1, 1
     $canvas = [System.Drawing.Graphics]::FromImage($dot)
-    $canvas.CopyFromScreen($pane.Left + $pane.Width / 2, $pane.Top + 16 + 96, 0, 0, $dot.Size)
+    $canvas.CopyFromScreen($pane.Left + $pane.Width / 2 + $right, $pane.Top + 110 + $down, 0, 0, $dot.Size)
     $dot.GetPixel(0, 0)
     $canvas.Dispose()
     $dot.Dispose()
 }
-# Everything that can be seen in the pane, to compare.
-function Get-DetailsLook {
-    $pane = [Native]::DetailsPane($app.MainWindowHandle)
-    $picture = New-Object System.Drawing.Bitmap $pane.Width, $pane.Height
+function Test-Band($color) { $color.R -eq 249 -and $color.G -eq 249 -and $color.B -eq 249 }
+# All that can be seen of the pane or of one of the buttons, to compare.
+function Get-Look($part) {
+    $picture = New-Object System.Drawing.Bitmap $part.Width, $part.Height
     $canvas = [System.Drawing.Graphics]::FromImage($picture)
-    $canvas.CopyFromScreen($pane.Left, $pane.Top, 0, 0, $picture.Size)
+    $canvas.CopyFromScreen($part.Left, $part.Top, 0, 0, $picture.Size)
     $stream = New-Object System.IO.MemoryStream
     $picture.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
     [Convert]::ToBase64String($stream.ToArray())
@@ -48,8 +48,11 @@ $toggle = [Native]::DetailsToggle($app.MainWindowHandle)
 $window = [Native]::HomeHeading($app.MainWindowHandle, $true) # beside the left edge of the list
 Check 'its button is at the right of the toolbar' { $toggle.Left -gt $window[0] + 300 }
 Save-Screen '31-details-hidden'
+$look = Get-Look $toggle
 Click-Details
 Check 'the button shows it' { Get-Details }
+[Native]::SetCursorPos($window[0] + 100, $toggle.Top + 300) | Out-Null # off the button
+Check "and doesn't stay highlighted" { (Get-Look ([Native]::DetailsToggle($app.MainWindowHandle))) -eq $look }
 Check 'and that is remembered' { (Get-ItemProperty $own).DetailsPane -eq 1 }
 Check 'with nothing selected it has the folder' {
     $lines = @(Get-Details)
@@ -69,14 +72,20 @@ Check 'a photo has its details' {
 Check 'with what only photos have' { (Get-Details) -contains 'Dimensions: 300 x 200' }
 Write-Host "      $((Get-Details) -join ', ')"
 Check 'and the photo' { Test-OrangeRed (Get-DetailsColor) }
+Check "as wide as the pane, as in Explorer" {
+    $edge = [int] ([Native]::DetailsPane($app.MainWindowHandle).Width / 2) - 4
+    (Test-OrangeRed (Get-DetailsColor $edge)) -and (Test-OrangeRed (Get-DetailsColor (-$edge)))
+}
 Save-Screen '31-details-of-photo'
 Write-Memory 'after a photo is read'
 Wait-Quiet 500
-$look = Get-DetailsLook
+$look = Get-Look ([Native]::DetailsPane($app.MainWindowHandle))
 Send-Keys '{F5}'
 Wait-Quiet 1000
 Save-Screen '31-details-refreshed'
-Check 'F5 leaves all of that in the pane' { (Get-DetailsLook) -eq $look }
+Check 'F5 leaves all of that in the pane' {
+    (Get-Look ([Native]::DetailsPane($app.MainWindowHandle))) -eq $look
+}
 # Reading it mustn't keep it from being changed.
 Move-Item "$folder\Panes\photo.png" "$folder\Panes\renamed.png"
 Check 'another program can rename the file that is shown' { (Find-Item 'renamed.png') -and -not (Find-Item 'photo.png') }
@@ -89,6 +98,12 @@ Check 'a text file has its details' {
 Check 'and can be shared' { [Native]::DetailsButton($app.MainWindowHandle, 'Share') }
 Wait-Quiet 300
 Save-Screen '31-details-of-text'
+Check "its icon is as small as Explorer's" {
+    # 62 by 84 pixels there.
+    $outside = (Get-DetailsColor 40), (Get-DetailsColor -40), (Get-DetailsColor 0 48), (Get-DetailsColor 0 -48)
+    $inside = @(20..34 | Where-Object { -not (Test-Band (Get-DetailsColor $_)) })
+    -not ($outside | Where-Object { -not (Test-Band $_) }) -and $inside
+}
 Write-Memory 'after a text file is read'
 Set-Content "$folder\Panes\words.txt" 'some more words'
 Check 'they follow a change on the disk' { (Get-Details) -contains 'Size: 17 bytes' }
@@ -134,11 +149,14 @@ Check 'the splitter makes it wider' {
 Check 'and that is remembered too' {
     (Get-ItemProperty $own).DetailsPaneWidth -eq [Native]::DetailsPane($app.MainWindowHandle).Width
 }
+Click-Item 'renamed.png'
+Check 'the photo is shown again' { (Get-Details) -contains 'Dimensions: 300 x 200' }
+Check 'the photo is as wide as the pane now' {
+    Test-OrangeRed (Get-DetailsColor ([int] ([Native]::DetailsPane($app.MainWindowHandle).Width / 2) - 12))
+}
 Save-Screen '31-details-wider'
 
 # A window that is too low for all of it, and another scaling.
-Click-Item 'renamed.png'
-Check 'the photo is shown again' { (Get-Details) -contains 'Dimensions: 300 x 200' }
 $height = [Native]::SetHeight($app.MainWindowHandle, 400)
 Wait-Quiet 300
 Save-Screen '31-details-low-window'

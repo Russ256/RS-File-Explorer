@@ -1362,7 +1362,6 @@ impl App {
             text: fonts.text,
             heading: fonts.heading,
             icon: fonts.icon,
-            icons: self.row_icons.get(),
         }
     }
 
@@ -4074,6 +4073,11 @@ impl App {
             has_word.then_some(word),
             drops_down.then_some(arrow),
         ];
+        if draw.dwItemSpec as i32 == CMD_DETAILS {
+            let size = self.px(DROP_ICON);
+            let top = (rect.top + rect.bottom - size) / 2;
+            draw_icon(draw.hdc, &icons::DETAILS_PANE, rect.left, top, size);
+        }
         unsafe {
             let saved = SaveDC(draw.hdc);
             SetBkMode(draw.hdc, TRANSPARENT as i32);
@@ -7256,7 +7260,6 @@ impl App {
             pictures.set_icons_only(now.icons_only, options.share);
         }
         if old.details_pane != options.details_pane {
-            self.show_details_state();
             self.layout();
             if !options.details_pane {
                 // Frees its pictures.
@@ -7701,17 +7704,6 @@ impl App {
 
     // ---- Details pane ----
 
-    /// Has the Details button look pressed while the pane is shown.
-    fn show_details_state(&self) {
-        let shown = self.options.get().details_pane as isize;
-        send(
-            self.details_bar,
-            TB_CHECKBUTTON,
-            CMD_DETAILS as usize,
-            shown,
-        );
-    }
-
     /// Shows or hides the details pane, here and in the app's other windows.
     fn toggle_details_pane(&self) {
         if self.items_in_use() {
@@ -7793,8 +7785,14 @@ impl App {
         let (icon, type_name) = {
             let kinds = self.kinds.borrow();
             let kind = &kinds[entry.kind as usize];
-            let icon = self.own_icon(&entry, kind).unwrap_or(kind.icon);
-            (icon, kind.type_name.clone())
+            let own = self.own_icon(&entry, kind).and_then(|own| {
+                let icons = self.row_icon_index.borrow();
+                icons
+                    .iter()
+                    .find(|&(_, &row)| row == own)
+                    .map(|(&icon, _)| icon)
+            });
+            (own.unwrap_or(kind.system_icon), kind.type_name.clone())
         };
         let rows = {
             let drives = self.drives.borrow();
@@ -12256,7 +12254,8 @@ impl App {
                     CMD_VIEW => Some((w!("\u{E8FD}"), VIEW_TEXT)),
                     CMD_SEARCH_OPTIONS => Some((w!("\u{E721}"), SEARCH_OPTIONS_TEXT)),
                     CMD_CLOSE_SEARCH => Some((w!("\u{E711}"), CLOSE_SEARCH_TEXT)),
-                    CMD_DETAILS => Some((w!("\u{E90D}"), DETAILS_TEXT)),
+                    // Its icon is drawn apart.
+                    CMD_DETAILS => Some((w!(""), DETAILS_TEXT)),
                     _ => None,
                 };
                 Some(match (draw.dwDrawStage, button) {
@@ -14060,13 +14059,13 @@ fn add_drop_buttons(toolbar: HWND) {
     }
 }
 
-/// Puts the Details button on its toolbar. It stays pressed while the pane is shown.
+/// Puts the Details button on its toolbar. As in Explorer, it looks the same while the pane is shown.
 fn add_details_button(toolbar: HWND) {
     let mut button: TBBUTTON = unsafe { std::mem::zeroed() };
     button.iBitmap = I_IMAGENONE;
     button.idCommand = CMD_DETAILS;
     button.fsState = TBSTATE_ENABLED as u8;
-    button.fsStyle = BTNS_CHECK as u8;
+    button.fsStyle = BTNS_BUTTON as u8;
     send(toolbar, TB_ADDBUTTONSW, 1, &raw const button as isize);
 }
 
@@ -14247,14 +14246,7 @@ impl MenuIcons {
                 .into_iter()
                 .map(|alpha| icons::tinted(alpha, color))
                 .collect(),
-            MenuPicture::Drawn(icon) => {
-                let width = icons::width(size);
-                icons::draw(icon, Mark::None, size, color, accent)
-                    .chunks(width)
-                    .flat_map(|row| &row[width - size..])
-                    .copied()
-                    .collect()
-            }
+            MenuPicture::Drawn(icon) => icons::draw_alone(icon, size, color, accent),
         };
         self.set(menu, position, &pixels);
     }
@@ -14302,6 +14294,31 @@ impl MenuIcons {
             SetMenuItemInfoW(menu, position, 1, &info);
         }
         self.bitmaps.push(bitmap);
+    }
+}
+
+/// Draws one of the app's own icons, in the colours it has on menus.
+fn draw_icon(dc: HDC, icon: &Icon, left: i32, top: i32, size: i32) {
+    let (color, accent) = MenuIcons::colors();
+    let pixels = icons::draw_alone(icon, size as usize, color, accent);
+    let (bitmap, bits) = create_bitmap(size, size);
+    if bits.is_null() {
+        return;
+    }
+    unsafe {
+        std::slice::from_raw_parts_mut(bits, pixels.len()).copy_from_slice(&pixels);
+        let from = CreateCompatibleDC(dc);
+        let old = SelectObject(from, bitmap);
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        GdiAlphaBlend(dc, left, top, size, size, from, 0, 0, size, size, blend);
+        SelectObject(from, old);
+        DeleteDC(from);
+        DeleteObject(bitmap);
     }
 }
 
@@ -14624,7 +14641,6 @@ pub fn run() {
             text: font,
             heading: fonts.heading,
             icon: icon_font,
-            icons: 0,
         };
 
         // The modern Explorer look for both panes.
@@ -14835,7 +14851,6 @@ pub fn run() {
             for pictures in [&app.pictures, &app.details.pictures] {
                 pictures.set_icons_only(options.explorer.icons_only, options.share);
             }
-            app.show_details_state();
             app.set_clicks();
             app.size_rows();
             *app.clouds.borrow_mut() = cloud::clouds();
