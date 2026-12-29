@@ -156,6 +156,10 @@ pub fn start_process(args: &[&str]) -> Option<(OwnedHandle, File, File)> {
         command.push_str(&fs_model::command_line_arg(arg));
     }
     let mut command = wide(&command);
+    // One at a time, as a process that is started meanwhile would get the ends meant for this one
+    // too, and they would then not close when this one ends.
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
     let (its_input, input) = pipe()?;
     let (output, its_output) = pipe()?;
     unsafe {

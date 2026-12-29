@@ -79,6 +79,7 @@ fn main() {
         [_, arg] if arg == quick::ARG => quick::run(),
         [_, arg] if arg == classic_menu::ARG => classic_menu::run(),
         [_, arg] if arg == network::ARG => network::run(),
+        [_, arg, file] if arg == details_pane::ARG => details_pane::run(file.as_ref()),
         [_, arg, reach] if arg == network::ARG_TURN_ON => {
             network::run_turn_on(&reach.to_string_lossy())
         }
