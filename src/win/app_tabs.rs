@@ -800,9 +800,9 @@ impl App {
 
     // ---- The window's frame ----
 
-    /// How tall the strip with the tabs is, at the top of the window.
+    /// How far down the strip with the tabs goes. All else in the window is under it.
     pub(super) fn strip_height(&self) -> i32 {
-        self.px(tab_bar::HEIGHT)
+        hidden_edge(self.main) + self.px(tab_bar::HEIGHT)
     }
 
     /// Puts the tabs beside the buttons that Windows draws.
@@ -825,7 +825,10 @@ impl App {
             width - 3 * self.px(46.0)
         };
         let end = end.clamp(0, width);
-        unsafe { MoveWindow(self.tab_bar.window, 0, 0, end, self.strip_height(), 1) };
+        // The frame depends on whether the window is maximized.
+        extend_frame(self.main, self.scale.get());
+        let (top, height) = (hidden_edge(self.main), self.px(tab_bar::HEIGHT));
+        unsafe { MoveWindow(self.tab_bar.window, 0, top, end, height, 1) };
     }
 
     /// Leaves the part of the strip where Windows' buttons are to Windows, which takes black for
@@ -858,7 +861,7 @@ pub fn extend_frame(window: HWND, scale: f32) {
     let margins = MARGINS {
         cxLeftWidth: 0,
         cxRightWidth: 0,
-        cyTopHeight: (tab_bar::HEIGHT * scale).round() as i32,
+        cyTopHeight: hidden_edge(window) + (tab_bar::HEIGHT * scale).round() as i32,
         cyBottomHeight: 0,
     };
     let color = tab_bar::color();
@@ -874,6 +877,15 @@ pub fn extend_frame(window: HWND, scale: f32) {
 fn edge_height(window: HWND) -> i32 {
     let metric = |which| unsafe { GetSystemMetricsForDpi(which, GetDpiForWindow(window)) };
     metric(SM_CYSIZEFRAME) + metric(SM_CXPADDEDBORDER)
+}
+
+/// How much of the top of the window's inside is off the screen, as the edges of a maximized window
+/// are. It can't be left out of the inside, as Windows' buttons then don't answer the mouse.
+fn hidden_edge(window: HWND) -> i32 {
+    match unsafe { IsZoomed(window) } {
+        0 => 0,
+        _ => edge_height(window),
+    }
 }
 
 /// The messages by which the window has no title bar but the strip.
@@ -895,12 +907,7 @@ pub unsafe fn frame_message(
                 let place = lparam as *mut RECT;
                 let top = (*place).top;
                 DefWindowProcW(window, msg, wparam, lparam);
-                // The edges of a maximized window are off the screen.
-                let hidden = match IsZoomed(window) {
-                    0 => 0,
-                    _ => edge_height(window),
-                };
-                (*place).top = top + hidden;
+                (*place).top = top;
                 Some(0)
             }
             WM_NCHITTEST => {
@@ -916,7 +923,7 @@ pub unsafe fn frame_message(
                 let scale = GetDpiForWindow(window) as f32 / 96.0;
                 Some(if IsZoomed(window) == 0 && at.y < edge_height(window) {
                     HTTOP as isize
-                } else if at.y < (tab_bar::HEIGHT * scale).round() as i32 {
+                } else if at.y < hidden_edge(window) + (tab_bar::HEIGHT * scale).round() as i32 {
                     HTCAPTION as isize
                 } else {
                     hit
