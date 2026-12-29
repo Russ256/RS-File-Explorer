@@ -142,7 +142,7 @@ Check 'a folder under a cloud is deleted' { -not (Test-Path "$cloud\Papers\Renam
 Check 'its parent is shown then' { Find-Item 'paper.txt' }
 
 # The menus of the cloud itself and of a folder in it, as Explorer's navigation pane has them.
-$cloudMenu = 'Open in new window, Pin to Quick access, Compress to..., Copy as path, New, Properties, ' +
+$cloudMenu = 'Open in new tab, Open in new window, Pin to Quick access, Compress to..., Copy as path, New, Properties, ' +
     'Always keep on this device, Free up space, *Open in Terminal*, Show more options'
 Click-InTree 'Pretend Cloud' -Right
 Check "a cloud's menu is Explorer's" { ((Get-Names) -join ', ') -like "Collapse, $cloudMenu" }

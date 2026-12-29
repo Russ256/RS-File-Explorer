@@ -259,7 +259,7 @@ const SEARCH_WIDTH: f32 = 240.0;
 /// The space at its end for the magnifying glass, or the cross that ends a search.
 const SEARCH_BUTTON: f32 = 30.0;
 /// Width and height of a new window, at 100%, if the screen has room for it.
-const OPENING_SIZE: (f32, f32) = (1100.0, 700.0);
+const OPENING_SIZE: (f32, f32) = (1100.0, 707.0);
 
 /// Size of an item in the tiles view, and height of one in the content view, at 100%.
 const TILE_WIDTH: f32 = 250.0;

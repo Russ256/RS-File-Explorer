@@ -56,8 +56,16 @@ Send-Keys '^2'
 Send-Keys '%{LEFT}'
 Check 'and the second its own way back' { (Find-Item 'Inner') -and (Get-TabNames) -eq "$here, Alpha, Zulu" }
 Send-Keys '^1'
+Click-Item 'Zulu'
+Send-Keys '{ENTER}'
+Check 'the first goes somewhere' { (Get-TabNames) -eq "Zulu, Alpha, Zulu" }
+Send-Keys '^2'
+Send-Keys '%{RIGHT}'
+Check 'the second still has its way forward' { (Get-TabNames) -eq "Zulu, Inner, Zulu" }
 Send-Keys '%{LEFT}'
-Check 'that the first does not have' { (Find-Item 'one.txt') -and (Get-TabNames) -eq "$here, Alpha, Zulu" }
+Send-Keys '^1'
+Send-Keys '%{LEFT}'
+Check 'and the first its own way back' { (Find-Item 'one.txt') -and (Get-TabNames) -eq "$here, Alpha, Zulu" }
 
 # A long list stays where it was scrolled to.
 New-Item -ItemType Directory "$folder\Alpha\Many" | Out-Null

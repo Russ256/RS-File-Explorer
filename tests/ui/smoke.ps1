@@ -1250,11 +1250,12 @@ function Get-AddressIcon([int] $right = 0) {
     $x, $y = [Native]::AddressIcon($app.MainWindowHandle)
     Get-IconAt ($x + $right) $y
 }
-# The same for the icon on the tab in front.
+# The same for the icon on the tab in front. The one in the address bar is a pixel to the right of
+# where it is looked for, so this one is too.
 function Get-TabIcon {
     $main = $app.MainWindowHandle
     $tab = [Native]::Tabs($main)[[Native]::ActiveTab($main)]
-    Get-IconAt ($tab.Left + 10) ($tab.Top + ($tab.Height - 16) / 2)
+    Get-IconAt ($tab.Left + 9) ($tab.Top + ($tab.Height - 16) / 2)
 }
 function Get-IconAt([int] $x, [int] $y) {
     $icon = New-Object System.Drawing.Bitmap 16, 16

@@ -29,7 +29,7 @@ try {
     Write-Host "      the first menu of the drive after $($time.ElapsedMilliseconds) ms: $((Get-Names) -join ', ')"
     Check 'a drive has Format and Eject on its menu, in Explorer''s order' {
         $names = Get-Names | Where-Object { $_ -notlike '*BitLocker*' }
-        ($names -join ', ') -like ('Expand, Open in new window, Format..., Eject, Pin to Quick access, ' +
+        ($names -join ', ') -like ('Expand, Open in new tab, Open in new window, Format..., Eject, Pin to Quick access, ' +
             'Copy as path, New, Properties, *Open in Terminal*, Show more options')
     }
     Check 'and buttons to copy and rename it, but not to cut or delete it' {
