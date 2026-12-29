@@ -2462,6 +2462,19 @@ pub fn without_direction_marks(text: &str) -> String {
     text.replace(is_mark, "").trim().to_owned()
 }
 
+/// The line by which the process that reads a file tells of one of its details: the name and the
+/// text.
+pub fn detail_line(label: &str, text: &str) -> String {
+    let in_line = |text: &str| text.replace(char::is_control, " ");
+    format!("{}\t{}", in_line(label), in_line(text))
+}
+
+/// The name and the text from such a line.
+pub fn read_detail_line(line: &str) -> Option<(String, String)> {
+    let (label, text) = line.split_once('\t')?;
+    Some((label.to_owned(), text.to_owned()))
+}
+
 /// How wide the pane on the right can be, if the user made it `wanted` wide: at least `least`, and
 /// leaving `others` of the room for the other panes if it can.
 pub fn details_width(wanted: i32, least: i32, room: i32, others: i32) -> i32 {
@@ -3817,6 +3830,22 @@ impl ShellCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_come_back_from_their_lines() {
+        let read = |label, text| read_detail_line(&detail_line(label, text));
+        let both = |label: &str, text: &str| Some((label.to_owned(), text.to_owned()));
+        assert_eq!(
+            read("Dimensions", "300 x 200"),
+            both("Dimensions", "300 x 200")
+        );
+        // Each has to stay on one line, and in its own part of it.
+        assert_eq!(
+            read("Com\tments", "One\ntwo\tthree"),
+            both("Com ments", "One two three")
+        );
+        assert_eq!(read_detail_line("nothing"), None);
+    }
 
     #[test]
     fn large_icons_shrink_unless_they_are_small_ones_in_a_corner() {

@@ -3,21 +3,27 @@
 //!
 //! What only some types of files have, such as the size of a photo in pixels or the length of a
 //! song, comes from Windows, which has a list for each type of what to show of it here. Reading it
-//! can take a while and runs other programs' code, so it is done on a thread that ends then, and
-//! only once a file has been selected for a moment.
+//! can take a while and runs other programs' code, which can crash, so a process of its own does it
+//! (see `run`), and only once a file has been selected for a moment.
 //!
 //! The pane draws its texts itself. They are also the text of its window, for screen readers.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::fs::File as Pipe;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
@@ -32,6 +38,7 @@ use crate::com::{Com, get, get_text, method, wide, wide_path};
 use crate::fs_model::{self, Entry};
 use crate::pictures::{Pictures, WM_PICTURES_READY};
 use crate::quick::IID_ISHELLITEM2;
+use crate::search;
 use crate::win;
 
 pub const CLASS: PCWSTR = w!("RsFileExplorerDetails");
@@ -140,6 +147,8 @@ pub struct DetailsPane {
     file: RefCell<Option<File>>,
     /// What Windows knows of that file.
     more: RefCell<Vec<(String, String)>>,
+    /// Closed when dropped, which ends the process that is reading a file.
+    process: RefCell<Option<Pipe>>,
     /// Counts the files, to know what an answer is about.
     reading: Cell<usize>,
     scrolled: Cell<i32>,
@@ -166,6 +175,7 @@ impl DetailsPane {
             content: RefCell::default(),
             file: RefCell::default(),
             more: RefCell::default(),
+            process: RefCell::default(),
             reading: Cell::new(0),
             scrolled: Cell::new(0),
             wheel: Cell::new(0),
@@ -189,6 +199,7 @@ impl DetailsPane {
         let same_file = *self.file.borrow() == file;
         if !same_file {
             self.reading.set(self.reading.get() + 1);
+            self.process.take();
             self.more.take();
             unsafe {
                 if file.is_some() {
@@ -604,9 +615,19 @@ impl DetailsPane {
         let Some(path) = self.file.borrow().as_ref().map(|file| file.path.clone()) else {
             return;
         };
+        // The one that was reading, if it still is, needn't go on.
+        self.process.take();
+        let started = search::start_process(&[ARG, &path.to_string_lossy()]);
+        let Some((_, input, output)) = started else {
+            return;
+        };
+        self.process.replace(Some(input));
         let (window, number) = (self.window as usize, self.reading.get());
         std::thread::spawn(move || {
-            let rows = Box::into_raw(Box::new(read(&path)));
+            // If it crashes, what it found before is still good.
+            let lines = BufReader::new(output).lines().map_while(Result::ok);
+            let rows = lines.filter_map(|line| fs_model::read_detail_line(&line));
+            let rows = Box::into_raw(Box::new(rows.collect::<Vec<_>>()));
             unsafe {
                 if PostMessageW(window as HWND, WM_DETAILS_READ, number, rows as isize) == 0 {
                     drop(Box::from_raw(rows));
@@ -682,21 +703,41 @@ const IID_IPROPERTYSTORE: GUID = GUID::from_u128(0x886d8eeb_8cf2_4446_8d02_cdba1
 const IID_IPROPERTYDESCRIPTION: GUID = GUID::from_u128(0x6f79d558_3e96_4549_a1d1_7d75d2288814);
 const IID_IPROPERTYDESCRIPTIONLIST: GUID = GUID::from_u128(0x1f9fc1d0_c39b_4b26_817f_011967d3440e);
 
-/// What Windows has in its details pane for a file, by name, without what is always in this one.
-fn read(path: &Path) -> Vec<(String, String)> {
-    let mut rows = Vec::new();
+/// The argument that makes the app read a file, which comes after it, instead of opening a window.
+pub const ARG: &str = "--details";
+
+/// How long reading a file may take.
+const LONGEST_READING: Duration = Duration::from_secs(30);
+
+/// The work of the process that is started to read a file. It writes a line for each thing that
+/// Windows has in its details pane for it, without what is always in this one. Other programs' code
+/// does the reading, so it can crash or hang.
+pub fn run(path: &Path) -> ! {
+    // Without what a process does as it exits, which could wait for code that hangs.
+    fn end() -> ! {
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        std::process::exit(0)
+    }
+    // Wait for the input to be closed.
+    std::thread::spawn(|| {
+        let _ = std::io::stdin().read(&mut [0]);
+        end();
+    });
+    std::thread::spawn(|| {
+        std::thread::sleep(LONGEST_READING);
+        end();
+    });
     unsafe {
-        SetThreadErrorMode(SEM_FAILCRITICALERRORS, null_mut());
+        // Windows says nothing of a crash.
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
         if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0 {
-            // What was found before anything failed is still good.
-            let _ = read_properties(path, &mut rows);
-            CoUninitialize();
+            let _ = read_properties(path);
         }
     }
-    rows
+    end()
 }
 
-unsafe fn read_properties(path: &Path, rows: &mut Vec<(String, String)>) -> Result<(), HRESULT> {
+unsafe fn read_properties(path: &Path) -> Result<(), HRESULT> {
     unsafe {
         let name = wide_path(path);
         let item: Com = get(|out| {
@@ -732,15 +773,16 @@ unsafe fn read_properties(path: &Path, rows: &mut Vec<(String, String)>) -> Resu
             *const GUID,
             *mut *mut c_void,
         ) -> HRESULT = method(list.0, 4);
+        let mut output = std::io::stdout();
         let mut count = 0;
         crate::com::check(get_count(list.0, &mut count))?;
         for index in 0..count {
             let property = get(|out| get_at(list.0, index, &IID_IPROPERTYDESCRIPTION, out));
-            if let Some(row) = property
+            if let Some((label, text)) = property
                 .ok()
                 .and_then(|property| read_row(&property, &store))
             {
-                rows.push(row);
+                let _ = writeln!(output, "{}", fs_model::detail_line(&label, &text));
             }
         }
     }

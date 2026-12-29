@@ -196,6 +196,56 @@ try {
 }
 Wait-Quiet 500
 
+# Programs can add code that reads their files for the pane. What is wrong with it mustn't harm the app.
+$bad = Join-Path ([System.IO.Path]::GetTempPath()) 'rsfe-handlers'
+$badClasses = @{
+    Crasher = '{3D0D5B0F-5C0E-4F53-8E0B-6E5E2B1A7C01}', '.rsfecrash'
+    Hanger = '{3D0D5B0F-5C0E-4F53-8E0B-6E5E2B1A7C02}', '.rsfehang'
+}
+$handlers = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers'
+# The processes that the app has started to read a file.
+function Get-Readers {
+    Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id)" | Where-Object CommandLine -like '*--details*'
+}
+try {
+    New-Item -ItemType Directory -Force $bad | Out-Null
+    Add-Type -Path "$PSScriptRoot\..\extension\BadHandlers.cs" -OutputAssembly "$bad\BadHandlers.dll" -OutputType Library
+    foreach ($name in $badClasses.Keys) {
+        $id, $type = $badClasses[$name]
+        $server = "HKLM\Software\Classes\CLSID\$id\InprocServer32"
+        reg.exe add $server /ve /d mscoree.dll /f | Out-Null
+        foreach ($value in @{
+            ThreadingModel = 'Both'; Class = $name; RuntimeVersion = 'v4.0.30319'
+            Assembly = 'BadHandlers, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null'
+            CodeBase = ([Uri] "$bad\BadHandlers.dll").AbsoluteUri
+        }.GetEnumerator()) { reg.exe add $server /v $value.Key /d $value.Value /f | Out-Null }
+        reg.exe add "$handlers\$type" /ve /d $id /f | Out-Null
+        Set-Content "$folder\Panes\bad$type" 'something'
+    }
+    Click-Item 'bad.rsfecrash'
+    Check 'code that crashes is asked about a file' { Test-Path "$bad\crashed.txt" }
+    Write-Host "      $(Get-Content "$bad\crashed.txt" -ErrorAction SilentlyContinue)"
+    Wait-Quiet 500
+    Check 'the app goes on, with the details it has itself' {
+        -not $app.HasExited -and @(Get-Details)[0] -eq 'bad.rsfecrash' -and ((Get-Details) -like 'Size: *')
+    }
+    Save-Screen '31-details-crash'
+    Click-Item 'bad.rsfehang'
+    Check 'code that hangs is asked too' { (Test-Path "$bad\hung.txt") -and @(Get-Readers).Count -eq 1 }
+    Write-Host "      $(Get-Content "$bad\hung.txt" -ErrorAction SilentlyContinue), $(@(Get-Readers).Count) running"
+    Click-Item 'renamed.png'
+    Check 'the next file has all its details' { (Get-Details) -contains 'Dimensions: 300 x 200' }
+    Check 'and no process is left behind' { @(Get-Readers).Count -eq 0 }
+} finally {
+    foreach ($name in $badClasses.Keys) {
+        $id, $type = $badClasses[$name]
+        reg.exe delete "HKLM\Software\Classes\CLSID\$id" /f | Out-Null
+        reg.exe delete "$handlers\$type" /f | Out-Null
+    }
+    Remove-Item "$folder\Panes\bad.*" -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $bad -ErrorAction SilentlyContinue
+}
+
 # Places that aren't folders.
 Click-InTree 'This PC'
 Check 'This PC has a count' { @(Get-Details)[0] -match '^This PC \(\d+ items?\)$' }
