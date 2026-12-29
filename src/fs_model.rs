@@ -2049,6 +2049,29 @@ pub fn switch_ticks(picked: isize, from: isize, to: isize) -> isize {
     (to & !changed) | (picked & changed)
 }
 
+/// The number of a class that is written as in the registry, such as
+/// `{018D5C66-4533-4307-9B53-224DE2ED1FE6}`.
+pub fn class_number(text: &str) -> Option<u128> {
+    let text = text.strip_prefix('{')?.strip_suffix('}')?;
+    let mut digits = 0;
+    let mut number = 0;
+    for letter in text.chars().filter(|&letter| letter != '-') {
+        number = number << 4 | u128::from(letter.to_digit(16)?);
+        digits += 1;
+    }
+    (digits == 32).then_some(number)
+}
+
+/// The place of what the app opens to in the list that the options have for it: Home, This PC
+/// and then the clouds, which are told by the numbers of their classes. While the one that was
+/// picked isn't set up, it is one of the first two.
+pub fn start_choice(home: bool, picked: Option<u128>, clouds: &[u128]) -> usize {
+    match clouds.iter().position(|&cloud| Some(cloud) == picked) {
+        Some(index) => 2 + index,
+        None => usize::from(!home),
+    }
+}
+
 /// Whether an item with these Windows file attributes is hidden, and whether to list it.
 fn visibility(attributes: u32, hidden_items: HiddenItems) -> (bool, bool) {
     const HIDDEN: u32 = 0x2;
@@ -3964,6 +3987,35 @@ impl ShellCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classes_have_numbers() {
+        let number = Some(0x018D5C66_4533_4307_9B53_224DE2ED1FE6);
+        let text = "{018D5C66-4533-4307-9B53-224DE2ED1FE6}";
+        assert_eq!(class_number(text), number);
+        assert_eq!(class_number(&text.to_lowercase()), number);
+        for wrong in ["", "{}", "Dropbox", "018D5C66-4533-4307-9B53-224DE2ED1FE6"] {
+            assert_eq!(class_number(wrong), None);
+        }
+        assert_eq!(
+            class_number("{018D5C66-4533-4307-9B53-224DE2ED1FE6A}"),
+            None
+        );
+        assert_eq!(class_number("{018D5C66-4533-4307-9B53-224DE2ED1FEX}"), None);
+    }
+
+    #[test]
+    fn the_app_opens_to_what_was_picked() {
+        assert_eq!(start_choice(true, None, &[7, 8]), 0);
+        assert_eq!(start_choice(false, None, &[7, 8]), 1);
+        assert_eq!(start_choice(true, Some(7), &[7, 8]), 2);
+        assert_eq!(start_choice(true, Some(8), &[7, 8]), 3);
+        // The same one when others come or go.
+        assert_eq!(start_choice(true, Some(8), &[8]), 2);
+        // Signed out.
+        assert_eq!(start_choice(true, Some(8), &[7]), 0);
+        assert_eq!(start_choice(true, Some(8), &[]), 0);
+    }
 
     #[test]
     fn details_come_back_from_their_lines() {

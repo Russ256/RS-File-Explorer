@@ -405,13 +405,8 @@ impl App {
 
     /// Ctrl+T and the plus: a tab at the place where the app opens.
     pub(super) fn new_tab(&self) {
-        let start = if self.options.get().start_at_home {
-            fs_model::HOME
-        } else {
-            ""
-        };
         let end = self.tabs.borrow().len();
-        let tab = self.add_tab(Kept::new(start.into(), self.all_looks()), end);
+        let tab = self.add_tab(Kept::new(self.start_place(), self.all_looks()), end);
         self.pick_tab(tab);
     }
 

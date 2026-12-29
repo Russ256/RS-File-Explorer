@@ -39,7 +39,8 @@ use windows_sys::core::{GUID, HRESULT, PCSTR, PCWSTR, s, w};
 
 use crate::com::{get, get_text, method, shell_folder, wide_path};
 use crate::fs_model::{
-    CloudStatus, Entry, PINNED, UNPINNED, is_online_only, is_phone_folder, names_under,
+    CloudStatus, Entry, PINNED, UNPINNED, class_number, is_online_only, is_phone_folder,
+    names_under,
 };
 use crate::quick::IID_ISHELLITEM2;
 use crate::registry::{read_number, read_text, subkeys};
@@ -74,6 +75,8 @@ pub struct Cloud {
     /// As Explorer shows it, such as "OneDrive - Personal".
     pub name: String,
     pub path: PathBuf,
+    /// The number of its class in the registry, which stays the same if its folder is moved.
+    pub class: u128,
     /// In the system image list.
     pub icon: i32,
     /// Whether it is in the navigation pane. The user can take it out.
@@ -98,6 +101,7 @@ pub fn clouds() -> Vec<Cloud> {
             let (name, icon) = shell_folder(&format!("::{class}"))?;
             let cloud = Cloud {
                 name,
+                class: class_number(&class)?,
                 icon,
                 pinned: number(w!("System.IsPinnedToNameSpaceTree")) == Some(1),
                 on_demand: is_on_demand(&path),

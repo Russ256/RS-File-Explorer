@@ -215,12 +215,48 @@ Send-Keys "$folder{ENTER}"
 Check 'back from a cloud' { Find-Item 'one.txt' }
 Check 'other folders have no Status column' { (Get-Status 'one.txt') -notlike '*vailable*' }
 Save-Screen '22-after-cloud'
+
+# The app can be opened to it, as File Explorer can to OneDrive.
+$main = $app.MainWindowHandle
+Open-Options 'General'
+Send-Keys '%o'
+Send-Keys '%{DOWN}'
+Wait-Quiet 250
+Save-Screen '22-options-start-list'
+Send-Keys 'p{ENTER}'
+Wait-Quiet 250
+Save-Screen '22-options-start-cloud'
+Send-Keys '{ENTER}'
+Check 'the app remembers to open to a cloud' {
+    $wanted = ([Guid] $cloudClass).ToString('N')
+    $saved = @((Get-ItemProperty $own).StartCloud)
+    [array]::Reverse($saved)
+    (($saved | ForEach-Object { '{0:x2}' -f $_ }) -join '') -eq $wanted
+}
+Check-Start "OneDrive - rsfe-$PID" '22-opened-to-cloud'
+Send-Keys '^t'
+Check 'a new tab opens at the cloud too' { (Find-Item 'online.txt') -and [Native]::ActiveTab($main) -eq 1 }
+Save-Screen '22-new-tab-at-cloud'
+Send-Keys '^w'
+Check 'and closes again' { Find-Item 'one.txt' }
+
 Remove-Cloud
 # This PC, which may be out of sight in the tree.
 Send-Keys '%{UP}'
 Send-Keys '%{UP}'
 Send-Keys '{F5}'
 Check 'a cloud that was removed goes' { -not (Find-InTree 'Pretend Cloud') }
+Check-Start 'Home' '22-opened-without-cloud'
+foreach ($pick in @('t', 0), @('h', 1)) {
+    Open-Options 'General'
+    Send-Keys '%o'
+    Send-Keys $pick[0]
+    Send-Keys '{ENTER}'
+    Check "the choice of a cloud can be changed ($($pick[0]))" {
+        $saved = Get-ItemProperty $own
+        $saved.StartAtHome -eq $pick[1] -and -not ($saved.StartCloud | Where-Object { $_ })
+    }
+}
 Send-Keys '^l'
 Send-Keys "$folder{ENTER}"
 Check 'the folder is back' { Find-Item 'one.txt' }

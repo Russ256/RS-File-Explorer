@@ -7262,9 +7262,29 @@ impl App {
     fn show_options(&self) {
         let focus = unsafe { GetFocus() };
         self.options_open.set(true);
-        options::show_dialog(self.main, self.options.get());
+        let clouds = self.start_clouds();
+        let clouds = clouds.into_iter().map(|cloud| (cloud.name, cloud.class));
+        options::show_dialog(self.main, self.options.get(), clouds.collect());
         self.options_open.set(false);
         unsafe { SetFocus(focus) };
+    }
+
+    /// The clouds that the app can be opened to: those in the navigation pane.
+    fn start_clouds(&self) -> Vec<Cloud> {
+        let clouds = self.clouds.borrow();
+        clouds.iter().filter(|c| c.pinned).cloned().collect()
+    }
+
+    /// Where the options say that new windows and tabs start.
+    fn start_place(&self) -> PathBuf {
+        let options = self.options.get();
+        let clouds = self.start_clouds();
+        let classes: Vec<u128> = clouds.iter().map(|cloud| cloud.class).collect();
+        match fs_model::start_choice(options.start_at_home, options.start_cloud, &classes) {
+            0 => fs_model::HOME.into(),
+            1 => PathBuf::new(),
+            place => clouds[place - 2].path.clone(),
+        }
     }
 
     /// About, on the See more menu: shows the app's version, which is `Cargo.toml`'s or, in a
@@ -15360,12 +15380,16 @@ pub fn run() {
         };
         // A folder to open with, from "Open in new window" (or a shortcut or command line).
         let arg = std::env::args_os().nth(1).map(PathBuf::from);
-        let folder =
-            (arg.as_ref()).filter(|path| path.is_dir() || fs_model::holds_only_roots(path));
         let asked = |place: &str| arg.as_ref().is_some_and(|arg| arg.as_os_str() == place);
-        let this_pc = asked(fs_model::THIS_PC);
+        let to_open = match &arg {
+            _ if asked(fs_model::HOME) => fs_model::HOME.into(),
+            _ if asked(fs_model::THIS_PC) => PathBuf::new(),
+            Some(path) if path.is_dir() || fs_model::holds_only_roots(path) => path.clone(),
+            _ => APP.with(|cell| cell.get().map(App::start_place).unwrap_or_default()),
+        };
         let app = |act: &dyn Fn(&App)| APP.with(|cell| cell.get().map(act));
-        if asked(fs_model::HOME) || folder.is_none() && !this_pc && options.start_at_home {
+        let at_home = fs_model::is_home(&to_open);
+        if at_home {
             start_at(Path::new(fs_model::HOME));
             // Show the page when there is something on it, not blank first.
             quick::wait(LONGEST_OPENING);
@@ -15385,8 +15409,8 @@ pub fn run() {
         RedrawWindow(main, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
         GdiFlush();
         cloak(main, false);
-        if let Some(folder) = folder {
-            start_at(folder);
+        if !at_home && !to_open.as_os_str().is_empty() {
+            start_at(&to_open);
         }
         app(&|app| {
             if app.showing_drives() {
