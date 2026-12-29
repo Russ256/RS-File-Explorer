@@ -205,7 +205,7 @@ $badClasses = @{
 $handlers = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers'
 # The processes that the app has started to read a file.
 function Get-Readers {
-    @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id)" | Where-Object CommandLine -like '*--details*')
+    Get-CimInstance Win32_Process -Filter "ParentProcessId = $($app.Id)" | Where-Object CommandLine -like '*--details*'
 }
 try {
     New-Item -ItemType Directory -Force $bad | Out-Null
@@ -231,10 +231,11 @@ try {
     }
     Save-Screen '31-details-crash'
     Click-Item 'bad.rsfehang'
-    Check 'code that hangs is asked too' { (Test-Path "$bad\hung.txt") -and (Get-Readers).Count -eq 1 }
+    Check 'code that hangs is asked too' { (Test-Path "$bad\hung.txt") -and @(Get-Readers).Count -eq 1 }
+    Write-Host "      $(Get-Content "$bad\hung.txt" -ErrorAction SilentlyContinue), $(@(Get-Readers).Count) running"
     Click-Item 'renamed.png'
     Check 'the next file has all its details' { (Get-Details) -contains 'Dimensions: 300 x 200' }
-    Check 'and no process is left behind' { (Get-Readers).Count -eq 0 }
+    Check 'and no process is left behind' { @(Get-Readers).Count -eq 0 }
 } finally {
     foreach ($name in $badClasses.Keys) {
         $id, $type = $badClasses[$name]
