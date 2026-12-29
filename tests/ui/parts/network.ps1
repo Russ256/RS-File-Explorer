@@ -71,7 +71,12 @@ function Test-DragLinks([string] $name, [string] $link, [switch] $CanCopy) {
     }
     # The desktop, under the window.
     (New-Object -ComObject Shell.Application).MinimizeAll()
-    Wait-For { [Native]::Restore($app.MainWindowHandle) } | Out-Null
+    # Windows minimizes it some time after it was told, now and then after seconds.
+    $script:restored = $null
+    Wait-For {
+        if ([Native]::Restore($app.MainWindowHandle)) { $script:restored = [System.Diagnostics.Stopwatch]::StartNew() }
+        $script:restored -and $script:restored.ElapsedMilliseconds -gt 500
+    } 20 | Out-Null
     Focus-App
     $height = [Native]::SetHeight($app.MainWindowHandle, 420)
     Wait-Quiet
