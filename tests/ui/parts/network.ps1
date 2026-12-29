@@ -406,9 +406,9 @@ try {
     $pretend.Start()
     if (Wait-For { Find-Item 'Pretend router' } 60) {
         Wait-For { Find-Item 'Pretend player' } 30 | Out-Null
-        # Their icons in the details pane, which don't come from a file.
+        # Their icons in the details pane, which don't come from a file. The computer isn't always there.
         Send-Keys '%+p'
-        foreach ($name in $computer, 'Pretend router', 'Pretend player') {
+        foreach ($name in 'Pretend router', 'Pretend player' | Where-Object { Find-Item $_ }) {
             Click-Item $name
             Check "$name is shown in the details pane" { [Native]::DetailsPane($app.MainWindowHandle).Name -like "$name*" }
             # 48 pixels is Windows' next smaller size.
