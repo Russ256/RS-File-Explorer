@@ -182,14 +182,29 @@ Check 'each folder has its own again' { (Find-Item 'small.txt') -and (Get-View) 
 # A folder that can't be read for a while.
 Set-Content "$looks\One\later.txt" 'l'
 Go-To $looks
+$row = Find-Item 'One'
+Click-Middle ($row.Left + 30) ($row.Top + $row.Height / 2)
 icacls "$looks\One" /deny "${env:USERNAME}:(RD)" | Out-Null
-Go-To "$looks\One"
-Check 'a folder that cannot be read is empty' { -not (Find-Item 'small.txt') -and -not (Find-Item 'Two') }
+Click-Item 'One'
+Send-Keys '{ENTER}'
+Check 'a folder that cannot be opened says why' {
+    [Native]::MessageText('RS File Explorer') -like "*$looks\One is not accessible*Access is denied*"
+}
+Save-Screen '30-folder-refused'
+Send-Keys '{ENTER}'
+Check 'and is not gone to' {
+    -not [Native]::MessageText('RS File Explorer') -and (Find-Item 'One') -and (Find-Item 'Two')
+}
+# The tab that was opened for it before has nowhere else to stay.
+Send-Keys '^{TAB}'
+Check 'in a tab of its own it is empty' { -not (Find-Item 'small.txt') -and -not (Find-Item 'Two') }
 Send-Keys '^+5'
 Wait-Quiet
 icacls "$looks\One" /remove:d $env:USERNAME | Out-Null
 Send-Keys '{F5}'
 Check 'and has its own view once it can be' { (Find-Item 'later.txt') -and (Get-View) -eq 0 }
+Send-Keys '^w'
+Check 'its tab is closed' { Find-Item 'Two' }
 
 # Apply to Folders and Reset Folders, on the View tab. These folders are of the same type, and the one
 # that holds them isn't.

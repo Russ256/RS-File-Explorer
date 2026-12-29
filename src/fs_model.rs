@@ -3065,6 +3065,13 @@ pub fn is_on_missing_drive(folder: &Path, drives: u32) -> bool {
     }
 }
 
+/// The root of the drive that a path is on, such as "C:\\". None for a path without a letter.
+pub fn drive_root(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    let root = format!("{}\\", text.get(..2)?);
+    is_drive_root(&root).then_some(root)
+}
+
 /// Whether a path is a drive's root, such as "C:\\".
 pub fn is_drive_root(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', b'\\'] if letter.is_ascii_alphabetic())
@@ -3170,6 +3177,25 @@ pub fn wants_sign_in(path: &Path, error: i32) -> bool {
         86 | 1326 | 1327 | 1385 => true,
         _ => false,
     })
+}
+
+/// What to say of a folder that can't be opened, with Windows' error.
+pub fn unreachable_text(path: &Path, error: i32) -> String {
+    let place = path.display();
+    let reason = std::io::Error::from_raw_os_error(error);
+    match error {
+        // The file or path isn't found.
+        2 | 3 => format!(
+            "Windows can't find '{place}'. It may have been moved, renamed or deleted.\n\n{reason}"
+        ),
+        // Access is denied, which has nothing to do with the name.
+        5 => format!("{place} is not accessible.\n\n{reason}"),
+        _ if network_path(path).is_some() => format!(
+            "Windows can't access '{place}'. Check the spelling of the name. Otherwise, there might \
+             be a problem with your network.\n\n{reason}"
+        ),
+        _ => format!("{place} is not accessible.\n\n{reason}"),
+    }
 }
 
 /// A computer or device in Network.
@@ -4574,6 +4600,31 @@ mod tests {
         ] {
             assert_eq!(split(path), None, "{path}");
         }
+    }
+
+    #[test]
+    fn drives_of_paths() {
+        let root = |path: &str| drive_root(Path::new(path));
+        for path in ["S:\\", "S:\\Films\\Old", "S:"] {
+            assert_eq!(root(path).as_deref(), Some("S:\\"), "{path}");
+        }
+        for path in ["", "\\\\NAS\\Films", "\\\\?\\S:\\x", HOME, NETWORK, "é:\\"] {
+            assert_eq!(root(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn why_a_folder_cannot_be_opened() {
+        let text = |path: &str, error| unreachable_text(Path::new(path), error);
+        assert!(text("C:\\Gone", 3).starts_with("Windows can't find 'C:\\Gone'."));
+        assert!(text("C:\\Private", 5).starts_with("C:\\Private is not accessible."));
+        assert!(text("D:\\", 21).starts_with("D:\\ is not accessible."));
+        // The network path was not found.
+        let off = text("\\\\NAS\\Films", 53);
+        assert!(off.starts_with("Windows can't access '\\\\NAS\\Films'."));
+        assert!(off.contains("your network"));
+        // The spelling isn't the matter.
+        assert!(!text("\\\\NAS\\Films", 5).contains("spelling"));
     }
 
     #[test]

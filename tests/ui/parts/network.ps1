@@ -70,13 +70,11 @@ function Test-DragLinks([string] $name, [string] $link, [switch] $CanCopy) {
         Check "but $name can't be copied" { -not (Test-Path -LiteralPath "$folder\$link") }
     }
     # The desktop, under the window.
-    (New-Object -ComObject Shell.Application).MinimizeAll()
-    # Windows minimizes it some time after it was told, now and then after seconds.
-    $script:restored = $null
-    Wait-For {
-        if ([Native]::Restore($app.MainWindowHandle)) { $script:restored = [System.Diagnostics.Stopwatch]::StartNew() }
-        $script:restored -and $script:restored.ElapsedMilliseconds -gt 500
-    } 20 | Out-Null
+    # The other windows are minimized one by one, as Windows' own Show desktop also minimizes the app,
+    # now and then only seconds after it was told, and again when it has been restored.
+    Get-Process | Where-Object {
+        $_.MainWindowHandle -ne 0 -and $_.Id -ne $app.Id -and $_.MainWindowTitle -notin '', 'Program Manager'
+    } | ForEach-Object { [Native]::ShowWindow($_.MainWindowHandle, 6 <# SW_MINIMIZE #>) | Out-Null }
     Focus-App
     $height = [Native]::SetHeight($app.MainWindowHandle, 420)
     Wait-Quiet
@@ -556,9 +554,118 @@ try {
     Click-InTree $mapped -Right
     Click-Menu 'Disconnect'
     Check 'Disconnect takes it away' { -not (Test-Path 'Y:\') -and -not (Find-InTree $mapped) }
+
+    # One whose computer doesn't share it any more, or is off: Windows says the same, and the app stays
+    # where it is.
+    function Share-Again { net share "$sharedName=$folder" /grant:"$(whoami),full" | Out-Null }
+    function Test-Refused([string] $what, [string] $shot) {
+        Check "$what says what Windows says in File Explorer" {
+            [Native]::MessageText('Restoring Network Connections') -like '*error occurred while reconnecting Y:*'
+        }
+        if ($shot) { Save-Screen $shot }
+        Send-Keys '{ENTER}'
+        Check 'only once' { -not [Native]::MessageText('Restoring Network Connections') -and -not [Native]::MessageText('RS File Explorer') }
+    }
+    $isMapped = { $_.Name -like '*(Y:)' }
+    function Get-MappedName { ([Native]::TreeRows($app.MainWindowHandle) | Where-Object $isMapped | Select-Object -First 1).Name }
+    net use Y: "\\$computer\$sharedName" /persistent:yes | Out-Null
+    Click-InTree $mapped
+    Check 'a network drive opens' { (Test-Title '*(Y:)*') -and (Find-Item 'one.txt') }
+    Click-Item 'Alpha'
+    Send-Keys '{ENTER}'
+    Check 'and a folder on it' { (Test-Title 'Alpha -*') -and (Find-Item 'Inner') }
+    Click-InTree 'This PC'
+    Check 'This PC is shown before the drive is gone' { Test-Title 'This PC -*' }
+    net share $sharedName /delete /y | Out-Null
+    Click-InTree (Get-MappedName)
+    Test-Refused 'a click on a drive that is gone' '36-drive-gone'
+    Check 'and This PC is still shown' { (Test-Title 'This PC -*') -and (Find-Item (Get-MappedName)) }
+    Save-Screen '36-drive-gone-after'
+    Click-Item (Get-MappedName)
+    Send-Keys '{ENTER}'
+    Test-Refused 'opening it from the list'
+    Check 'and This PC is still there' { Test-Title 'This PC -*' }
+    Send-Keys '%{LEFT}'
+    Test-Refused 'Back'
+    Check 'and stays too' { Test-Title 'This PC -*' }
+
+    # The arrow keys go past it.
+    $names = @([Native]::TreeRows($app.MainWindowHandle).Name)
+    $place = [array]::IndexOf($names, (Get-MappedName))
+    Click-InTree $names[$place - 1]
+    $before = [Native]::Title($app.MainWindowHandle)
+    Send-Keys '{DOWN}'
+    Test-Refused 'coming to it with the arrow keys'
+    Check 'and what was shown stays' { [Native]::Title($app.MainWindowHandle) -eq $before }
+    Send-Keys '{ENTER}'
+    Test-Refused 'Enter'
+    # Its branch was read before, and what is in that is gone too.
+    Send-Keys '{LEFT}'
+    Check 'its branch can be closed' { -not [Native]::IsOpen($app.MainWindowHandle, (Get-MappedName)) }
+    Send-Keys '{DOWN}'
+    Check 'the arrow keys go on to what is after it' { [Native]::Title($app.MainWindowHandle) -ne $before }
+    Click-InTree 'This PC'
+
+    # The shared folder itself, by its link.
+    Share-Again
+    $shell = New-Object -ComObject Shell.Application
+    $shell.NameSpace("\\$computer\$sharedName\Zulu").Self.InvokeVerb('pintohome')
+    $isZulu = { $_.Path -like "\\*\$sharedName\Zulu" }
+    $quick = { @($shell.NameSpace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | Where-Object $isZulu) }
+    Check 'a shared folder is pinned' { @(& $quick).Count -eq 1 -and (Find-InTree 'Zulu') }
+    net share $sharedName /delete /y | Out-Null
+    Click-InTree 'Zulu'
+    Check 'a link to a shared folder that is gone says why' {
+        [Native]::MessageText('RS File Explorer') -like "*Windows can't access*$sharedName\Zulu*"
+    }
+    Save-Screen '36-link-gone'
+    Send-Keys '{ENTER}'
+    Check 'and stays where it was' { (Test-Title 'This PC -*') -and -not [Native]::MessageText('RS File Explorer') }
+    Share-Again
+    & $quick | ForEach-Object { $_.InvokeVerb('unpinfromhome') }
+
+    Click-InTree (Get-MappedName)
+    Check 'the drive opens again once it is back' { (Test-Title '*(Y:)*') -and (Find-Item 'one.txt') }
+
+    # With the computer off, its icon has a red cross.
+    function Get-RedPixels {
+        [Native]::ShowRow($app.MainWindowHandle, (Get-MappedName))
+        Wait-Quiet
+        $row = Find-InTree (Get-MappedName)
+        $picture = New-Object System.Drawing.Bitmap 60, ([int] $row.Height)
+        $canvas = [System.Drawing.Graphics]::FromImage($picture)
+        $canvas.CopyFromScreen($row.Left - 30, $row.Top, 0, 0, $picture.Size)
+        $count = 0
+        foreach ($x in 0..59) {
+            foreach ($y in 0..($picture.Height - 1)) {
+                $color = $picture.GetPixel($x, $y)
+                if ($color.R -gt 170 -and $color.G -lt 110 -and $color.B -lt 110) { $count++ }
+            }
+        }
+        $canvas.Dispose()
+        $picture.Dispose()
+        $count
+    }
+    Check 'a connected drive has no red cross' { (Get-RedPixels) -eq 0 }
+    Click-InTree 'This PC'
+    Stop-Service LanmanServer -Force
+    Click-InTree (Get-MappedName)
+    Test-Refused 'a click on the drive of a computer that is off'
+    Check 'its icon then has a red cross' { (Get-RedPixels) -gt 5 }
+    Save-Screen '36-red-cross'
+    Start-Service LanmanServer
+    if (-not (Get-SmbShare $sharedName -ErrorAction SilentlyContinue)) { Share-Again }
+    Click-InTree (Get-MappedName)
+    Check 'the drive opens once the computer is on' { (Test-Title '*(Y:)*') -and (Find-Item 'one.txt') }
+    Check 'and the red cross is gone' { (Get-RedPixels) -eq 0 }
+    Save-Screen '36-no-red-cross'
+    net use Y: /delete /y | Out-Null
+    Check 'and goes from the tree in the end' { -not (Get-MappedName) }
 } finally {
     $pretend.Stop()
-    if (Test-Path 'Y:\') { net use Y: /delete /y | Out-Null }
+    Start-Service LanmanServer
+    # Also if it is remembered but can't be read.
+    cmd /c "net use Y: /delete /y >nul 2>&1"
     net share $sharedName /delete /y | Out-Null
     Remove-Printer $sharedPrinter -ErrorAction SilentlyContinue
     foreach ($was in $rulesBefore) { $firewall.EnableRuleGroup($was[0], $was[1], $was[2]) }

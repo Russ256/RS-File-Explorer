@@ -412,7 +412,7 @@ impl App {
 
     /// Opens a folder in a new tab after the others, which as in Explorer stays behind this one.
     pub(super) fn open_in_new_tab(&self, target: Target) {
-        if let Some(path) = self.place_of(target) {
+        if let Some(path) = self.place_of(target).filter(|path| self.can_open(path)) {
             self.open_tab_at(path);
         }
     }
