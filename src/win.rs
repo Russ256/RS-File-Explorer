@@ -157,6 +157,8 @@ const TIMER_NETWORK: usize = 16;
 const TIMER_SHARING: usize = 17;
 /// Ends `App::set_waiting`.
 const TIMER_WAITING: usize = 19;
+/// Says why a folder that was to be gone to can't be opened (see `App::can_open`).
+const TIMER_UNREACHABLE: usize = 20;
 const LONGEST_WAITING: u32 = 30_000;
 /// Looks through Network again while it is shown, as computers come and go. Windows doesn't tell.
 const TIMER_LOOK_NETWORK: usize = 18;
@@ -359,8 +361,6 @@ const WM_WATCH_BRANCHES: u32 = WM_APP + 21;
 const WM_BRANCH_CHANGED: u32 = WM_APP + 22;
 /// Posted to ourselves when another window gave us a tab. (The numbers up to it are in other files.)
 const WM_TAB_SENT: u32 = WM_APP + 28;
-/// Posted to ourselves when a folder that was to be gone to can't be opened.
-const WM_UNREACHABLE: u32 = WM_APP + 29;
 
 // The right-click menu's commands. "Open with" has its own, from 1000 up, and New from 2000.
 const MENU_OPEN: i32 = 1;
@@ -738,7 +738,7 @@ struct App {
     quiet_select: Cell<bool>,
     /// Set while a folder is selected in the tree that `can_open` has just looked at.
     looked_at: Cell<bool>,
-    /// A folder that couldn't be opened and Windows' error, until `WM_UNREACHABLE` comes.
+    /// A folder that couldn't be opened and Windows' error, until `TIMER_UNREACHABLE` goes off.
     unreachable: RefCell<Option<(PathBuf, u32)>>,
     /// The item that `mark_item` highlights, or 0.
     marked_item: Cell<HTREEITEM>,
@@ -3974,7 +3974,7 @@ impl App {
             Err(ERROR_CANCELLED) => {}
             Err(error) => {
                 *self.unreachable.borrow_mut() = Some((path.to_path_buf(), error));
-                unsafe { PostMessageW(self.main, WM_UNREACHABLE, 0, 0) };
+                unsafe { SetTimer(self.main, TIMER_UNREACHABLE, 1, None) };
             }
         }
         false
@@ -3992,8 +3992,13 @@ impl App {
     }
 
     /// Says why a folder couldn't be opened. A drive that is a folder on another computer is first
-    /// connected again, by which Windows says itself what is wrong, as it does in Explorer.
+    /// connected again, by which Windows says itself what is wrong, as it does in Explorer. Called
+    /// when `TIMER_UNREACHABLE` goes off, which it does again if this returns early.
     fn say_unreachable(&self) {
+        if self.items_in_use() {
+            return;
+        }
+        unsafe { KillTimer(self.main, TIMER_UNREACHABLE) };
         let Some((path, error)) = self.unreachable.take() else {
             return;
         };
@@ -12733,7 +12738,6 @@ impl App {
             }
             WM_NEW_ITEM => self.show_new_item(),
             WM_TAB_SENT => self.show_sent_tabs(),
-            WM_UNREACHABLE => self.say_unreachable(),
             WM_COPYDATA => {
                 let data = unsafe { &*(lparam as *const COPYDATASTRUCT) };
                 return Some(self.take_tab(data).into());
@@ -15439,6 +15443,7 @@ pub fn run() {
                         | TIMER_DRIVES_READ
                         | TIMER_NETWORK
                         | TIMER_SHARING
+                        | TIMER_UNREACHABLE
                         | TIMER_BRANCHES_CHANGED
                 )
             {
@@ -15451,6 +15456,7 @@ pub fn run() {
                     Some(app) if msg.wParam == TIMER_DRIVES_READ => app.show_drives_read(),
                     Some(app) if msg.wParam == TIMER_NETWORK => app.show_neighbours(),
                     Some(app) if msg.wParam == TIMER_SHARING => app.say_sharing_failed(),
+                    Some(app) if msg.wParam == TIMER_UNREACHABLE => app.say_unreachable(),
                     Some(app) if msg.wParam == TIMER_BRANCHES_CHANGED => app.update_branches(),
                     Some(app) => app.load_options(),
                     None => {}
