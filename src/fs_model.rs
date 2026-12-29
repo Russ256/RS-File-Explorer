@@ -299,6 +299,113 @@ pub fn fit_between(start: i32, size: i32, low: i32, high: i32) -> (i32, i32) {
     (start.clamp(low, high - size), size)
 }
 
+/// Where a window is, in pixels on the screen, which is saved for the next one to open there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowPlace {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    /// The scaling of the monitor it was on, which the size is for.
+    pub dpi: i32,
+    /// The rest is then where it goes when it is no longer maximized.
+    pub maximized: bool,
+}
+
+impl WindowPlace {
+    pub const BYTES: usize = 24;
+
+    pub fn to_bytes(self) -> [u8; Self::BYTES] {
+        let maximized = i32::from(self.maximized);
+        let numbers = [
+            self.left,
+            self.top,
+            self.width,
+            self.height,
+            self.dpi,
+            maximized,
+        ];
+        let mut bytes = [0; Self::BYTES];
+        for (to, number) in bytes.as_chunks_mut().0.iter_mut().zip(numbers) {
+            *to = number.to_le_bytes();
+        }
+        bytes
+    }
+
+    /// None if it can't be what `to_bytes` made.
+    pub fn from_bytes(bytes: &[u8; Self::BYTES]) -> Option<WindowPlace> {
+        let number = |i: usize| {
+            let at = i * 4;
+            i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let place = WindowPlace {
+            left: number(0),
+            top: number(1),
+            width: number(2),
+            height: number(3),
+            dpi: number(4),
+            maximized: number(5) != 0,
+        };
+        // Windows has no larger coordinates than 16 bits hold in its messages.
+        let fits = |number: i32, low: i32| (low..=0x7FFF).contains(&number);
+        let whole = fits(place.left, -0x8000)
+            && fits(place.top, -0x8000)
+            && fits(place.width, 1)
+            && fits(place.height, 1)
+            && (96..=960).contains(&place.dpi);
+        whole.then_some(place)
+    }
+
+    /// As large as it looks at another scaling.
+    pub fn at_dpi(self, dpi: i32) -> WindowPlace {
+        WindowPlace {
+            width: self.width * dpi / self.dpi,
+            height: self.height * dpi / self.dpi,
+            dpi,
+            ..self
+        }
+    }
+
+    /// Moved down and to the right until it is not exactly over another window, whose corners are
+    /// in `taken`.
+    pub fn beside(mut self, taken: &[(i32, i32)], step: i32) -> WindowPlace {
+        while step > 0 && taken.contains(&(self.left, self.top)) {
+            self.left += step;
+            self.top += step;
+        }
+        self
+    }
+
+    /// Left alone if all of it is on the screen, on one monitor or more, and otherwise made to fit
+    /// between the sides of `work`. The outermost `edge` pixels don't count, as Windows leaves them
+    /// transparent, and puts them off the screen when it snaps a window to a side.
+    pub fn in_sight(
+        self,
+        edge: i32,
+        work: [i32; 4],
+        on_screen: &dyn Fn(i32, i32) -> bool,
+    ) -> WindowPlace {
+        let across = [self.left + edge, self.left + self.width - 1 - edge];
+        let down = [self.top + edge, self.top + self.height - 1 - edge];
+        if across
+            .iter()
+            .all(|&x| down.iter().all(|&y| on_screen(x, y)))
+        {
+            return self;
+        }
+        let [left, top, right, bottom] = work;
+        let (left, width) = fit_between(self.left, self.width, left - edge, right + edge);
+        let (top, height) = fit_between(self.top, self.height, top, bottom + edge);
+        WindowPlace {
+            left,
+            top,
+            width,
+            height,
+            ..self
+        }
+    }
+}
+
 /// A column the contents pane can show and be sorted by. The numbers are used in the
 /// saved choice of columns, so they must not change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4253,6 +4360,76 @@ mod tests {
         assert_eq!(fit_between(100, 500, 0, 1000), (100, 500));
         assert_eq!(fit_between(700, 500, 0, 1000), (500, 500));
         assert_eq!(fit_between(-1900, 2200, -1920, 0), (-1920, 1920));
+    }
+
+    const PLACE: WindowPlace = WindowPlace {
+        left: -1500,
+        top: 40,
+        width: 900,
+        height: 600,
+        dpi: 96,
+        maximized: true,
+    };
+
+    #[test]
+    fn a_window_place_is_saved_whole() {
+        assert_eq!(WindowPlace::from_bytes(&PLACE.to_bytes()), Some(PLACE));
+        // What is shorter is read with zeros after it.
+        assert_eq!(WindowPlace::from_bytes(&[0; WindowPlace::BYTES]), None);
+        assert_eq!(WindowPlace::from_bytes(&[0xFF; WindowPlace::BYTES]), None);
+        let huge = WindowPlace {
+            width: i32::MAX,
+            ..PLACE
+        };
+        assert_eq!(WindowPlace::from_bytes(&huge.to_bytes()), None);
+    }
+
+    #[test]
+    fn a_window_looks_as_large_at_another_scaling() {
+        let larger = PLACE.at_dpi(144);
+        assert_eq!((larger.width, larger.height, larger.dpi), (1350, 900, 144));
+        assert_eq!(larger.at_dpi(96), PLACE);
+    }
+
+    #[test]
+    fn a_window_does_not_open_over_another() {
+        let corner = |place: WindowPlace| (place.left, place.top);
+        assert_eq!(PLACE.beside(&[(0, 0)], 26), PLACE);
+        let taken = [(-1474, 66), (-1500, 40)];
+        assert_eq!(corner(PLACE.beside(&taken, 26)), (-1448, 92));
+    }
+
+    #[test]
+    fn a_window_opens_in_sight() {
+        // Two monitors, the second lower than the first, with a taskbar on the first.
+        let on_screen = |x: i32, y: i32| {
+            (0..1920).contains(&x) && (0..1080).contains(&y)
+                || (1920..3200).contains(&x) && (200..1224).contains(&y)
+        };
+        let work = [0, 0, 1920, 1040];
+        let at = |left, top, width, height| WindowPlace {
+            left,
+            top,
+            width,
+            height,
+            ..PLACE
+        };
+        let opens = |place: WindowPlace| place.in_sight(8, work, &on_screen);
+        let same = [
+            at(100, 100, 900, 600),
+            // Snapped to the left half.
+            at(-7, 0, 974, 1047),
+            // On both monitors.
+            at(1500, 300, 900, 600),
+        ];
+        for place in same {
+            assert_eq!(opens(place), place);
+        }
+        // From a monitor that is gone, larger than the screen, and with its tabs beside the
+        // second monitor.
+        assert_eq!(opens(at(-1500, 40, 900, 600)), at(-8, 40, 900, 600));
+        assert_eq!(opens(at(4000, 2000, 4000, 2000)), at(-8, 0, 1936, 1048));
+        assert_eq!(opens(at(1500, 50, 900, 600)), at(1028, 50, 900, 600));
     }
 
     #[test]
