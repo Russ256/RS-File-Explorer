@@ -556,6 +556,77 @@ try {
     Click-InTree $mapped -Right
     Click-Menu 'Disconnect'
     Check 'Disconnect takes it away' { -not (Test-Path 'Y:\') -and -not (Find-InTree $mapped) }
+
+    # One whose computer doesn't share it any more, or is off: Windows says the same, and the app stays
+    # where it is.
+    function Share-Again { net share "$sharedName=$folder" /grant:"$(whoami),full" | Out-Null }
+    function Test-Refused([string] $what, [string] $shot) {
+        Check "$what says what Windows says in File Explorer" {
+            [Native]::MessageText('Restoring Network Connections') -like '*error occurred while reconnecting Y:*'
+        }
+        if ($shot) { Save-Screen $shot }
+        Send-Keys '{ENTER}'
+        Check 'only once' { -not [Native]::MessageText('Restoring Network Connections') -and -not [Native]::MessageText('RS File Explorer') }
+    }
+    $isMapped = { $_.Name -like '*(Y:)' }
+    function Get-MappedName { ([Native]::TreeRows($app.MainWindowHandle) | Where-Object $isMapped | Select-Object -First 1).Name }
+    net use Y: "\\$computer\$sharedName" /persistent:yes | Out-Null
+    Click-InTree $mapped
+    Check 'a network drive opens' { (Test-Title '*(Y:)*') -and (Find-Item 'one.txt') }
+    Click-Item 'Alpha'
+    Send-Keys '{ENTER}'
+    Check 'and a folder on it' { (Test-Title 'Alpha -*') -and (Find-Item 'Inner') }
+    Click-InTree 'This PC'
+    Check 'This PC is shown before the drive is gone' { Test-Title 'This PC -*' }
+    net share $sharedName /delete /y | Out-Null
+    Click-InTree (Get-MappedName)
+    Test-Refused 'a click on a drive that is gone' '36-drive-gone'
+    Check 'and This PC is still shown' { (Test-Title 'This PC -*') -and (Find-Item (Get-MappedName)) }
+    Save-Screen '36-drive-gone-after'
+    Click-Item (Get-MappedName)
+    Send-Keys '{ENTER}'
+    Test-Refused 'opening it from the list'
+    Check 'and This PC is still there' { Test-Title 'This PC -*' }
+    Send-Keys '%{LEFT}'
+    Test-Refused 'Back'
+    Check 'and stays too' { Test-Title 'This PC -*' }
+
+    # The arrow keys go past it.
+    $names = @([Native]::TreeRows($app.MainWindowHandle).Name)
+    $place = [array]::IndexOf($names, (Get-MappedName))
+    Click-InTree $names[$place - 1]
+    $before = [Native]::Title($app.MainWindowHandle)
+    Send-Keys '{DOWN}'
+    Test-Refused 'coming to it with the arrow keys'
+    Check 'and what was shown stays' { [Native]::Title($app.MainWindowHandle) -eq $before }
+    Send-Keys '{ENTER}'
+    Test-Refused 'Enter'
+    Send-Keys '{DOWN}'
+    Check 'the arrow keys go on to what is after it' { [Native]::Title($app.MainWindowHandle) -ne $before }
+    Click-InTree 'This PC'
+
+    # The shared folder itself, by its link.
+    Share-Again
+    $shell = New-Object -ComObject Shell.Application
+    $shell.NameSpace("\\$computer\$sharedName\Zulu").Self.InvokeVerb('pintohome')
+    $isZulu = { $_.Path -like "\\*\$sharedName\Zulu" }
+    $quick = { @($shell.NameSpace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | Where-Object $isZulu) }
+    Check 'a shared folder is pinned' { (& $quick).Count -eq 1 -and (Find-InTree 'Zulu') }
+    net share $sharedName /delete /y | Out-Null
+    Click-InTree 'Zulu'
+    Check 'a link to a shared folder that is gone says why' {
+        [Native]::MessageText('RS File Explorer') -like "*Windows can't access*$sharedName\Zulu*"
+    }
+    Save-Screen '36-link-gone'
+    Send-Keys '{ENTER}'
+    Check 'and stays where it was' { (Test-Title 'This PC -*') -and -not [Native]::MessageText('RS File Explorer') }
+    Share-Again
+    & $quick | ForEach-Object { $_.InvokeVerb('unpinfromhome') }
+
+    Click-InTree (Get-MappedName)
+    Check 'the drive opens again once it is back' { (Test-Title '*(Y:)*') -and (Find-Item 'one.txt') }
+    net use Y: /delete /y | Out-Null
+    Check 'and goes from the tree in the end' { -not (Get-MappedName) }
 } finally {
     $pretend.Stop()
     if (Test-Path 'Y:\') { net use Y: /delete /y | Out-Null }

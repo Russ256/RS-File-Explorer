@@ -284,7 +284,9 @@ const HOME_LINK: isize = -1;
 /// What `WM_QUICK_OPEN` has for a folder in a cloud's branch, which is the selected one. The
 /// lParams of the folders themselves are as in the tree.
 const BRANCH_LINK: isize = isize::MIN;
-/// And that of the row under Home, which only has a line across it, as in Explorer.
+/// And what it has for the selected one under This PC, Network or Linux.
+const AGAIN_LINK: isize = isize::MIN + 5;
+/// The lParam of the row under Home, which only has a line across it, as in Explorer.
 const LINE_LINK: isize = -2;
 /// The lParams of the rest of the outermost items: This PC, the line above it, Linux and Network.
 const THIS_PC_ROOT: isize = isize::MIN + 1;
@@ -353,6 +355,8 @@ const WM_WATCH_BRANCHES: u32 = WM_APP + 21;
 const WM_BRANCH_CHANGED: u32 = WM_APP + 22;
 /// Posted to ourselves when another window gave us a tab. (The numbers up to it are in other files.)
 const WM_TAB_SENT: u32 = WM_APP + 28;
+/// Posted to ourselves when a folder that was to be gone to can't be opened.
+const WM_UNREACHABLE: u32 = WM_APP + 29;
 
 // The right-click menu's commands. "Open with" has its own, from 1000 up, and New from 2000.
 const MENU_OPEN: i32 = 1;
@@ -728,6 +732,10 @@ struct App {
     address_error: RefCell<String>,
     /// Set while the tree's selection is moved without showing that folder (see `go_to`).
     quiet_select: Cell<bool>,
+    /// Set while a folder is selected in the tree that `can_open` has just looked at.
+    looked_at: Cell<bool>,
+    /// A folder that couldn't be opened and Windows' error, until `WM_UNREACHABLE` comes.
+    unreachable: RefCell<Option<(PathBuf, u32)>>,
     /// The item that `mark_item` highlights, or 0.
     marked_item: Cell<HTREEITEM>,
     /// Set while the app itself is moving the selection in the tree.
@@ -3862,14 +3870,19 @@ impl App {
     }
 
     /// Goes to a folder in a cloud's branch, under Home, opening it as far as
-    /// needed.
-    fn go_in_panel(&self, path: &Path) {
+    /// needed. Returns false if it can't be opened.
+    fn go_in_panel(&self, path: &Path) -> bool {
+        if !self.can_open(path) {
+            self.leave_link();
+            return false;
+        }
         self.record_history(path);
         self.select_in_panel(path);
         if !recycle::same_path(&self.current.borrow(), path) || self.searching() {
             self.show_folder(path.to_path_buf());
         }
         self.update_buttons();
+        true
     }
 
     /// Selects a folder in its cloud's branch, or the nearest one above
@@ -3884,27 +3897,103 @@ impl App {
     /// Goes to a folder, or "This PC" for an empty path (from the address bar, Back, Forward or
     /// Up): selects it in the tree, which shows it and records it for Back. A folder the tree
     /// doesn't have, such as a hidden one or a network share, is shown directly, with its
-    /// nearest ancestor in the tree selected.
-    fn go_to(&self, path: &Path) {
+    /// nearest ancestor in the tree selected. If it can't be opened, the user is told why, as in
+    /// Explorer, everything stays as it was, and this returns false.
+    fn go_to(&self, path: &Path) -> bool {
         if fs_model::is_home(path) {
             self.go_home();
+            true
         } else if self.goes_in_panel(path) {
-            self.go_in_panel(path);
+            self.go_in_panel(path)
         } else {
-            self.go_to_in_tree(path);
+            self.go_to_in_tree(path)
         }
     }
 
+    /// Whether a folder can be opened, before going there. If not, the user is told once the app
+    /// is done with what it is doing, unless they gave up signing in. A folder that is shown
+    /// already is left as it is, also if it can't be read any more.
+    fn can_open(&self, path: &Path) -> bool {
+        if self.looked_at.get()
+            || !(fs_model::holds_files(path) || fs_model::is_server(path))
+            || recycle::same_path(&self.current.borrow(), path)
+        {
+            return true;
+        }
+        let _busy = BusyCursor::for_folder(path);
+        let look = || match fs_model::network_path(path).as_deref() {
+            Some([server]) => network::shares(server).map(|_| ()),
+            // This only reads the start of what is in it.
+            _ => std::fs::read_dir(path)
+                .map(|_| ())
+                .map_err(|err| err.raw_os_error().unwrap_or_default() as u32),
+        };
+        let mut result = look();
+        if let Err(error) = result
+            && fs_model::wants_sign_in(path, error as i32)
+            && let Some(names) = fs_model::network_path(path)
+        {
+            result = network::sign_in(self.main, &names).and_then(|()| look());
+        }
+        match result {
+            Ok(()) => return true,
+            Err(ERROR_CANCELLED) => {}
+            Err(error) => {
+                *self.unreachable.borrow_mut() = Some((path.to_path_buf(), error));
+                unsafe { PostMessageW(self.main, WM_UNREACHABLE, 0, 0) };
+            }
+        }
+        false
+    }
+
+    /// After a link or a cloud's folder was clicked that can't be opened: selects where we still are.
+    fn leave_link(&self) {
+        let caret = self.caret();
+        if caret != 0 && !self.is_under_line(caret) {
+            let quiet = self.quiet_select.replace(true);
+            self.select_item(0);
+            self.quiet_select.set(quiet);
+            self.select_quick_link();
+        }
+    }
+
+    /// Says why a folder couldn't be opened. A drive that is a folder on another computer is first
+    /// connected again, by which Windows says itself what is wrong, as it does in Explorer.
+    fn say_unreachable(&self) {
+        let Some((path, error)) = self.unreachable.take() else {
+            return;
+        };
+        if let Some(root) = fs_model::drive_root(&path).filter(|root| drives::is_network(root)) {
+            match network::reconnect(self.main, &root) {
+                Err(ERROR_CANCELLED) => return,
+                Ok(()) if std::fs::read_dir(&path).is_ok() => {
+                    self.go_to(&path);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let text = wide(&fs_model::unreachable_text(&path, error as i32));
+        let title = w!("RS File Explorer");
+        unsafe { MessageBoxW(self.main, text.as_ptr(), title, MB_OK | MB_ICONERROR) };
+    }
+
     /// `go_to` for a folder that the tree is to show.
-    fn go_to_in_tree(&self, path: &Path) {
+    fn go_to_in_tree(&self, path: &Path) -> bool {
+        if !self.can_open(path) {
+            self.leave_link();
+            return false;
+        }
         let (item, exact) = self.open_tree_to(path);
         let selected = self.selected_tree_item();
         if exact && item != selected {
+            let looked_at = self.looked_at.replace(true);
             self.select_tree_item(item);
-            return;
+            self.looked_at.set(looked_at);
+            return true;
         }
         if recycle::same_path(&self.current.borrow(), path) && !self.searching() {
-            return;
+            return true;
         }
         self.record_history(path);
         if item != 0 && item != selected {
@@ -3914,6 +4003,7 @@ impl App {
         }
         self.show_folder(path.to_path_buf());
         self.update_buttons();
+        true
     }
 
     /// Goes to the Home page. It isn't in the tree, which has nothing selected meanwhile.
@@ -3964,7 +4054,12 @@ impl App {
         };
         to.borrow_mut().push(self.place());
         self.moving_through_history.set(true);
-        self.go_to(&place.path);
+        if !self.go_to(&place.path) {
+            self.moving_through_history.set(false);
+            to.borrow_mut().pop();
+            from.borrow_mut().push(place);
+            return;
+        }
         if let Some(query) = place.search {
             self.start_search(query);
         }
@@ -6389,6 +6484,10 @@ impl App {
         if !self.options.get().quick_access {
             // It has no link to select.
             self.go_to(&path);
+            return;
+        }
+        if !self.can_open(&path) {
+            self.leave_link();
             return;
         }
         // Leaves the tree as it is, with nothing selected in it but the link.
@@ -9548,7 +9647,8 @@ impl App {
     /// "Open in new window": starts another copy of the app showing the folder or drive, "This
     /// PC", Linux or Home.
     fn open_in_new_window(&self, target: Target) {
-        if let Some(path) = self.place_of(target) {
+        // It would open somewhere else, without saying why.
+        if let Some(path) = self.place_of(target).filter(|path| self.can_open(path)) {
             self.start_window(&path, None);
         }
     }
@@ -11115,7 +11215,10 @@ impl App {
     fn open_target(&self, target: Target) {
         match target {
             Target::Tree(item) if !self.is_under_line(item) => {
-                self.go_in_panel(&self.item_path(item))
+                self.go_in_panel(&self.item_path(item));
+            }
+            Target::Tree(item) if item == self.caret() => {
+                self.go_to_in_tree(&self.item_path(item));
             }
             Target::Tree(item) => self.select_tree_item(item),
             Target::Item(index) => self.activate(index),
@@ -12119,6 +12222,15 @@ impl App {
                         if code == NM_CLICK && self.searching() && item == self.caret() {
                             let close = CMD_CLOSE_SEARCH as usize;
                             unsafe { PostMessageW(self.main, WM_COMMAND, close, 0) };
+                            return Some(0);
+                        }
+                        // The arrow keys came to it, but it couldn't be opened: tries again.
+                        let shown =
+                            recycle::same_path(&self.current.borrow(), &self.item_path(item));
+                        if item == self.caret() && !shown {
+                            let again = AGAIN_LINK as usize;
+                            unsafe { PostMessageW(self.main, WM_QUICK_OPEN, again, 0) };
+                            return Some((code == NM_RETURN) as isize);
                         }
                         return (code == NM_CLICK).then_some(0);
                     }
@@ -12158,6 +12270,15 @@ impl App {
                     return Some(0);
                 }
                 let path = self.item_path(nm.itemNew.hItem);
+                if !self.can_open(&path) {
+                    // The arrow keys have to get past it.
+                    if nm.action != TVC_BYKEYBOARD {
+                        let quiet = self.quiet_select.replace(true);
+                        self.select_item(nm.itemOld.hItem);
+                        self.quiet_select.set(quiet);
+                    }
+                    return Some(0);
+                }
                 self.record_history(&path);
                 self.show_folder(path);
                 self.update_buttons();
@@ -12551,6 +12672,7 @@ impl App {
             }
             WM_NEW_ITEM => self.show_new_item(),
             WM_TAB_SENT => self.show_sent_tabs(),
+            WM_UNREACHABLE => self.say_unreachable(),
             WM_COPYDATA => {
                 let data = unsafe { &*(lparam as *const COPYDATASTRUCT) };
                 return Some(self.take_tab(data).into());
@@ -12670,6 +12792,12 @@ impl App {
                 let item = self.caret();
                 if let Some(Target::Tree(item)) = self.target_of(item) {
                     self.go_in_panel(&self.item_path(item));
+                }
+            }
+            WM_QUICK_OPEN if wparam as isize == AGAIN_LINK => {
+                let item = self.selected_tree_item();
+                if item != 0 {
+                    self.go_to_in_tree(&self.item_path(item));
                 }
             }
             WM_QUICK_OPEN if wparam as isize <= CLOUD_LINK => {
@@ -13696,7 +13824,10 @@ impl BusyCursor {
     /// For reading a folder, if that is a Linux distribution's: Windows may first have to start
     /// it, which takes a few seconds. Another computer can take as long to answer.
     fn for_folder(path: &Path) -> Option<BusyCursor> {
-        if fs_model::network_path(path).is_some() {
+        let on_network = |root: String| drives::is_network(&root);
+        if fs_model::network_path(path).is_some()
+            || fs_model::drive_root(path).is_some_and(on_network)
+        {
             return Some(BusyCursor::new());
         }
         let (_, names) = fs_model::linux_path(path)?;
@@ -14877,6 +15008,8 @@ pub fn run() {
             editing_address: Cell::new(false),
             address_error: RefCell::new(String::new()),
             quiet_select: Cell::new(false),
+            looked_at: Cell::new(false),
+            unreachable: RefCell::new(None),
             marked_item: Cell::new(0),
             selecting: Cell::new(false),
             tree,

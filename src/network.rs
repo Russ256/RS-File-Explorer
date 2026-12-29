@@ -388,6 +388,19 @@ pub fn sign_in(owner: HWND, names: &[String]) -> Result<(), u32> {
     }
 }
 
+/// Has Windows connect a network drive again, given by its root, if it isn't. If that can't be done,
+/// Windows says so as in Explorer, and this fails with `ERROR_CANCELLED` once the user has seen it.
+pub fn reconnect(owner: HWND, root: &str) -> Result<(), u32> {
+    let root = wide(root);
+    let result =
+        unsafe { SHPathPrepareForWriteW(owner, null_mut(), root.as_ptr(), SHPPFW_NOWRITECHECK) };
+    match result {
+        0.. => Ok(()),
+        // A Windows error in an HRESULT is its lower half.
+        error => Err(error as u32 & 0xFFFF),
+    }
+}
+
 /// Windows' dialog that gives a shared folder a drive letter. `folder` is what it starts with.
 pub fn map_drive(owner: HWND, folder: Option<&str>) {
     let mut folder = folder.map(wide);
