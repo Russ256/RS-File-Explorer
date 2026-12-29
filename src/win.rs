@@ -157,9 +157,9 @@ const TIMER_NETWORK: usize = 16;
 const TIMER_SHARING: usize = 17;
 /// Ends `App::set_waiting`.
 const TIMER_WAITING: usize = 19;
+const LONGEST_WAITING: u32 = 30_000;
 /// Says why a folder that was to be gone to can't be opened (see `App::can_open`).
 const TIMER_UNREACHABLE: usize = 20;
-const LONGEST_WAITING: u32 = 30_000;
 /// Looks through Network again while it is shown, as computers come and go. Windows doesn't tell.
 const TIMER_LOOK_NETWORK: usize = 18;
 const LOOK_NETWORK_EVERY: u32 = 10_000;

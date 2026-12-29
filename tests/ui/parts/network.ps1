@@ -614,7 +614,7 @@ try {
     $shell.NameSpace("\\$computer\$sharedName\Zulu").Self.InvokeVerb('pintohome')
     $isZulu = { $_.Path -like "\\*\$sharedName\Zulu" }
     $quick = { @($shell.NameSpace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | Where-Object $isZulu) }
-    Check 'a shared folder is pinned' { (& $quick).Count -eq 1 -and (Find-InTree 'Zulu') }
+    Check 'a shared folder is pinned' { @(& $quick).Count -eq 1 -and (Find-InTree 'Zulu') }
     net share $sharedName /delete /y | Out-Null
     Click-InTree 'Zulu'
     Check 'a link to a shared folder that is gone says why' {
