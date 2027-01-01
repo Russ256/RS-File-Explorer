@@ -54,6 +54,8 @@ check 'new, with code' "$everything" pull_request
 grep -q 'base\.\.\.head' "$work/compared" || { echo 'FAILED: compares with the base'; failed=1; }
 changed diverged LICENSE assets/screenshot.png .github/workflows/ci.yml README.md
 check 'new, without code' '' pull_request
+changed ahead .mcp.json CLAUDE.md
+check 'new, only for Claude' '' pull_request
 changed ahead .github/workflows/windows-ui.yml
 check 'new, this workflow' "$everything" pull_request
 
