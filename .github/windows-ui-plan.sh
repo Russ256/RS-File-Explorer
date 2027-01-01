@@ -15,7 +15,8 @@ all='[
 # Whether none of the files in a comparison matters to the tests. GitHub lists 300 files at most.
 # shellcheck disable=SC2016
 harmless='(.files | length) < 300 and ([.files[] | .filename, .previous_filename // empty] | all(
-  endswith(".md") or . == "LICENSE" or . == ".gitignore" or . == "assets/screenshot.png" or
+  endswith(".md") or . == "LICENSE" or . == ".gitignore" or . == ".mcp.json" or
+  . == "assets/screenshot.png" or
   (startswith(".github/") and . != ".github/workflows/windows-ui.yml" and
     . != ".github/windows-ui-plan.sh")))'
 
