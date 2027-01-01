@@ -17,6 +17,19 @@ cargo clippy
 
 On Windows, use the MSVC toolchain (its Windows SDK supplies the resource compiler that `build.rs` needs).
 
+### Finding code
+
+To find or read Rust code, use [Rustle](https://github.com/Russ256/Rustle) before grep or reading files, as `win.rs` above all is far too long to read whole. It indexes the Windows-only files on any system. Where its MCP server is connected (`.mcp.json`), use its tools: `search_symbols`, `get_symbols`, `outline` and `find_references`. Threads in a Claude project don't load that file, so run the same from the command line there:
+
+```
+rustle search undo --kind fn       # where is it?
+rustle get App::go_to View         # show this code
+rustle outline src/tabs.rs         # what is in this file, module or type?
+rustle refs fs_model::child_path   # what uses it? "?" marks uses that may be of something else
+```
+
+Use grep for other text, such as messages and comments, for files that aren't Rust, and if `rustle` isn't installed.
+
 ### Working from Linux
 
 On a non-Windows host, plain `cargo build`, `cargo test` and `cargo clippy` **skip `win.rs`, `archive.rs`, `classic_menu.rs`, `cloud.rs`, `com.rs`, `details.rs`, `details_pane.rs`, `dnd.rs`, `drives.rs`, `extensions.rs`, `filter.rs`, `folder_views.rs`, `grey_icons.rs`, `groups.rs`, `jump_list.rs`, `linux.rs`, `menu_keys.rs`, `menu_row.rs`, `network.rs`, `new_menu.rs`, `open_with.rs`, `options.rs`, `pictures.rs`, `quick.rs`, `registry.rs`, `search.rs`, `share.rs`, `shortcuts.rs`, `tab_bar.rs`, `transfer.rs` and `win/app_tabs.rs`**, which are `#[cfg(windows)]`. The unit tests do run, but passing them says nothing about the UI code. Always check that against a Windows target too:
